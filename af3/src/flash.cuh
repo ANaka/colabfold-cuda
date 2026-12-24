@@ -1928,25 +1928,37 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     }
     __syncthreads();
   }
-  // out = O / l * sigmoid(gate)
+  // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
+  // lane loads the gate and stores the output 16 bytes at a time - floats, so nothing is rounded twice
+  constexpr int ES = D * 4 + 32, EW = 16 * ES;                         // (32 bytes of padding a row, against bank conflicts)
+  static_assert((size_t)WARPS * RR * EW <= 2 * STAGE, "the staged rows fit the stages' memory");
+  uint8_t* Es = smem + (size_t)(threadIdx.x >> 5) * EW;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
     float l0 = lsum[mt][0], l1 = lsum[mt][2];
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
-      if (live && i0 < n) {
-        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
-        *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
-      }
-      if (live && i1 < n) {
-        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
-        *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
-      }
+      *reinterpret_cast<float2*>(Es + g * ES + e * 4) = make_float2(o[mt][et][0] / l0, o[mt][et][1] / l0);
+      *reinterpret_cast<float2*>(Es + (g + 8) * ES + e * 4) = make_float2(o[mt][et][2] / l1, o[mt][et][3] / l1);
     }
+    __syncwarp();
+#pragma unroll
+    for (int u = lane; u < 16 * (D / 8); u += 32) {
+      const int r = u / (D / 8), e = u % (D / 8) * 8, i = q0 + warp * 16 * MT + mt * 16 + r;
+      if (!live || i >= n) continue;
+      const uint4 gt = *reinterpret_cast<const uint4*>(base + (size_t)i * (4 * W) + 3 * W + e);
+      const float4* v = reinterpret_cast<const float4*>(Es + r * ES + e * 4);
+      auto gated = [](float x, float y, uint32_t f) -> uint32_t {
+        float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
+        half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
+        return *reinterpret_cast<uint32_t*>(&z);
+      };
+      const float4 v0 = v[0], v1 = v[1];
+      *reinterpret_cast<uint4*>(out + (rl * n + i) * (size_t)W + h * D + e) =
+        make_uint4(gated(v0.x, v0.y, gt.x), gated(v0.z, v0.w, gt.y), gated(v1.x, v1.y, gt.z), gated(v1.z, v1.w, gt.w));
+    }
+    __syncwarp();
   }
 #endif
 }
