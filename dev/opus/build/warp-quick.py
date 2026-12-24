@@ -2546,7 +2546,7 @@ def tok_epi_decl(s, fun):
     return "bool tokH2EpiOn();\n"
 
 
-def tok_expand(files, short=False, vt=False, r4=False):
+def tok_expand(files, short=False, vt=False, r4=False, full=False):
     s = get(files, "tok90")
     c = get(files, "common")
     f = get(files, "flash90")
@@ -2595,6 +2595,23 @@ def tok_expand(files, short=False, vt=False, r4=False):
             src += "extern " + declaration.split(" = ")[0] + ";\n"
     src += "bool tokPvHaccEnv();\nbool tok192aEnv();\nint tok2x2PipeEnv();\nbool tok7wg600Env();\nint tokDeviceSms();\nbool vt8_7wgOn();\nbool vt8Takes(int,int,int);\nCUtensorMapL2promotion tokKvL2p(int);\nCUtensorMapL2promotion tokBL2p(int);\n"
     src += block(s, "inline CUtensorMap tokMap3(", "\n}") + block(s, "inline bool tokMap4(", "\n}")
+    if full:
+        # Keep the split's existing Params ABI and both layouts in the fingerprint.
+        # Only the bodies of the full-tile driver and its kernel may change.
+        src += "bool useTokShortApprox();\n"
+        src += block(s, "struct LayR3W {") + block(s, "struct LayR3W3 {")
+        i, j, z = span(s, "tok90R3FullK")
+        src += s[i:j].rstrip() + ";\n"
+        fun = block(s, "inline void runR3Full(", "\n}")
+        src += tok_epi_decl(s, fun)
+        proto = fun.split("{", 1)[0].removeprefix("inline ").rstrip()
+        require(s.count(fun) == 1 and proto.count("(") == 1, "Unknown full R3 dispatcher")
+        src += fun.replace("inline void runR3Full(", "inline void warp_stage_runR3Full(", 1)
+        src += proto + " {warp_stage_runR3Full(qkvg,bias,stride,out,n,heads,rows,scale,qBias);}\n}\n"
+        clean = files.copy()
+        decl = fun.partition("{")[0] + ";\n"
+        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).replace(fun, decl, 1).encode()
+        return src, fp(clean)
     if vt:
         # Keep the original one-wave dispatch. Allow edits to the V-transposed launcher body.
         for marker in ("static constexpr int VT_RAW =", "static constexpr int VT_SLAB ="):
@@ -2718,8 +2735,10 @@ def tok_headers(files, n, s, k):
     t = heads(files, n, s, k)
     if k == "tok90_2x2K":
         t += block(s, "template <bool PIPE = false>\nstruct Lay2x2 {")
-    if k == "tok90R3OneWaveK":
-        t += block(s, "struct LayR3W {") + block(s, "struct LayR3W3 {") + tok3_prefix(s)[1]
+    if k in ("tok90R3OneWaveK", "tok90R3FullK"):
+        t += block(s, "struct LayR3W {") + block(s, "struct LayR3W3 {")
+        if k == "tok90R3OneWaveK":
+            t += tok3_prefix(s)[1]
     if k in ["tok90_5wgK", "tok90_5wg_pv8tK"] or k.startswith(("tok90_5s", "tok90_6wg2q")):
         t += block(s, "struct Lay5Wg {")
     if k in [
@@ -2729,6 +2748,7 @@ def tok_headers(files, n, s, k):
         "tok90_7wg600K",
         "tok90R4_128ctaK",
         "tok90R3OneWaveK",
+        "tok90R3FullK",
         "tok90_2x2K",
     ] or k.startswith(("tok90_5s", "tok90_6wg2q")):
         if "FL90_DEVI uint32_t tokEx2h2(" not in t:
@@ -3788,6 +3808,7 @@ STAGE_ROUTES = {
     "tt16": ("tout90", "tout90", ["runGatedTin16_3WG"], ["toutgTin90K16_3WG"]),
     "tok4": ("tok90", "tk90", ["runR4OneWave"], ["tok90R4_128ctaK"]),
     "tok3vt": ("tok90", "tk90", ["launchR3Pv8t"], ["tok90R3_pv8tK"]),
+    "tok3f": ("tok90", "tk90", ["runR3Full"], ["tok90R3FullK"]),
     "tok3": ("tok90", "tk90", ["runR3OneWave"], ["tok90R3OneWaveK"]),
     "zy16all": ("denoisegemm90", "dgemm90", ["runF16OutZy", "runF16DownZy"], ZY16_ALL),
     "tok90": (
@@ -3826,8 +3847,8 @@ def stage_dispatch(files, route):
     """Extract one complete out-of-line dispatch unit. Include edited host helpers, declare kernel dependencies."""
     if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3"):
         return flash_expand(files, route)
-    if route in ("tok90", "tok3", "tok3vt", "tok4"):
-        return tok_expand(files, route == "tok3", route == "tok3vt", route == "tok4")
+    if route in ("tok90", "tok3", "tok3f", "tok3vt", "tok4"):
+        return tok_expand(files, route == "tok3", route == "tok3vt", route == "tok4", route == "tok3f")
     if route == "tin":
         return tin90_expand(files)
     if route == "gg":
@@ -4314,6 +4335,8 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
             require(labels==selected,"A full GG layout edit must rebuild the complete family")
     require(changed <= {v.split("<")[0] for v in labels}, "Unreferenced kernel family edited")
     untouched = sorted(body - selected)
+    if route == "tok3f" and host != baseline and untouched:
+        raise ValueError("A full R3 launcher and kernel edit must rebuild the whole family. Remove --new-only.")
     log(
         f"{route} host object {dt:.3f} s, {len(labels)} referenced kernels, {len(missing)} new, {len(selected)} to build."
     )
@@ -4570,6 +4593,7 @@ def relink(args):
             "flash8x3",
             "tok90",
             "tok3",
+            "tok3f",
             "tok3vt",
             "tok4",
         )
@@ -4581,7 +4605,7 @@ def relink(args):
             require(all(k.split('<')[0] in GT_KERNELS for k in group), 'Keep gate projections in a separate relink run')
             shared_ovf = True
         tags = [bind for code, bind in group.values() if bind and shared_ovf]
-        if tags and args.dispatcher not in ("tok90", "tok3", "tok3vt", "tok4"):
+        if tags and args.dispatcher not in ("tok90", "tok3", "tok3f", "tok3vt", "tok4"):
             require(
                 all(
                     "qb_ptr.mask" not in code and "qb_ptr.peak" not in code for code, bind in group.values()
@@ -4642,7 +4666,7 @@ def relink(args):
         with ThreadPoolExecutor(args.jobs) as pool:
             startup = (
                 pool.submit(
-                    split_flag_driver, wd, p0, flags, tags, inp, args.dispatcher in ("tok90", "tok3", "tok3vt", "tok4")
+                    split_flag_driver, wd, p0, flags, tags, inp, args.dispatcher in ("tok90", "tok3", "tok3f", "tok3vt", "tok4")
                 )
                 if tags
                 else None
@@ -4667,7 +4691,7 @@ def relink(args):
             if startup and not (proj or args.flashk):
                 dispatch["shared_flags"] = ["LF_FL_PVOVF"] + (
                     ["TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"]
-                    if args.dispatcher in ("tok90", "tok3", "tok3vt", "tok4")
+                    if args.dispatcher in ("tok90", "tok3", "tok3f", "tok3vt", "tok4")
                     else []
                 )
                 log("Bound split overflow flag. This test binary needs exactly one visible GPU.")
@@ -4885,7 +4909,7 @@ def main():
     ap.add_argument(
         "--dispatcher",
         choices=sorted(STAGE_ROUTES),
-        help="With --relink, replace incoming triangle projections (tin), 64-row atom FFN (atomffn) or FFN plus QKV (atomqkv), atom attention and its paired logit packer (atompl), 16-bit triangle output/input (tt16), token attention (tok90 for run2x2, tok3 for runR3OneWave<7>, tok3vt for launchR3Pv8t, tok4 for body-only edits to tok90R4_128ctaK), 4x4 attention (flash16, flash8), 4x2 and 4x3 attention (flash16x2, flash16x3, flash8x3; changed 512 or 640 thread count requires matching launch and only rebuilt variants may run), D16 attention (flashd16), mixed QKVG (qmix), FP16 OUT/DOWN (zy16 for short shapes, zy16all for all OUT/DOWN ZeroY shapes), FP8 OUT/DOWN (zy8) or UP (up8) host dispatcher plus its new and changed template variants. Writes cf-af3-dispatch.",
+        help="With --relink, replace incoming triangle projections (tin), 64-row atom FFN (atomffn) or FFN plus QKV (atomqkv), atom attention and its paired logit packer (atompl), 16-bit triangle output/input (tt16), token attention (tok90 for run2x2, tok3 for runR3OneWave<7>, tok3f for runR3Full, tok3vt for launchR3Pv8t, tok4 for body-only edits to tok90R4_128ctaK), 4x4 attention (flash16, flash8), 4x2 and 4x3 attention (flash16x2, flash16x3, flash8x3; changed 512 or 640 thread count requires matching launch and only rebuilt variants may run), D16 attention (flashd16), mixed QKVG (qmix), FP16 OUT/DOWN (zy16 for short shapes, zy16all for all OUT/DOWN ZeroY shapes), FP8 OUT/DOWN (zy8) or UP (up8) host dispatcher plus its new and changed template variants. Writes cf-af3-dispatch.",
     )
     ap.add_argument(
         "--new-only",
