@@ -347,6 +347,19 @@ inline const half* plainWeight(const std::string& pre, int C, int I) {
   plainK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(Wh(pre + ".transition1"), C, I, w);
   return cache[pre] = w;
 }
+inline const half* plainWeightW(const half* W1, int C, int I) {
+  static LF_TLS std::map<const half*, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& kv : cache) CK(cudaFreeAsync(kv.second, STREAM)); cache.clear(); });
+    hooked = true;
+  }
+  auto it = cache.find(W1);
+  if (it != cache.end()) return it->second;
+  half* w = poolAllocT<half>((size_t)2 * I * C);
+  plainK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(W1, C, I, w);
+  return cache[W1] = w;
+}
 // gated [rows][I] = silu(xn W1a) * (xn W1b), xn the normed rows [rows][C] as f16, w W1 in the kernel's column order
 template <class OT, bool BS64 = false>
 inline void upPlainW(const half* xn, size_t rows, int C, int I, const half* w, OT* gated) {
