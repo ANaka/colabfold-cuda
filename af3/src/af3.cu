@@ -1296,15 +1296,16 @@ static int foldMain(int argc, char** argv) {
         float* dRBeta = scratch<float>("conf.rbeta", rbeta.size());
         CK(cudaMemcpyAsync(dRBeta, rbeta.data(), rbeta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
+        const bool ddeP16 = LF_DDE_CONF_P16 && CONF_HALF && bf16Tensor();
         const float* resPair = t.pair; float* widened = nullptr;
-        if (TRUNK_PAIR16) {          // (the head reads an f32 pair)
+        if (TRUNK_PAIR16 && !ddeP16) {          // (the f32 head reads an f32 pair)
           const size_t pc = (size_t)t.n * t.n * t.C;
           widened = dalloc(pc);
           fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const P16*>(t.pair), widened, pc);
           resPair = widened;
         }
         DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
-                                         t.n, dense, t.n, false, true, /*needPde=*/false);
+                                         t.n, dense, t.n, false, true, /*needPde=*/false, ddeP16, ddeP16 && TRUNK_PAIR16);
         if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
         ck.plddt = std::move(dc.plddt);
         ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
