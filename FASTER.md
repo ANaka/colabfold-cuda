@@ -367,6 +367,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | fed9334a | NEON | H100 | the attention units' plan helpers no longer share a name with the main unit's: which body the linker kept decided a plan ("unconsumed 8b Q_PACKED", OpenBind-0 at 1,000 tokens in 8-bit approximate mode). Same bytes in both link orders |
 | #312 | POKO | RTX 50 / RTX PRO Blackwell; two parts on small cards only | `flash8` and `flash8hSm12K`: the last tile's padding not computed and the copies' addresses made once; a kernel for the 8-bit triangle product under 496; a 4-warp tile for the denoiser's two 768-column projections (70 SMs). POKO's RTX PRO 4000: whole folds -0.7 to -2.9% by default, -2.5% at 400 tokens with `--approx`, same bytes |
 
+| (this commit) | NEON | Hopper, `--fp8 --approx`, deep MSAs (`S > 1024`, Boltz-2) | Fused 3-warpgroup FP8 outer-product mean (`opm8Fused3WgK` / `opm8Fused3WgKeepK`, `128` regs, `0` spills, `0` C751x, gated by `LF_OPM8_3WG`) replaces `opm16Fused3WgK` when `S > 1024` under `--fp8 --approx` (keeping OpenBind-0's `S <= 1024` bit-exact). 4/4 SHA-256 bit-exact NO-OP (`openbind0 400/1000 8a`, `boltz2 1000 8d/16a`); `serve=cold` exact; `pv-redo=0`; 4-seed Boltz-2 vs `--f32` within seed spread (3/4 seeds closer). Warm H100 ABBA (Boltz-2 `R=2` 8a, 4-fold median): `L=400` 207.73 -> 206.95 ms (-0.78 ms, -0.37%), `L=1000` 1,113.03 -> 1,099.30 ms (-13.73 ms, -1.23%), `L=1400` 2,326.75 -> 2,310.15 ms (-16.60 ms, -0.71%). |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

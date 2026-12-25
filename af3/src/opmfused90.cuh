@@ -5,6 +5,10 @@
 #pragma once
 #include "tu_common.cuh"
 
+#ifndef LF_OPM8_3WG
+#define LF_OPM8_3WG 1
+#endif
+
 namespace opmFused90 {
 
 void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
@@ -34,7 +38,8 @@ void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
 void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                     const float* bias, const float* norm, float* pair,
                     int n, int Sp, float down, float up, bool after,
-                    cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep = nullptr);
+                    cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep = nullptr,
+                    bool use3Wg = false);
 
 inline bool canRunShape(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
   return pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
