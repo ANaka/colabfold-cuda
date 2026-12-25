@@ -357,6 +357,8 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | cpp #223, #224 | CubeJerry | host, all cards | faster mmCIF reading and link chemistry (1,522 structures identical, 23% less time for the whole program); faster alignment draws, template alignment, Chai-1 pooling and pairing (663 jobs identical) |
 | #305 | ANaka | builds | ptxas on all cores with CUDA 13 too (their file: 102 -> 84 s); with 12.8 the compiled code is identical with and without the flag |
 | #306 | KAIQIANG; review KITE | AlphaFold 2, all cards | PAE, pTM and ipTM in one pass over the logits (`LF_AF2_FUSE_PAE_TM`); the pull request's other half left out, its path was never taken |
+| cpp, featurise/dialect.h | PLUMB; found by R | OpenBind-0, all cards | two template flags that only the featuriser reads reached the engine and switched off OpenBind-0's 16-bit and 8-bit conditioning paths (`preCondF16`, `useRaw8`); both are on again |
+| (capture) | PLUMB; found by NEON | all cards | a weight first packed inside the captured trunk pass stopped the fold (OpenBind-0, 1,000 tokens, `--recycles=2 --fp8 --approx`) |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
