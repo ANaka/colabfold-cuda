@@ -332,6 +332,13 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | 7823c252, c897801e | CZ (#287, #288) | tools | Gates refuse an incomplete comparison; insertion codes kept in scoring. |
 | bbb241ce to 981e38c3 | AZML (#201 to #209) | training losses, tools | Bounds, NaN and empty-input guards; FoldBench scoring no longer reads stale files. |
 | af46d0f6 | CZ (colabfold-cpp #210 to #212, #214, #215, #218), CUBE (#216, #217); KITE's review | featurisers, output | Five samples' files written in 0.03 s instead of 0.17 (190 tokens) and 0.13 instead of 0.78 (a protein-DNA complex); alignments go to the features without being written out and read back (76 MB of them: Boltz-2 1.29 to 1.03 s). Boltz-2's affinity crop takes a modified residue's first atom, as Boltz does. Otherwise the same files over 1,500 featuriser runs of twelve models, AF2, BioEmu-2 and five real folds. |
+| f8312bb8 | YumizSui (#76) | Boltz-2 affinity | `--fast-affinity`: the affinity pass at the fold's own precision instead of FP32; per job, in a batch and served. Off by default. A benchmark on eight MF-PCBA targets in `bench/affinity`. |
+| 7a6ba392 | kierandidi (#285, colabfold-cpp #213) | af3, ESMFold2 | A fold from saved trunk embeddings (`--load-pair-embedding`, `--load-single-embedding`), and the embedding flags for a served job. |
+| 8f161d27 | POKO (#290, second form); KITE's review | small GeForce Blackwell cards | Each plan's own alignment is asked, not 16 bytes. |
+| f7b37457 | qiaoqiaoLF (#48) | af3 | `--native-sampler`: the model's own sampler and alignment draw where the command names none; the log names the sampler in use. |
+| ce7c8d26 | DANIAL (#56) | cf-plm | ESM-C sparse autoencoders: `--sae=<dir>` writes each residue's top features. |
+| 231253ce | KeaunAmani (#22, colabfold-cpp #92) | Chai-1 | `--cyclic-chains`: chai-lab's experimental offsets for cyclic peptides. |
+| colabfold-cpp | kierandidi (#49), qiaoqiaoLF (#25), daylight-00 (#27) | featurisers, batches | A crop can carry its whole chain for the language model; Protenix-family models pair raw UniProt alignments of unequal depth by species; a batch whose outputs would overwrite one another is refused before it starts. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
