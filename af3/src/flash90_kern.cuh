@@ -375,7 +375,7 @@ FL90_DEVI uint32_t foldB192s(uint32_t x) {
   return b;
 }
 // Unscaled-V (vScale=1) folded Schraudolph exp2 bias for D=32 shortBias200 FP16-accum P*V (--approx only):
-// P(d) ~= 2^(d - 3) (0x017f << 5 = 0x2fe0 = 0.125 at d=0; <= 2.0 at d=+4.0f lazy threshold; cancels exactly in O/l).
+// 0x017f << 5 = 0x2fe0 = 0.123046875 at d=0; 0x3fe0 = 1.96875 at d=+4.0f lazy threshold (common scale cancels in O/l).
 FL90_DEVI uint32_t foldB32H(uint32_t x) {
   uint32_t b;
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x017f017fu));
