@@ -362,6 +362,8 @@ inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
 // different amount each run, exact under compute-sanitizer, which moves every allocation. Both names are in no family.
 inline const char* const F8_COL_LN = "f8.col.xn";      // the row attention's emitted rows, for the column attention
 inline const char* const F8_TR_LN = "f8.tr.xnfull";    // the column attention's, for the transition
+inline const char* const F8_ROW_LN = "f8.row.xn";      // outer_product_mean's emitted rows, for the row attention
+inline const char* const ROW_LN = "ln.row.xn";         // 16-bit outer_product_mean's emitted rows, for the row attention
 // 🔴 ...AND THE bf16 PATH'S COLUMN-TO-TRANSITION ROWS TOO (an A100's, with no FP8): ftr.xnfull is asked for while the
 // column attention's output (fatt.o16, fatt.o) is still to be read, and ftr. and fatt. are not nested, so the two could
 // take one slot - the scribble (common.cuh, LF_SCRATCH_PROOF) moved 5CAJ's deep-alignment fold 45 A on the A100 itself,

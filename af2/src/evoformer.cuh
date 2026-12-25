@@ -590,9 +590,12 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       // the FP8 tensor cores' form (fp8msa.cuh): the LN'd rows e4m3, the q/k/v/gate GEMM e4m3 x e4m3 -> f16, the next LN emitted e4m3
       if constexpr (BF) if (f8m::on()) {
         using f8m::F8;
-        F8* xn8 = scratch<F8>("frow.xn8", rows * C);
-        layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(R + "/query_norm/scale", blk),
-                                                                              P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
+        F8* xn8 = static_cast<F8*>(takeEmittedLn(R + "/query_norm", blk, msa, rows));
+        if (!xn8) {
+          xn8 = scratch<F8>("frow.xn8", rows * C);
+          layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(R + "/query_norm/scale", blk),
+                                                                                P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
+        }
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         const float vs = t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;     // (as the 16-bit form's below; its own cached weight)
         f8m::gemm(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? "/qkvg" : "/qkvg.vs"), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp,
@@ -626,15 +629,21 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       const float vs = BF && !smallRows && t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;
       if (smallRows) {
         // a single sequence's rows: the q/k/v/gate projection over the weight's columns (smallmsa.cuh)
-        half* xn = scratch<half>("frow.xn", rows * C);
-        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
-                                                                                  P(R + "/query_norm/offset", blk));
+        half* xn = static_cast<half*>(takeEmittedLn(R + "/query_norm", blk, msa, rows));
+        if (!xn) {
+          xn = scratch<half>("frow.xn", rows * C);
+          layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
+                                                                                    P(R + "/query_norm/offset", blk));
+        }
         sm::smallGemm<256, half, sm::SM_LIN>(xn, rows, nullptr, nullptr, sm::tiled(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp),
                                              w.qkvgBias, 4 * Wp, qkvg);
       } else {
-        half* xn = scratch<half>("frow.xn", rows * C);
-        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
-                                                                                  P(R + "/query_norm/offset", blk));
+        half* xn = static_cast<half*>(takeEmittedLn(R + "/query_norm", blk, msa, rows));
+        if (!xn) {
+          xn = scratch<half>("frow.xn", rows * C);
+          layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
+                                                                                    P(R + "/query_norm/offset", blk));
+        }
         ltGemm(xn, scaledV(w.qkvg, C, Wp, vs), qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
       }
       if (!t.msaOnes) {
@@ -1226,6 +1235,316 @@ __global__ void __launch_bounds__(128) opmOutK(const half* __restrict__ Pm, cons
     if (mi < 3) __syncwarp();
   }
 }
+#ifndef LF_OPM_LNGEMM90
+#define LF_OPM_LNGEMM90 1
+#endif
+#if LF_OPM_LNGEMM90
+namespace opm90 {
+constexpr int C = 256, N = 64, NSL = 4, RW = 2, NST = 2, NTHR = RW * 128;
+constexpr int STG = NSL * 8192;            // 32 KB per [64][256] bf16 tile
+constexpr int W_B = NSL * 8192;            // 32 KB resident K-major [64][256] f16
+constexpr int YS_B = 64 * 64 * 2;          // 8 KB per WG [64][64] f16
+constexpr int W_O = RW * NST * STG;
+constexpr int Y_O = W_O + W_B;
+constexpr int F_O = Y_O + RW * YS_B;
+constexpr int BAR_O = F_O + (4 * C + N) * 4;
+constexpr int SMEM = BAR_O + (RW * NST + 1) * 8 + 1024;
+static_assert(SMEM <= 232448, "opm90 shared memory");
+
+struct Params {
+  CUtensorMap mp;     // [rows][256] bf16: dims {256, rows, 1}, box {64, 64, 1}, 128B swizzle
+  CUtensorMap mw;     // [64][256] f16 K-major: dims {256, 64, 1}, box {64, 64, 1}, 128B swizzle
+  const float *gamma, *beta, *bias, *mask;
+  const float *rowGamma, *rowBeta;
+  void* emit;         // optional emitted f8.row.xn (__nv_fp8_e4m3*) or ln.row.xn (half*)
+  half *out0, *out1;  // [rows][32] each
+  float emitScale;
+  long long rows; int tiles;
+};
+
+__global__ void packOpmW90K(const half* __restrict__ wl, const half* __restrict__ wr, half* __restrict__ out) {
+  const int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= 64 * 256) return;
+  const int col = t >> 8, k = t & 255;
+  out[t] = (col < 32) ? wl[k * 32 + col] : wr[k * 32 + (col - 32)];
+}
+
+template <class TO_EMIT>
+__global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ Params p) {
+#if LF_GIN90
+  using namespace tr90;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  uint8_t* sW = smem + W_O;
+  float* sG = reinterpret_cast<float*>(smem + F_O);
+  float* sB = sG + C;
+  float* sRG = sB + C;
+  float* sRB = sRG + C;
+  float* sBias = sRB + C;
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + BAR_O);
+  uint64_t* wBar = full + RW * NST;
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  const bool doEmit = (p.emit != nullptr);
+  if (tid < C) {
+    sG[tid] = p.gamma[tid]; sB[tid] = p.beta[tid];
+    if (doEmit) { sRG[tid] = p.emitScale * p.rowGamma[tid]; sRB[tid] = p.emitScale * p.rowBeta[tid]; }
+  }
+  if (tid < N) sBias[tid] = p.bias ? p.bias[tid] : 0.f;
+  if (tid == 0) {
+    for (int s = 0; s < RW * NST; ++s) barInit(full + s, 1);
+    barInit(wBar, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    barExpect(wBar, W_B);
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) tma3(su(sW) + sl * 8192, &p.mw, wBar, 64 * sl, 0);
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const int stride = (int)gridDim.x * RW, first = (int)blockIdx.x * RW + wg;
+  const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  const bool issuer = wiw == 0 && lane == 0;
+  auto issue = [&](int k) {
+    const int t = first + k * stride, s = wg * NST + (k & 1);
+    const uint32_t st = su(smem) + s * STG;
+    barExpect(full + s, STG);
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) tma3(st + sl * 8192, &p.mp, full + s, 64 * sl, t * 64);
+  };
+  if (issuer) { if (nIter > 0) issue(0); if (nIter > 1) issue(1); }
+  barWait(wBar, 0);
+  const uint64_t dw = desc(su(sW));
+  const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
+  half* Ys = reinterpret_cast<half*>(smem + Y_O + wg * YS_B);
+  const int m = lane >> 3, r8 = lane & 7;
+  const uint32_t rowLd = 16u * wiw + 8u * (m & 1) + r8;
+  const int rl = 16 * wiw + g;
+  TO_EMIT* emitPtr = reinterpret_cast<TO_EMIT*>(p.emit);
+  for (int k = 0; k < nIter; ++k) {
+    const int t = first + k * stride, s = wg * NST + (k & 1);
+    const uint32_t st = su(smem) + s * STG;
+    const long long rA = (long long)t * 64 + rl, rB = rA + 8;
+    barWait(full + s, (k >> 1) & 1);
+    float sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) {
+      const uint32_t slabBase = st + (uint32_t)sl * 8192u + rowLd * 128u;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t chunk = (uint32_t)(2 * ks + (m >> 1));
+        uint32_t x0, x1, x2, x3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(slabBase + ((chunk ^ (rowLd & 7u)) << 4)) : "memory");
+        sa += (bflo(x0) + bfhi(x0)) + (bflo(x2) + bfhi(x2));
+        sb += (bflo(x1) + bfhi(x1)) + (bflo(x3) + bfhi(x3));
+      }
+    }
+    sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+    sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+    constexpr float invC = 1.f / (float)C;
+    const float meanA = sa * invC, meanB = sb * invC;
+    float va = 0.f, vb = 0.f;
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) {
+      const uint32_t slabBase = st + (uint32_t)sl * 8192u + rowLd * 128u;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t chunk = (uint32_t)(2 * ks + (m >> 1));
+        uint32_t x0, x1, x2, x3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(slabBase + ((chunk ^ (rowLd & 7u)) << 4)) : "memory");
+        float d;
+        d = bflo(x0) - meanA; va = fmaf(d, d, va); d = bfhi(x0) - meanA; va = fmaf(d, d, va);
+        d = bflo(x2) - meanA; va = fmaf(d, d, va); d = bfhi(x2) - meanA; va = fmaf(d, d, va);
+        d = bflo(x1) - meanB; vb = fmaf(d, d, vb); d = bfhi(x1) - meanB; vb = fmaf(d, d, vb);
+        d = bflo(x3) - meanB; vb = fmaf(d, d, vb); d = bfhi(x3) - meanB; vb = fmaf(d, d, vb);
+      }
+    }
+    va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
+    vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
+    const float rA_inv = rsqrtf(va * invC + 1e-5f);
+    const float rB_inv = rsqrtf(vb * invC + 1e-5f);
+
+    float acc[32];
+#pragma unroll
+    for (int e = 0; e < 32; ++e) acc[e] = 0.f;
+    fenceF(acc);
+    uint32_t fa[2][4][4];
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) {
+      const int b = sl & 1;
+      if (sl >= 2) {
+        wgWait1();
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) fenceR4(fa[b][ks]);
+      }
+      const uint32_t slabBase = st + (uint32_t)sl * 8192u + rowLd * 128u;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t chunk = (uint32_t)(2 * ks + (m >> 1));
+        uint32_t x0, x1, x2, x3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(slabBase + ((chunk ^ (rowLd & 7u)) << 4)) : "memory");
+        const int k0 = sl * 64 + 16 * ks + 2 * q;
+        const float nA0 = (bflo(x0) - meanA) * rA_inv, nA1 = (bfhi(x0) - meanA) * rA_inv;
+        const float nA2 = (bflo(x2) - meanA) * rA_inv, nA3 = (bfhi(x2) - meanA) * rA_inv;
+        const float nB0 = (bflo(x1) - meanB) * rB_inv, nB1 = (bfhi(x1) - meanB) * rB_inv;
+        const float nB2 = (bflo(x3) - meanB) * rB_inv, nB3 = (bfhi(x3) - meanB) * rB_inv;
+        const float2 g0 = *reinterpret_cast<const float2*>(sG + k0), c0 = *reinterpret_cast<const float2*>(sB + k0);
+        const float2 g1 = *reinterpret_cast<const float2*>(sG + k0 + 8), c1 = *reinterpret_cast<const float2*>(sB + k0 + 8);
+        fa[b][ks][0] = packH(fmaf(nA0, g0.x, c0.x), fmaf(nA1, g0.y, c0.y));
+        fa[b][ks][1] = packH(fmaf(nB0, g0.x, c0.x), fmaf(nB1, g0.y, c0.y));
+        fa[b][ks][2] = packH(fmaf(nA2, g1.x, c1.x), fmaf(nA3, g1.y, c1.y));
+        fa[b][ks][3] = packH(fmaf(nB2, g1.x, c1.x), fmaf(nB3, g1.y, c1.y));
+        fenceR4(fa[b][ks]);
+        if (doEmit) {
+          const int kc = 16 * ks + 2 * q;
+          const float2 rg0 = *reinterpret_cast<const float2*>(sRG + k0), rb0 = *reinterpret_cast<const float2*>(sRB + k0);
+          const float2 rg1 = *reinterpret_cast<const float2*>(sRG + k0 + 8), rb1 = *reinterpret_cast<const float2*>(sRB + k0 + 8);
+          if constexpr (std::is_same_v<TO_EMIT, __nv_fp8_e4m3>) {
+            __nv_fp8_e4m3* emS = reinterpret_cast<__nv_fp8_e4m3*>(Ys) + wiw * 2048;
+            const __nv_fp8x2_e4m3 eA0(make_float2(fmaf(nA0, rg0.x, rb0.x), fmaf(nA1, rg0.y, rb0.y)));
+            const __nv_fp8x2_e4m3 eA1(make_float2(fmaf(nA2, rg1.x, rb1.x), fmaf(nA3, rg1.y, rb1.y)));
+            const __nv_fp8x2_e4m3 eB0(make_float2(fmaf(nB0, rg0.x, rb0.x), fmaf(nB1, rg0.y, rb0.y)));
+            const __nv_fp8x2_e4m3 eB1(make_float2(fmaf(nB2, rg1.x, rb1.x), fmaf(nB3, rg1.y, rb1.y)));
+            *reinterpret_cast<uint16_t*>(emS + g * 64 + kc)           = *reinterpret_cast<const uint16_t*>(&eA0);
+            *reinterpret_cast<uint16_t*>(emS + g * 64 + kc + 8)       = *reinterpret_cast<const uint16_t*>(&eA1);
+            *reinterpret_cast<uint16_t*>(emS + (g + 8) * 64 + kc)     = *reinterpret_cast<const uint16_t*>(&eB0);
+            *reinterpret_cast<uint16_t*>(emS + (g + 8) * 64 + kc + 8) = *reinterpret_cast<const uint16_t*>(&eB1);
+          } else {
+            half* emS = Ys + wiw * 1024;
+            *reinterpret_cast<uint32_t*>(emS + g * 64 + kc)           = packH(fmaf(nA0, rg0.x, rb0.x), fmaf(nA1, rg0.y, rb0.y));
+            *reinterpret_cast<uint32_t*>(emS + g * 64 + kc + 8)       = packH(fmaf(nA2, rg1.x, rb1.x), fmaf(nA3, rg1.y, rb1.y));
+            *reinterpret_cast<uint32_t*>(emS + (g + 8) * 64 + kc)     = packH(fmaf(nB0, rg0.x, rb0.x), fmaf(nB1, rg0.y, rb0.y));
+            *reinterpret_cast<uint32_t*>(emS + (g + 8) * 64 + kc + 8) = packH(fmaf(nB2, rg1.x, rb1.x), fmaf(nB3, rg1.y, rb1.y));
+          }
+        }
+      }
+      wgFence();
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t off = (uint32_t)(sl * 8192 + ks * 32) >> 4;
+        asm volatile("{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+                     "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+                     "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+                     "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, ds, 1, 1, 1, 0;\n}\n"
+                     : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]), "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7]),
+                       "+f"(acc[8]), "+f"(acc[9]), "+f"(acc[10]), "+f"(acc[11]), "+f"(acc[12]), "+f"(acc[13]), "+f"(acc[14]), "+f"(acc[15]),
+                       "+f"(acc[16]), "+f"(acc[17]), "+f"(acc[18]), "+f"(acc[19]), "+f"(acc[20]), "+f"(acc[21]), "+f"(acc[22]), "+f"(acc[23]),
+                       "+f"(acc[24]), "+f"(acc[25]), "+f"(acc[26]), "+f"(acc[27]), "+f"(acc[28]), "+f"(acc[29]), "+f"(acc[30]), "+f"(acc[31])
+                     : "r"(fa[b][ks][0]), "r"(fa[b][ks][1]), "r"(fa[b][ks][2]), "r"(fa[b][ks][3]), "r"(wlo), "r"(whi), "r"(off));
+      }
+      wgCommit();
+      if (doEmit) {
+        __syncwarp();
+        if constexpr (std::is_same_v<TO_EMIT, __nv_fp8_e4m3>) {
+          const __nv_fp8_e4m3* emS = reinterpret_cast<const __nv_fp8_e4m3*>(Ys) + wiw * 2048;
+          const int rl_e = lane >> 2, c_e = (lane & 3) * 16;
+#pragma unroll
+          for (int step = 0; step < 2; ++step) {
+            const int rr = rl_e + step * 8;
+            const long long row = (long long)t * 64 + wiw * 16 + rr;
+            if (row < p.rows)
+              *reinterpret_cast<uint4*>(emitPtr + row * 256 + sl * 64 + c_e) = *reinterpret_cast<const uint4*>(emS + rr * 64 + c_e);
+          }
+        } else {
+          const half* emS = Ys + wiw * 1024;
+          const int rl_e = lane >> 3, c_e = (lane & 7) * 8;
+#pragma unroll
+          for (int step = 0; step < 4; ++step) {
+            const int rr = rl_e + step * 4;
+            const long long row = (long long)t * 64 + wiw * 16 + rr;
+            if (row < p.rows)
+              *reinterpret_cast<uint4*>(emitPtr + row * 256 + sl * 64 + c_e) = *reinterpret_cast<const uint4*>(emS + rr * 64 + c_e);
+          }
+        }
+        __syncwarp();
+      }
+    }
+    if (k + NST < nIter) {
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      barSync(1 + wg);
+      if (issuer) issue(k + NST);
+    }
+    wgWait0();
+    fenceF(acc);
+#pragma unroll
+    for (int b = 0; b < 2; ++b)
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) fenceR4(fa[b][ks]);
+    barSync(1 + wg);
+    const float mA = (p.mask && rA < p.rows) ? __ldg(p.mask + rA) : 1.f;
+    const float mB = (p.mask && rB < p.rows) ? __ldg(p.mask + rB) : 1.f;
+#pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const int c0 = 8 * nb + 2 * q;
+      const float2 bb = *reinterpret_cast<const float2*>(sBias + c0);
+      half2 hA = __floats2half2_rn(acc[4 * nb] + bb.x, acc[4 * nb + 1] + bb.y);
+      half2 hB = __floats2half2_rn(acc[4 * nb + 2] + bb.x, acc[4 * nb + 3] + bb.y);
+      if (p.mask) {
+        float2 fA = __half22float2(hA), fB = __half22float2(hB);
+        hA = __floats2half2_rn(fA.x * mA, fA.y * mA);
+        hB = __floats2half2_rn(fB.x * mB, fB.y * mB);
+      }
+      *reinterpret_cast<half2*>(Ys + rl * 64 + c0) = hA;
+      *reinterpret_cast<half2*>(Ys + (rl + 8) * 64 + c0) = hB;
+    }
+    barSync(1 + wg);
+    const int r_ep = wiw * 16 + (lane >> 2), c_ep = (lane & 3) * 8;
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const int rr = r_ep + step * 8;
+      const long long row = (long long)t * 64 + rr;
+      if (row < p.rows) {
+        *reinterpret_cast<uint4*>(p.out0 + row * 32 + c_ep) = *reinterpret_cast<const uint4*>(Ys + rr * 64 + c_ep);
+        *reinterpret_cast<uint4*>(p.out1 + row * 32 + c_ep) = *reinterpret_cast<const uint4*>(Ys + rr * 64 + 32 + c_ep);
+      }
+    }
+  }
+#endif
+}
+
+inline bool canRun(const float* msa, size_t rows) {
+  static const bool hopper = hopperKernels();
+  return hopper && rows >= 512 && !(rows >> 31) && rows <= ((1ULL << 40) - 1) / 512ULL && (((uintptr_t)msa & 15) == 0);
+}
+
+inline const half* packW(const half* wl, const half* wr) {
+  static LF_TLS std::map<std::pair<const half*, const half*>, half*> wCache;
+  static LF_TLS bool wHooked = false;
+  if (!wHooked) { FORGET_HOOKS.push_back([] { wCache.clear(); }); wHooked = true; }
+  auto it = wCache.find({wl, wr});
+  if (it == wCache.end()) {
+    half* d = wpool<half>(64 * 256);
+    packOpmW90K<<<(64 * 256 + 255) / 256, 256, 0, STREAM>>>(wl, wr, d);
+    pdlMarkPack();
+    it = wCache.emplace(std::make_pair(wl, wr), d).first;
+  }
+  return it->second;
+}
+
+template <class TO_EMIT>
+inline bool run(const float* msa, size_t rows, const float* s0, const float* o0,
+                const half* wl, const half* wr, const float* bias,
+                half* lt, half* rt, const float* mask,
+                const float* rowS, const float* rowO, TO_EMIT* emit, float emitScale) {
+  if (!canRun(msa, rows) || (emit && (((uintptr_t)emit & 15) != 0)) || (((uintptr_t)lt & 15) != 0) || (((uintptr_t)rt & 15) != 0)) return false;
+  const half* wPacked = packW(wl, wr);
+  Params p{};
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, msa, { 256, rows, 1 }, { 512, rows * 512 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wPacked, { 256, 64, 1 }, { 512, 64 * 512 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.gamma = s0; p.beta = o0; p.bias = bias; p.mask = mask;
+  p.rowGamma = rowS; p.rowBeta = rowO; p.emit = emit; p.emitScale = emitScale;
+  p.out0 = lt; p.out1 = rt; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64);
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed(opmLnGemm90K<TO_EMIT>, (size_t)SMEM, "opm90::opmLnGemm90K"); attr = true; }
+  trunkPdlLaunch<6>(opmLnGemm90K<TO_EMIT>, dim3((unsigned)std::min((p.tiles + RW - 1) / RW, sms)), dim3(NTHR), (size_t)SMEM, p);
+  return true;
+}
+}  // namespace opm90
+#endif
+
 inline std::pair<const half*, const float*> opmWeights(const std::string& Op, int blk, int C, int O = 32) {
   struct OpmW { const half* wt; const float* bias; };
   static LF_TLS std::map<std::pair<std::string, int>, OpmW> opmCache;
@@ -1356,8 +1675,35 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     auto ow = opmWeights(Op, blk, C, O);
     const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
     const float* msk = ones ? nullptr : msaMask;
-    if (MSA16 && msa == t.msa16)
-      withMsa16([&](auto tag) { lnGemm<256, decltype(tag)>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk); });
+    if (MSA16 && msa == t.msa16) {
+      bool opm90Done = false;
+#if LF_OPM_LNGEMM90
+      if (!MSA16_HALF && C == 256 && O == 32 && opm90::canRun(msa, rows)) {
+        const std::string rowLn = S + "msa_row_attention_with_pair_bias/query_norm";
+        const bool canEmit = t.opmFirst && S.find("extra_msa_stack") == std::string::npos;
+        if (f8m::on()) {
+          using f8m::F8;
+          const bool doEmit = canEmit && (!AF2_TIGHT || roomFor(rows * 256, { F8_ROW_LN }));
+          F8* xn8 = doEmit ? scratch<F8>(F8_ROW_LN, rows * 256) : nullptr;
+          opm90Done = opm90::run<F8>(msa, rows, s0, o0,
+                                     PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk), ow.second,
+                                     lt, rt, msk, doEmit ? P(rowLn + "/scale", blk) : nullptr, doEmit ? P(rowLn + "/offset", blk) : nullptr,
+                                     xn8, f8m::XN_SCALE);
+          if (opm90Done && doEmit) EMITTED_LN = EmittedLn{ rowLn, blk, msa, xn8, rows };
+        } else {
+          const bool doEmit = canEmit && (!AF2_TIGHT || roomFor(rows * 256 * 2, { ROW_LN }));
+          half* xn = doEmit ? scratch<half>(ROW_LN, rows * 256) : nullptr;
+          opm90Done = opm90::run<half>(msa, rows, s0, o0,
+                                       PH(Op + "/left_projection/weights", blk), PH(Op + "/right_projection/weights", blk), ow.second,
+                                       lt, rt, msk, doEmit ? P(rowLn + "/scale", blk) : nullptr, doEmit ? P(rowLn + "/offset", blk) : nullptr,
+                                       xn, 1.f);
+          if (opm90Done && doEmit) EMITTED_LN = EmittedLn{ rowLn, blk, msa, xn, rows };
+        }
+      }
+#endif
+      if (!opm90Done)
+        withMsa16([&](auto tag) { lnGemm<256, decltype(tag)>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk); });
+    }
     else if (C == 256) lnGemm<256>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
     else lnGemm<64>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
     const float one = 1.f, zero = 0.f;
