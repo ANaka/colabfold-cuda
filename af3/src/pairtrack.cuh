@@ -1877,6 +1877,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
             i8In = true;
           }
+#if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 128)
+            if (!i8In && C == 128 && K == 128 && tc5f16::triInTc16Run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                                       Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), ab, bb, t2, n, np, cs))
+              i8In = true;
+#endif
+#if !(LF_TC5_FP16 && defined(LF_AF3_MAIN_TU))
+#line 1880
+#endif
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
