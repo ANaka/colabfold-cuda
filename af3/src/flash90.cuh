@@ -249,12 +249,14 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 }
 // 64-wide heads under --fp8 --approx (Chai-1): whether flash90_d64v8_tu.cu's kernel folds them, so that gin256 packs its keys and
 // transposed e4m3 values for it. Asked once, by the writer; the attention follows GATE_OUT.kvPack.
+// Off: Chai-1 on FoldBench, two seeds, mean DockQ held (-0.08 x100 [-1.30, +1.07]) and the share of acceptable interfaces did
+// not (-0.72 points [-3.28, +1.63], the limit being -2); the f16 form below likewise (-0.55 [-1.58, +0.22]; -0.72 [-2.26, +0.68]).
 #ifndef LF_FLASH64_V8T
-#define LF_FLASH64_V8T 1
+#define LF_FLASH64_V8T 0
 #endif
 // ...and under --approx alone, its f16 form: the scale gin256F16 writes the values at for it, 1 where flash90K runs
 #ifndef LF_FLASH64_4X2
-#define LF_FLASH64_4X2 1
+#define LF_FLASH64_4X2 0
 #endif
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 static inline bool d64v8Takes(int n, int heads) {
