@@ -392,7 +392,7 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
 inline bool eligibleCard() {
 #if LF_WIDEGEMM80
   static const bool ok = [] {
-    return ccMajor() >= 8 && !hopperKernels() && fitsSmem(triInGemmSmem());
+    return bf16Kernels() && ccMajor() >= 8 && !hopperKernels() && fitsSmem(triInGemmSmem());
   }();
   return ok;
 #else
