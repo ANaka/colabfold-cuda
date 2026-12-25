@@ -989,11 +989,19 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
   }
 }
 // (Hopper: the single track's pair logits on wgmma - lnh90.cuh, included below once the helpers it shares are)
-namespace lnh90 { inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias); }
+namespace lnh90 {
+inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias);
+inline bool run16H8(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, int L, int stride);
+}
 template <int N, int C = 128>
 inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
                        half* biasOut = nullptr, int L = 0, int H = 0, int stride = 0, bool tr = false, size_t r0 = 0,
                        const float* pairMask = nullptr, const float* rowBias = nullptr) {
+  if constexpr (N == 16 && C == 128) {
+    if (biasOut && !out && H == 8 && !tr && r0 == 0 && !pairMask && !rowBias && PAIR16) {
+      if (lnh90::run16H8(true, x, scale, offset, w, biasOut, rows, L, stride)) return;
+    }
+  }
   constexpr int WARPS = 8, R = 16 * WARPS;      // (raw pointers: AF2's pair-bias pass)
   size_t smem = (size_t)R * (C + 8) * 2 + (size_t)C * (N + 8) * 2;
   WITH_PAIR_T(
