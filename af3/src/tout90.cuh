@@ -249,6 +249,7 @@ inline Folded foldLn(const half* w, const float* g, const float* b, const float*
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) { foldLnK<<<C, C, 0, STREAM>>>(w, g, b, bias0, t, bias, drop); pdlMarkPack(); }
   else {
+    CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
     foldLnK<<<C, C, 0, side>>>(w, g, b, bias0, t, bias, drop);
@@ -3426,6 +3427,7 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
     packWin8ColK<<<512, C, 0, STREAM>>>(Wp, Wgate, buf, scalesF);
     pdlMarkPack();
   } else {
+    CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     packWin8ColK<<<512, C, 0, side>>>(Wp, Wgate, buf, scalesF);
@@ -3509,6 +3511,7 @@ inline const uint8_t* tinE8Weight(const half* w) {
     tinPackE8CompWK<<<512 / 8, 256, 0, STREAM>>>(w, d);
     pdlMarkPack();
   } else {
+    CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     tinPackE8CompWK<<<512 / 8, 256, 0, side>>>(w, d);

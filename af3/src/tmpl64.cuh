@@ -1484,6 +1484,7 @@ inline void runPackSafe(Fn fn) {
   if (cap == cudaStreamCaptureStatusNone) {
     fn(STREAM);
   } else {
+    CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
     fn(side);

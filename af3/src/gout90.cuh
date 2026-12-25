@@ -708,6 +708,7 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
   else {
+    CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreate(&side));
     foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kShift, vShift, drop);
@@ -849,6 +850,7 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   uint8_t* dW = nullptr; float *dSc = nullptr, *dBi = nullptr;
+  CaptureRelaxed scope;     // (the pack may first be met inside the captured pass: NEON, 1,000 tokens at --recycles=2)
   CK(keptMalloc(&dW, (size_t)N * 128u));
   CK(keptMalloc(&dSc, (size_t)N * sizeof(float)));
   CK(keptMalloc(&dBi, (size_t)N * sizeof(float)));

@@ -589,9 +589,20 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
 // ...and for a small buffer kept for the process (a kernel's packed weights, a scale, a counter), first made wherever its kernel first
 // runs, which may be inside a graph capture: there nothing may wait for the device, so only what the pools can give back without one. From
 // the plain cudaMalloc 16 MB was refused with 11 GB idle in the pools: OpenDDE at 2,199 tokens on an L40S, "out of memory"
+// (the trunk is captured in the thread-local mode, in which an allocation or a wait on another stream is refused: "operation not
+// permitted when stream is capturing". Inside this scope the thread's mode is relaxed; outside a capture it does nothing)
+struct CaptureRelaxed {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed; bool on = false;
+  CaptureRelaxed() {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &st));
+    if ((on = st != cudaStreamCaptureStatusNone)) CK(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  ~CaptureRelaxed() { if (on) cudaThreadExchangeStreamCaptureMode(&mode); }
+  CaptureRelaxed(const CaptureRelaxed&) = delete; CaptureRelaxed& operator=(const CaptureRelaxed&) = delete;
+};
 template <class P> cudaError_t keptMalloc(P** p, size_t bytes) {
-  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
-  if (capturing == cudaStreamCaptureStatusNone) return devMalloc(p, bytes);
+  CaptureRelaxed scope;
+  if (!scope.on) return devMalloc(p, bytes);
   ++MEM_GEN;
   cudaError_t e = lfMalloc((void**)p, bytes);
   if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) {
