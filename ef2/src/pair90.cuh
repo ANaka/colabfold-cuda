@@ -1103,8 +1103,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       ln_regs(fx, sGo, sBo, lane, p.eps);
     }
     (void)vA; (void)vB;
-#pragma unroll 1
-    for (int b = 0; b < 8; ++b, ++w) {
+    auto runOutBlk = [&](int b) {
       const int sw = w % SLOTS;
       float ap[16];
       if constexpr (!EARLY) gate(w);
@@ -1162,6 +1161,14 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
         __syncwarp();
         if (lane == 0) { tma_store_3d(&p.tm_o, ob, 64 * (b >> 1), j, i); tma_commit(); }
       }
+      ++w;
+    };
+    if constexpr (LF_TRI90_UNROLL_WGMMA && EARLY) {
+#pragma unroll
+      for (int b = 0; b < 8; ++b) runOutBlk(b);
+    } else {
+#pragma unroll 1
+      for (int b = 0; b < 8; ++b) runOutBlk(b);
     }
     if constexpr (!E8G) {
 #pragma unroll
