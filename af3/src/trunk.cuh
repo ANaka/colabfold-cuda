@@ -2070,7 +2070,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
   // (Hopper FP8 e4m3 OPM: gopm8::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
   // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
-  bool opm8 = false, opm8Fused = false;
+  bool opm8 = false, opm8Fused = false, opm8_3Wg = false;
   int Sp8 = 0, np8 = 0;
   static const int opmP8Env = 1;
   constexpr float opmP8Sc = 0.125f;
@@ -2082,10 +2082,14 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         && opmFused90::canRunShape(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
         && (lnGiven || Cm == 64)) {
       Sp8 = (S + 127) & ~127;
-      np8 = (n + 15) & ~15;
+      opm8_3Wg = LF_OPM8_3WG && S > 1024 && opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
+                 && opmFused90::canRun3Wg(lfmath::allowApprox(), n);
+      np8 = opm8_3Wg ? std::max(((n + 23) / 24) * 24, (n + 15) & ~15) : ((n + 15) & ~15);
       const size_t lr8Bytes = (size_t)2 * np8 * O * Sp8;
       if (roomFor(lr8Bytes, {"opm.lr8", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
         opm8Fused = true;
+      else
+        opm8_3Wg = false;
     }
     if (opm8 && !opm8Fused) {
       // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
@@ -2123,6 +2127,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
   half* Lt16 = nullptr; half* Rt16 = nullptr;
   constexpr float opm8Sc = 4.f;
+  const float opm8ScUse = (opm8Fused && opm8_3Wg) ? (S > 4096 ? 0.25f : 0.5f) : opm8Sc;
   T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
   if (opm8Fused) {
@@ -2135,7 +2140,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmFused90::tu_runIn8(t.msa, lnGiven,
                             lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
                             lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8Sc,
+                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8ScUse,
                             lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
                             (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(), np8);
       e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * np8 * O * Sp8);
@@ -2258,15 +2263,15 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const half* weight = Wh(pre + ".outputW");
       const uint8_t* w8Ptr = nullptr; float w8Sc = 1.f;
       if (opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && getOpmW8(weight, w8Ptr, w8Sc)) {
-        const float downP8 = (std::ldexp(1.f, -shift) * opmP8Sc) / (opm8Sc * opm8Sc);
+        const float downP8 = (std::ldexp(1.f, -shift) * opmP8Sc) / (opm8ScUse * opm8ScUse);
         const float upP8 = std::ldexp(1.f, shift) / (opmP8Sc * w8Sc);
         fl90::PV_HACC_USED = true;
         float* keep = keep0 ? opm0::plane(t) : nullptr;
         opmFused90::tu_runFused8P8(Lt8, Rt8, w8Ptr, W(pre + ".outputB"), norm, pairBase(t), n, Sp8,
-                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev(), keep);
+                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev(), keep, opm8_3Wg);
         if (keep) opm0::kept(t, true);
       } else {
-        const float down = std::ldexp(1.f, -shift) / (opm8Sc * opm8Sc), up = std::ldexp(1.f, shift);
+        const float down = std::ldexp(1.f, -shift) / (opm8ScUse * opm8ScUse), up = std::ldexp(1.f, shift);
         float* keep = keep0 ? opm0::plane(t) : nullptr;
         opmFused90::tu_runFused8(Lt8, Rt8, ptc::kMajor(weight, O * O, C),
                                  W(pre + ".outputB"), norm, pairBase(t), n, Sp8, down, up, after,
