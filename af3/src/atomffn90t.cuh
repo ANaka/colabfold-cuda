@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       }
       asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
       if (wg == 0 && lane == 0) barArrive(empty);
-      if (FULL && p.lnI) {
+      if (FULL && (p.lnI & 1)) {
         // (AF3_ATOM_LNI) the ten rows' two reductions LEVEL BY LEVEL - ten independent shuffle chains in flight where the
         // loop below runs one row's ten shuffles, then the next row's: the same operations on the same operands
         float4 vc[RW];
@@ -361,7 +361,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           if constexpr (!FULL) gPre[r] = scPre[r] = shPre[r] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
       }
-      if (FULL && p.lnI) {
+      if (FULL && (p.lnI & 1)) {
         // (AF3_ATOM_LNI) the ten rows' two reductions LEVEL BY LEVEL - ten independent shuffle chains in flight where the
         // loop below runs one row's ten shuffles, then the next row's: the same operations on the same operands
         float4 vc[RW];
@@ -848,7 +848,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
         }
       }
 #if !defined(AF3_AQKV_FAST) || AF3_AQKV_FAST
-      if (FULL && p.lnI) {
+      if (FULL && (p.lnI & 1)) {
         // (AF3_ATOM_LNI) the five rows' reductions level by level (see atomFfn90LnTK): the same operations, in flight together
         float sm[RW], sq[RW];
 #pragma unroll

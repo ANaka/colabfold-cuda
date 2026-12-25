@@ -1995,6 +1995,18 @@ def zy16_expand(files, wide=False):
         # Direct QKVG calls to these four launchers remain in the base object.
         if name not in ("launchF16Tile192", "launchF16Tile256", "launchF16Tile192_3Wg", "launchF16Tile192x256_3Wg"):
             excise(h)
+    if '#include "d320_90.cuh"' in s:
+        # Keep the original 320-row launchers and runtime switch in the split.
+        # The predicate is inlined, so extract it from the same checked header.
+        d320 = get(files, "d320_90")
+        require("inline int D320 =" in d320, "Unknown D320 switch")
+        src += "extern int D320;\n"
+        src += "static " + block(d320, "inline bool useD320(", "}")
+        begin = d320.index("inline void launchF16Tile320x128_5Wg(")
+        start = d320.rindex("\ntemplate <", 0, begin) + 1
+        decl = d320[start:d320.index("{", begin)].rstrip()
+        require(decl.count("inline void ") == 1 and "{" not in decl, "Unknown D320 launcher")
+        src += decl.replace("inline void ", "void ", 1) + ";\n"
     for k in ["runF16OutZy", "runF16DownZy"]:
         h = block(s, "inline void " + k + "(", "\n}")
         proto = h.split("{", 1)[0].strip()
@@ -2622,6 +2634,11 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         # Only the bodies of the full-tile driver and its kernel may change.
         src += "bool useTokShortApprox();\n"
         src += block(s, "struct LayR3W {") + block(s, "struct LayR3W3 {")
+        if "tok90R3FullW128K(" in s:
+            # The W128 kernel stays in the split and in the source fingerprint.
+            src += "bool tokS192ShortOn();\n" + block(s, "struct LayR3W_W128 {")
+            start, body, _ = span(s, "tok90R3FullW128K")
+            src += s[start:body].rstrip() + ";\n"
         i, j, z = span(s, "tok90R3FullK")
         src += s[i:j].rstrip() + ";\n"
         fun = block(s, "inline void runR3Full(", "\n}")
@@ -2735,6 +2752,10 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     src += tok_host_declarations(declared)
     if "inline int tok5s3qGenEnv(" in s:
         src += block(s, "inline int tok5s3qGenEnv(", "}").replace("inline int tok5s3qGenEnv(", "static inline int tok5s3qGenEnv(", 1)
+    if "inline int tok5s3qLw32Env(" in s:
+        src += block(s, "inline int tok5s3qLw32Env(", "}").replace("inline int tok5s3qLw32Env(", "static inline int tok5s3qLw32Env(", 1)
+    if "inline bool tok5s3qLw32Env(" in s:
+        src += block(s, "inline bool tok5s3qLw32Env(", "}").replace("inline bool tok5s3qLw32Env(", "static inline bool tok5s3qLw32Env(", 1)
     fun = block(s, "inline void run2x2(", "\n}")
     src += tok_epi_decl(s, fun)
     decl = fun.split("{", 1)[0].removeprefix("inline ")
@@ -2917,7 +2938,15 @@ namespace tri90 {int smCount();}
         + block(s, "inline bool atomLnInterleaved(", "\n}")
         + block(s, "inline bool atomG306bOn(", "\n}")
     )
+    if "inline bool atomPf1On(" in s:
+        src += "static " + block(s, "inline bool atomPf1On(", "\n}")
     src += affn_fusion_declarations(s, launchers)
+    # Reuse the split's atom-path policy, including its precision guard.
+    for helper in ("atomsAsNRule", "atomFfnKeepsF16"):
+        marker = "inline bool " + helper + "("
+        if marker in s:
+            decl = block(s, marker, "{").split("{", 1)[0].strip()
+            src += decl.removeprefix("inline ") + ";\n"
     src += "bool atomsAsN(size_t);\n" + block(
         t, "template <int NA, bool HAS_TR2, bool SACT = false, bool REG_ACT = false> struct TLay {"
     )

@@ -6064,13 +6064,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         };
         uint32_t hold[KBH], bufA[16], bufB[16];
         auto biasTo = [&](int t, int s, uint32_t (&S)[16], auto lastTag) __attribute__((always_inline)) {
+          uint32_t r4[4];
+          if constexpr (KBH < 16) {
+            const uint32_t b0Addr = bBase0 + (uint32_t)s * STG + (uint32_t)bIdx * BIAS_B;
+            uint32_t a;
+            if constexpr (BT) { a = b0Addr + 6144u; ldsm4xT(r4, a); }
+            else { asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); ldsm4x(r4, a); }
+          }
 #pragma unroll
           for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S[i]) : "r"(hold[i]));
           if constexpr (KBH < 16) {
-            const uint32_t b0Addr = bBase0 + (uint32_t)s * STG + (uint32_t)bIdx * BIAS_B;
-            uint32_t a, r4[4];
-            if constexpr (BT) { a = b0Addr + 6144u; ldsm4xT(r4, a); }
-            else { asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); ldsm4x(r4, a); }
             S[12] = r4[0]; S[13] = r4[1]; S[14] = r4[2]; S[15] = r4[3];
             if constexpr (decltype(lastTag)::value) {
               const int baseJ = t * BK + 2 * tig;
@@ -6093,8 +6096,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         for (int i = 0; i < KBH; ++i) hold[i] = bufA[i];
         // (on entry: bufA holds row 0's bias, bufB is free, nothing is in flight: a group open across the loop edge serializes every group, C7514)
         auto runStep4P = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+          if constexpr (KBH < 16) {
+#pragma unroll
+            for (int i = KBH; i < 16; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(bufB[i]) : "r"(bufA[i]));
+          }
           issueQK_BS(0, curS, bufA);
-          biasTo(t, curS, bufB, curLast);
+#pragma unroll
+          for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(bufB[i]) : "r"(hold[i]));
           issueQK_BS(1, curS, bufB);
           wait1(); fenceR(bufA);                   // (QK 0 done, QK 1 runs under row 0's exps)
           softmaxOnly(0, bufA, a0, thresh0, bFold0, firstTag, curW);
@@ -6121,10 +6129,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
             loadBiasBS(bIdx, t + 1, nxtS, bufA, nxtW, nxtLast);
-#pragma unroll
-            for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(hold[i]) : "r"(bufA[i]));
             wgWait0(); fenceR(bufB); a3.fence();
             if (lane == 0) barArrive(empty + curS);
+#pragma unroll
+            for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(hold[i]) : "r"(bufA[i]));
             curS = nxtS; curPh = nxtPh;
           } else {
             wgWait0(); fenceR(bufB); a3.fence();

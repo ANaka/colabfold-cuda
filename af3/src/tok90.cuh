@@ -2323,6 +2323,12 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
         tma3(stT + (uint32_t)(i * L::BIAS_T), &p.mbT, full + 3, 6 * BK, bQtOf(i) * BQ, h);
     }
   }
+  float2 qbb[6];
+  if (wg < nAct) {
+#pragma unroll
+    for (int i = 0; i < 6; ++i)
+      qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
+  }
   __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (wg >= nAct) return;
@@ -2338,11 +2344,6 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   if (tid == 64) {
     issueFull(1, 1, !bPre);
   }
-
-  float2 qbb[6];
-#pragma unroll
-  for (int i = 0; i < 6; ++i)
-    qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   barWait(qFull, 0);

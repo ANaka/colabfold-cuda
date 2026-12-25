@@ -3711,6 +3711,7 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
   const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
 
   if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
     fence_barrier_init();
@@ -3720,6 +3721,17 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
       tma_load_2d(sB + 128 * BK * 2, &p.tmW, bars + 0, 0, n0 + 128);
     }
   }
+  __syncthreads();
+  static_assert(ST * 8 <= 96, "#643 spare word");
+  if (tid == 384 - 1) {
+    uint32_t t643 = (uint32_t)p.M;
+    if (p.warm != nullptr) {
+      uint32_t w643;
+      asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w643) : "l"(p.warm) : "memory");
+      t643 ^= w643;
+    }
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
+  }
   PDL_WAIT();
   PDL_TRIGGER();
   if (tid == 0) {
@@ -3727,6 +3739,8 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
       tma_load_2d(sA,               &p.tmX, bars + 0, 0, m0);
       tma_load_2d(sA + 96 * BK * 2, &p.tmX, bars + 0, 0, m0 + 96);
     }
+  }
+  if (tid == 32) {
 #pragma unroll
     for (int s = 1; s < ST; ++s) {
       if (s < nch) {
@@ -3738,7 +3752,6 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
       }
     }
   }
-  __syncthreads();
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));
@@ -3827,6 +3840,7 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile192x256_3WgZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     F16N256P p{};
+    p.warm = wKMajorPerm32;
     makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
@@ -3837,6 +3851,7 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(f16Tile192x256_3WgZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   F16N256P p{};
+  p.warm = wKMajorPerm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
@@ -3854,6 +3869,7 @@ inline void launchF16Tile192x256_3WgFuseRes(const half* x, const half* wKMajorPe
   static LF_TLS bool attrH = false;
   if (!attrH) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
   F16N256P p{};
+  p.warm = wKMajorPerm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, BK, 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = fr.liveM;

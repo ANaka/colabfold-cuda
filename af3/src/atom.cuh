@@ -487,6 +487,7 @@ struct Params {
   CUtensorMap mKv;        // halfs [256][live rows][samples], box [64][128][1], 128-byte swizzle
   const half* qg; const float* qBias; const half* plH; half* out;
   int subsets, kBase, kLo, kHi; float scale, outScale;
+  int pfGate; // (#949: CUDA 13 CCTL.E.PF1 of deferred ga/gb in PVH form; fits in existing alignas(64) padding)
 };
 __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ void barInit(uint64_t* b, int n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(n) : "memory"); }
@@ -650,6 +651,13 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_const
     mmaQK128H(sh, a2, desc128(uK + 64));
     mmaQK128H(sh, a3, desc128(uK + 96));
     wgCommit();
+    // (#949: CUDA 13 CCTL.E.PF1 of deferred gate rows ga/gb in idle QK shadow; 0 extra regs, 0 spills, bit-exact.
+    //  wiw < 2 && tig == 0 covers both heads hBase and hBase+1 per row because p.qg row pitch is 256 halfs = 512 B (128B-aligned).)
+    // (#949) prefetch.global.L1 on ga/gb assumes QKV output row pitch is 128-B aligned (256 halves = 512 B/row -> wiw<2 && tig==0 covers both warp-pair heads)
+  if (p.pfGate && wiw < 2 && tig == 0) {
+      asm volatile("prefetch.global.L1 [%0];\n prefetch.global.L1 [%1];\n"
+                   :: "l"(qrow + 128), "l"(qrow + 8 * 256 + 128));
+    }
     wgWait0();
 #pragma unroll
     for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(sh[i]));
@@ -1868,6 +1876,8 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           wp.qg = (const half*)qg; wp.qBias = qBias; wp.plH = plH; wp.out = (half*)gathered;
           wp.subsets = subs; wp.kBase = wgPlan.kBase; wp.kLo = wgPlan.kLo; wp.kHi = wgPlan.kHi;
           wp.scale = 1.f / sqrtf((float)D); wp.outScale = outScale;
+          static const bool wgPfEnv = !(getenv("AF3_ATOM_WG_PF") && !atoi(getenv("AF3_ATOM_WG_PF")));
+          wp.pfGate = wgPfEnv ? 1 : 0;
           static const bool wgPvhEnv = !(getenv("AF3_ATOM_WG_PVH") && !atoi(getenv("AF3_ATOM_WG_PVH")));
           const bool wgUsePvh = wgWantF16 && wgPvhEnv && haccOk;
           if (wgUsePvh) fl90::PV_HACC_USED = true;

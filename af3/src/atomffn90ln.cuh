@@ -103,6 +103,10 @@ inline bool atomLnInterleaved() {
   static const bool on = !(getenv("AF3_ATOM_LNI") && !atoi(getenv("AF3_ATOM_LNI")));
   return on;
 }
+inline bool atomPf1On() {
+  static const bool on = !(getenv("AF3_ATOM_PF") && !atoi(getenv("AF3_ATOM_PF")));
+  return on;
+}
 
 // D[64 x 64 f32] (+)= A[64 x 16 f16] B[16 x 64 f16], both K-major shared-memory descriptors
 template <int SD>
@@ -1379,6 +1383,16 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  if constexpr (S5 && COND16) {
+    if ((p.lnI & 2) && !p.out && (lane & 15) == 0) {
+#pragma unroll
+      for (int d = 0; d < 3; ++d) {
+        const int pr = pos0 + d;
+        if ((!G306B || d < 2 || s0 >= 3) && pr < p.q1)
+          asm volatile("prefetch.global.L1 [%0];\n" :: "l"(reinterpret_cast<const uint2*>(p.tg16 + (size_t)pr * 128) + lane));
+      }
+    }
+  }
 
   float o[64];
 #pragma unroll
@@ -2023,6 +2037,18 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
+  if ((p.lnI & 2) && (lane & 7) == 0) {
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+      const int pr = pos0 + d;
+      if ((!G306B || d < 2 || s0 >= 3) && pr < p.q1) {
+        if ((lane & 15) == 0)
+          asm volatile("prefetch.global.L1 [%0];\n" :: "l"(reinterpret_cast<const uint2*>(p.tg16 + (size_t)pr * 128) + lane));
+        asm volatile("prefetch.global.L1 [%0];\n prefetch.global.L1 [%1];\n"
+                     :: "l"(p.qScSh16 + (size_t)pr * 32 + lane), "l"(p.kScSh16 + (size_t)pr * 32 + lane));
+      }
+    }
+  }
 
   float o[64];
 #pragma unroll
@@ -2649,6 +2675,16 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   if (tid == 128) tma3(slot0 + WUP_B, &p.tm_dn, full, 0, 0, 1);   // chunk 1's down weights over the dead TR2 result
+  if constexpr (S5 && COND16) {
+    if ((p.lnI & 2) && !p.out && (lane & 15) == 0) {
+#pragma unroll
+      for (int d = 0; d < 3; ++d) {
+        const int pr = pos0 + d;
+        if ((!G306B || d < 2 || s0 >= 3) && pr < p.q1)
+          asm volatile("prefetch.global.L1 [%0];\n" :: "l"(reinterpret_cast<const uint2*>(p.tg16 + (size_t)pr * 128) + lane));
+      }
+    }
+  }
 
   constexpr int OSTR = 132;
   float* sO0 = reinterpret_cast<float*>(smem);
@@ -3742,6 +3778,19 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   if (tid == 128) tma3(slot0 + WUP_B, &p.tm_dn, full, 0, 0, 1);   // chunk 1's down weights over the dead TR2 result
+  // (#947: CUDA 13 CCTL.E.PF1 of epilogue tg16 & fused QKV qScSh16/kScSh16 before FFN loop; 0 extra regs, 0 spills, bit-exact)
+  if ((p.lnI & 2) && (lane & 7) == 0) {
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+      const int pr = pos0 + d;
+      if ((!G306B || d < 2 || s0 >= 3) && pr < p.q1) {
+        if ((lane & 15) == 0)
+          asm volatile("prefetch.global.L1 [%0];\n" :: "l"(reinterpret_cast<const uint2*>(p.tg16 + (size_t)pr * 128) + lane));
+        asm volatile("prefetch.global.L1 [%0];\n prefetch.global.L1 [%1];\n"
+                     :: "l"(p.qScSh16 + (size_t)pr * 32 + lane), "l"(p.kScSh16 + (size_t)pr * 32 + lane));
+      }
+    }
+  }
 
   constexpr int OSTR = 132;
   float* sO0 = reinterpret_cast<float*>(smem);
@@ -5053,7 +5102,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.scSh16 = scSh16; p.gate16 = gate16; p.tg16 = tg16; p.actIn16 = actIn16; p.actOut16 = actOut16;
   p.out = out; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; p.eps = eps; p.roundOut = roundOut; p.act16Out = act16Out;
-  p.lnI = atomLnInterleaved() ? 1 : 0;
+  p.lnI = (atomLnInterleaved() ? 1 : 0) | (atomPf1On() ? 2 : 0);
   // the atoms-as-N kernel when 80-atom tiles take fewer rows a busiest SM (atomsAsN; AF3_AFFNT=0: never, =2: always)
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   static const bool sactOn = !(getenv("AF3_ATOM_SACT") && !atoi(getenv("AF3_ATOM_SACT")));
