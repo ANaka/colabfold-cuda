@@ -1496,10 +1496,12 @@ static int foldMain(int argc, char** argv) {
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
+      const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
       hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
-                                                         kOrder = std::move(kOrder), atomOrder,
+                                                         kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
+        struct FailMode { bool prev; FailMode(bool v) : prev(lfdone::failThrows) { lfdone::failThrows = v; } ~FailMode() { lfdone::failThrows = prev; } } fm(failThrows);
         try {
           chainNames() = ids;  // The writer thread has its own chain labels.
           // (the PAE's text beside the structure's file)
@@ -1510,7 +1512,8 @@ static int foldMain(int argc, char** argv) {
             if (many) {
               if (dp->path != "/dev/null")
                 paeText = std::async(std::launch::async, [slot, n] { return matrixText2(confidencePae(*slot), n); });
-              structure = std::async(std::launch::async, [dp, &ids, myOrder = std::move(kOrder)]() mutable {
+              structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
+                FailMode sfm(failThrows);
                 try {
                   chainNames() = ids;
                   auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
@@ -1527,7 +1530,8 @@ static int foldMain(int argc, char** argv) {
           dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
           if (!many) return;
           if (!structure.valid()) {
-            structure = std::async(std::launch::async, [dp, &ids, myOrder = std::move(kOrder)]() mutable {
+            structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
+              FailMode sfm(failThrows);
               try {
                 chainNames() = ids;
                 auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
@@ -1549,7 +1553,12 @@ static int foldMain(int argc, char** argv) {
     }
     CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
-    for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    std::string hostErr;
+    for (auto& w : hostWork) {
+      try { w.get(); }
+      catch (const std::exception& e) { if (hostErr.empty()) hostErr = e.what(); }
+    }
+    if (!hostErr.empty()) lfFailJob("Error: " + hostErr);
     if (fl90::pvOverflowed()) {
       if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
       fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
@@ -1566,7 +1575,10 @@ static int foldMain(int argc, char** argv) {
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
-      if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
+      if (!std::isfinite(dp->score)) {
+        char buf[96]; snprintf(buf, sizeof buf, "sample %d: ranking score %f is not finite", dp->k, dp->score);
+        lfFailJob(buf);
+      }
       // (Boltz's affinity head reads the pass's sample of highest ipTM: boltz2.py argsort(iptm, descending)[0])
       if (affinityPass && dp->ck.iptm == dp->ck.iptm && (affinityX.empty() || dp->ck.iptm > affinityIptm)) {
         affinityIptm = dp->ck.iptm; affinityX = dp->xk;
@@ -1613,7 +1625,7 @@ static int foldMain(int argc, char** argv) {
     if (lastGroup && !pvOverflow && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
     if (lastGroup && !pvOverflow && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
       const int n = t.n;
-      if (affinityX.empty()) { fprintf(stderr, "Boltz-2's affinity pass: no sample has an ipTM to choose by\n"); lfExit(1); }
+      if (affinityX.empty()) lfFailJob("Boltz-2's affinity pass: no sample has an ipTM to choose by");
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
       const int* pbI = M.i("batch.tokenAtomsToPseudoBeta.indices");
       const float* pbM = M.f("batch.tokenAtomsToPseudoBeta.mask");
@@ -1621,7 +1633,7 @@ static int foldMain(int argc, char** argv) {
       auto flagAt = [&](const char* k, int i) { return M.has(k) && M.i(k)[i] != 0; };
       std::vector<float> host((size_t)n * 5);      // rep (n x 3: Boltz's token_to_rep_atom, AF3's pseudo-beta), binder, receptor
       for (int i = 0; i < n; ++i) {
-        if (!(pbM[i] > 0)) { fprintf(stderr, "token %d has no representative atom for the affinity head\n", i); lfExit(1); }
+        if (!(pbM[i] > 0)) lfFailJob("token " + std::to_string(i) + " has no representative atom for the affinity head");
         for (int k = 0; k < 3; ++k) host[(size_t)i * 3 + k] = affinityX[(size_t)pbI[i] * 3 + k];
         host[(size_t)n * 3 + i] = binderOf[i] ? 1.f : 0.f;
         host[(size_t)n * 4 + i] = flagAt("batch.isDna", i) || flagAt("batch.isRna", i) || flagAt("batch.isLigand", i) ? 0.f : 1.f;
@@ -1641,7 +1653,7 @@ static int foldMain(int argc, char** argv) {
     if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
     // (with several samples the best one's files are these already, but for the structure's name: copied, not rendered again)
     const std::string bestStem = many && bestPath != "/dev/null" ? bestPath.substr(0, bestPath.size() - ext.size()) : std::string();
     if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", stem + "_summary_confidences.json") ||
@@ -1804,9 +1816,13 @@ static int foldMain(int argc, char** argv) {
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
-      int code = affinityChain.empty() ? runInput(0) : foldWithAffinity();
+      int code = 1;
+      try { code = affinityChain.empty() ? runInput(0) : foldWithAffinity(); }
+      catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaDeviceSynchronize());
       freeTrunk(t); CHIRALITY = Chirality{};
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);
