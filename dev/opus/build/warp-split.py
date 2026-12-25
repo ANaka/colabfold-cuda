@@ -178,9 +178,10 @@ def frontend(work, flags, folder):
     pins["registered"](folder / "stub.c")
 
 
-def scan(folder, i):
-    raw = folder / f"p{i}.raw.o"
+def scan(folder, i, probe=False):
+    raw = folder / (f"p{i}.cubin" if probe else f"p{i}.raw.o")
     refs = set()
+    seen = set() if probe else None
     count = 0
     current = None
     with (
@@ -190,13 +191,18 @@ def scan(folder, i):
         for line in proc.stdout:
             if b"Function :" in line:
                 current = line.split()[2].rstrip(b":").decode()
+                if probe:
+                    seen.add(current)
                 count += 1
             if b"c[0x4]" in line:
                 ensure(current, "Unattributed device-global reference")
                 refs.add(current)
         ensure(proc.wait() == 0 and count > 0, f"Failed disassembly scan of part {i}")
     (folder / f"p{i}.gl").write_text(f"#functions {count}\n" + "".join(k + "\n" for k in sorted(refs)))
-    return refs & pins["names"](folder / f"part{i}.syms")
+    owners = pins["names"](folder / f"part{i}.syms")
+    if probe:
+        ensure(owners <= seen, f"Incomplete discovery image for part {i}")
+    return refs & owners
 
 
 def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra, workers):
@@ -270,7 +276,8 @@ def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra,
     return current, False
 
 
-def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_threads=0, split_compile=4):
+def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_threads=0, split_compile=4, discover=False):
+    ensure(not discover or previous is None, "Discovery is only for cold splits")
     workers = n + 3 if jobs is None else min(jobs, n + 3)
     ensure(workers >= 1, "Use at least one worker")
     ensure(nvcc_threads >= 0 and split_compile >= 0, "CUDA compiler thread counts cannot be negative")
@@ -313,20 +320,21 @@ def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_thread
     pair = folder / "fp8pair.o"
     ids = range(n + 1)
 
-    def compile_part(i, stop=None):
-        inc = folder / f"part{i}.inc"
+    def compile_part(i, stop=None, *, probe=False):
+        out = folder / "discovery" if probe else folder
+        inc = out / f"part{i}.inc"
         cmd = [
             *flags,
             "--time",
-            str(folder / f"p{i}.csv"),
+            str(out / f"p{i}.csv"),
             "-I" + str(work / "src"),
             f'-DSP_LIST="{inc}"',
-            "-c",
+            "--cubin" if probe else "-c",
             str(wrapper),
             "-o",
-            str(folder / f"p{i}.raw.o"),
+            str(out / (f"p{i}.cubin" if probe else f"p{i}.raw.o")),
         ]
-        log = folder / f"p{i}.log"
+        log = out / f"p{i}.log"
         if stop is None:
             run(cmd, work, log)
         else:
@@ -337,7 +345,7 @@ def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_thread
                     if stop.wait(0.1):
                         return
                 ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
-        print("Compiled part", i, flush=True)
+        print("Probed part" if probe else "Compiled part", i, flush=True)
 
     def build_extra():
         run([*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log")
@@ -355,6 +363,23 @@ def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_thread
             print(f"Front end {time.monotonic() - start:.1f} s", flush=True)
             keep = pins["preflight"](previous, folder / "stub.c", True) if previous else set()
             extra.result()
+
+    # Use device images only to suggest initial pins. Never link them.
+    # The ordinary object builds, scans and validation below are mandatory.
+    if discover:
+        probes = folder / "discovery"
+        probes.mkdir()
+        assign(folder / "stub.c", probes, n, keep)
+        sides = range(1, n + 1)
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(lambda i: compile_part(i, probe=True), sides))
+                keep.update(*pool.map(lambda i: scan(probes, i, probe=True), sides))
+        finally:
+            for i in sides:
+                (probes / f"p{i}.cubin").unlink(missing_ok=True)
+        (probes / "pins").write_text("".join(k + "\n" for k in sorted(keep)))
+        print("Device-only discovery found", len(keep), "pins", flush=True)
 
     def layout(i):
         return tuple(
@@ -436,7 +461,13 @@ def main():
         action="store_true",
         help="Compile using a previous assignment while regenerating and comparing every assignment file",
     )
+    parser.add_argument(
+        "--discover-pins", action="store_true",
+        help="Cold builds only. Scan device images before compiling the objects for linking",
+    )
     args = parser.parse_args()
+    if args.discover_pins and (args.previous or args.replay):
+        parser.error("--discover-pins is only for cold splits")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     if min(args.nvcc_threads, args.split_compile) < 0:
@@ -454,7 +485,7 @@ def main():
     prev = args.previous.resolve(strict=True) if args.previous else None
     split_build(
         args.src, root, prev, args.parts, args.overlap_front_end,
-        jobs=args.jobs, nvcc_threads=args.nvcc_threads, split_compile=args.split_compile,
+        jobs=args.jobs, nvcc_threads=args.nvcc_threads, split_compile=args.split_compile, discover=args.discover_pins,
     )
 
 

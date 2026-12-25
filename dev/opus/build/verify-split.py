@@ -259,6 +259,26 @@ void launch(Param a) {
                 raise RuntimeError("Expected 12 CUDA functions")
             return result
 
+        discovery = tmp / "discovery"
+        out = call(*opts, "--slot", discovery, "--jobs", "2", "--discover-pins")
+        print(out)
+        reports = discovery / ".sp/discovery"
+        if out.count("Probed part") != 2 or out.count("Compiled part") != 3 or "Repeating with" in out:
+            raise RuntimeError("Expected two device probes and one complete object pass")
+        if {p.name for p in reports.glob("*.csv")} != {"p1.csv", "p2.csv"}:
+            raise RuntimeError("Missing or unexpected discovery timings")
+        for pinfile in (reports / "pins", discovery / ".sp-pin"):
+            if pinfile.read_bytes() != (same / ".sp-pin").read_bytes():
+                raise RuntimeError("Discovery missed a pin")
+        if any(reports.glob("*.cubin")) or instructions(discovery) != instructions(same):
+            raise RuntimeError("Unexpected intermediate images or different linked instructions")
+        print(call("--replay", discovery))
+        invalid = tmp / "bad-discovery"
+        call(*opts, "--slot", invalid, "--discover-pins", "--previous", base, expected=False)
+        call("--replay", discovery, "--discover-pins", expected=False)
+        if invalid.exists():
+            raise RuntimeError("Discovery accepted with a previous assignment")
+
         candidate = instructions(same)
         if candidate != instructions(new) or candidate == instructions(base):
             raise RuntimeError("Edited code did not match across the two build methods")

@@ -56,6 +56,15 @@ are assigned to objects and checks the device-global scan reports. The last comm
 compiles the host launcher and checks its dependencies against the matching split.
 Omit `--dispatcher tt16` to check every launcher. The source must still match the split.
 
+For a first build where most side parts will need to move templates to main,
+try `--discover-pins`. It compiles temporary device images for the side parts
+with `nvcc --cubin` to find initial pins without compiling disposable host code.
+It then compiles all objects with the usual flags, scans every side again and
+retries if needed. Only the ordinary objects can be linked. Discovery reports
+are in `.sp/discovery/`. The temporary cubins are removed after scanning.
+Skip this option if few parts need a retry or the split can finish in one pass.
+It cannot be combined with `--previous` or `--replay`.
+
 Keep `--parts` fixed for comparisons. It controls which templates compile together.
 Reduce `--jobs` on shared machines. For tighter memory limits, try `--nvcc-threads 1 --split-compile 1`.
 To test the builder on small CUDA fixtures, run `python3 -B "$tools/verify-split.py"`.
