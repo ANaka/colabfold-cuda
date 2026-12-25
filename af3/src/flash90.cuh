@@ -263,7 +263,11 @@ static inline bool d64v8Takes(int n, int heads) {
 }
 static inline float d64f16VScale(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_FLASH64_4X2 && heads == 4 && sms >= 114 && n >= 193 && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD ? 0.03125f : 1.f;
+  // The kernel it replaces takes query tiles in pairs, so an odd number of them leaves half a pair idle; this one wins there and
+  // nowhere else. H100, 24 lengths, the fold's GPU time: 17 tiles -2 to -3%, 19 -4%, 21 -1 to -3%, 23 -2%, 25 -6%; an even number
+  // +0.2 to +2.4%, 15 tiles or fewer about even or behind, 29 +4%.
+  const int qt = (n + 63) / 64;
+  return LF_FLASH64_4X2 && heads == 4 && sms >= 114 && (qt & 1) && qt >= 17 && qt <= 25 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD ? 0.03125f : 1.f;
 }
 #endif
 static inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
