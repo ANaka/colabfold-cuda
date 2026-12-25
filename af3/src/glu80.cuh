@@ -72,12 +72,14 @@ template <> G80_DEVI uint32_t pack2<half>(float lo, float hi) { __half2 v = __fl
 // (the MSA's transition: its rows are f32, and folding from them rounded to 16 bits is the form the header says was not taken)
 // BS64 (PLAIN only): the gated rows written as silu(a) * b / 64 - BioEmu2's f16 SwiGLU, whose fc3 takes them back at alpha 64
 // HX: the pair is stored in FP16 (pair16.h), so x and wt are f16 and the product is the f16 one
-template <class OT, bool PLAIN = false, bool BS64 = false, bool HX = false>
+// ST: the ring's stages (3, 48 KB: two blocks on an SM of 100 KB). RND: a and b through f16 before the SiLU and the SiLU swigluK's, so
+// the output is the f16 GEMM's and swigluK's to the bit
+template <class OT, bool PLAIN = false, bool BS64 = false, bool HX = false, int ST = STAGES, bool RND = false>
 __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ wt,
                                                const float2* __restrict__ st, const float* __restrict__ cs, const float* __restrict__ bs,
                                                OT* __restrict__ out, long long rows, int C, int I) {
   extern __shared__ __align__(16) uint8_t smem[];
-  __nv_bfloat16* sm = reinterpret_cast<__nv_bfloat16*>(smem);        // [STAGES][(BM + BN) rows][LDS]: the pair's rows, then W's
+  __nv_bfloat16* sm = reinterpret_cast<__nv_bfloat16*>(smem);        // [ST][(BM + BN) rows][LDS]: the pair's rows, then W's
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp & 3, wn = warp >> 2;
   const long long m0 = (long long)blockIdx.y * BM;
   const int n0 = blockIdx.x * BN, kc = C / BK;
@@ -97,11 +99,14 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
       gBase[p] = x + (valid[p] ? r : 0) * C + c8;
     } else {
       valid[p] = true;
-      gBase[p] = wt + (size_t)(n0 + row - BM) * C + c8;
+      int col = n0 + row - BM;
+      // (RND: wt is ptc::kMajor's, W1's own column order - foldK's map here)
+      if constexpr (RND) { const int m = col % (BN / 2); col = col / BN * (BN / 2) + col % BN / (BN / 2) * 32 + m % 32 + (m >= 32 ? I : 0); }
+      gBase[p] = wt + (size_t)col * C + c8;
     }
   }
   auto issue = [&](int k) {
-    __nv_bfloat16* s = sm + (k % STAGES) * STAGE_ELEMS;
+    __nv_bfloat16* s = sm + (k % ST) * STAGE_ELEMS;
     const size_t kOff = (size_t)k * BK;
 #pragma unroll
     for (int p = 0; p < NP; ++p) cp16(su32(s + dstOff[p]), gBase[p] + kOff, valid[p]);
@@ -116,13 +121,13 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
   const int aRow0 = wm * 32 + (lane & 15), aColBase = (lane >> 4) * 8;
   const int bRowBase = wn * 64 + (lane & 7) + 8 * (lane >> 4), bColBase = ((lane >> 3) & 1) * 8;
 #pragma unroll
-  for (int s = 0; s < STAGES - 1; ++s) { if (s < kc) issue(s); cp_commit(); }
+  for (int s = 0; s < ST - 1; ++s) { if (s < kc) issue(s); cp_commit(); }
   for (int k = 0; k < kc; ++k) {
-    cp_wait<STAGES - 2>();
+    cp_wait<ST - 2>();
     __syncthreads();                                   // stage k landed for every thread; stage k - 1 read by every warp
-    if (k + STAGES - 1 < kc) issue(k + STAGES - 1);
+    if (k + ST - 1 < kc) issue(k + ST - 1);
     cp_commit();
-    const __nv_bfloat16* sA = sm + (k % STAGES) * STAGE_ELEMS;
+    const __nv_bfloat16* sA = sm + (k % ST) * STAGE_ELEMS;
     const __nv_bfloat16* sB = sA + BM * LDS;
 #pragma unroll
     for (int kk = 0; kk < BK; kk += 16) {
@@ -154,7 +159,7 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
   // PRO 6000 agent's 3cd92b7 - where a thread stored each pair with a four-byte store)
   __syncthreads();
   constexpr int LDO = 80;
-  static_assert((NTHR / 32) * 16 * LDO <= SMEM, "the output tiles fit in the stages");
+  static_assert((NTHR / 32) * 16 * LDO <= ST * STAGE_ELEMS * 2, "the output tiles fit in the stages");
   uint8_t* Os = smem + (size_t)warp * 16 * LDO;
   float2 ca[4], cb[4], ba[4], bb[4];
   if constexpr (!PLAIN) {
@@ -176,8 +181,13 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
       if constexpr (PLAIN) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-          const float ya = acc[i][j][e];
-          h[e] = ya * sigm(ya) * (BS64 ? acc[i][j + 4][e] * (1.f / 64.f) : acc[i][j + 4][e]);
+          if constexpr (RND) {
+            const float ya = __half2float(__float2half(acc[i][j][e])), yb = __half2float(__float2half(acc[i][j + 4][e]));
+            h[e] = ya * sigmH(ya) * yb;
+          } else {
+            const float ya = acc[i][j][e];
+            h[e] = ya * sigm(ya) * (BS64 ? acc[i][j + 4][e] * (1.f / 64.f) : acc[i][j + 4][e]);
+          }
         }
       } else {
 #pragma unroll
@@ -371,5 +381,20 @@ inline void upPlainW(const half* xn, size_t rows, int C, int I, const half* w, O
 template <class OT>
 inline void upPlain(const half* xn, size_t rows, int C, int I, const std::string& pre, OT* gated) {
   upPlainW<OT>(xn, rows, C, I, plainWeight(pre, C, I), gated);
+}
+// the same, bit for bit linear<half, half>'s and swiglu's: the denoiser's transition on an RTX PRO 4000 / 50 (sm_120), 3 stages
+#ifndef LF_DT_UPGLU12
+#define LF_DT_UPGLU12 1
+#endif
+inline bool useExact12(int C, int I) {
+  return LF_DT_UPGLU12 && ccOf() == 120 && bf16Kernels() && C % 64 == 0 && I % 64 == 0;
+}
+// w: W1 [2I][C] (ptc::kMajor's)
+inline void upExact12(const half* xn, size_t rows, int C, int I, const half* w, half* gated) {
+  constexpr int ST = 3; constexpr size_t smem = ST * STAGE_ELEMS * 2;
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((upK<half, true, false, false, ST, true>), smem, "glu80::upK exact"); attr = true; }
+  upK<half, true, false, false, ST, true><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, smem, STREAM>>>(
+    reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
 }
 }  // namespace glu80
