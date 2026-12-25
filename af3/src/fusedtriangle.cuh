@@ -1026,10 +1026,13 @@ constexpr size_t gridInSmem(int warps, int nc = 64, int C = 128) {
   size_t xr = (size_t)16 * warps * (C + 8) * 2, st = (size_t)C * (nc + 8) * 2, ys = (size_t)16 * warps * (nc + 8) * 2;
   return st + (xr > st + ys ? xr : st + ys);
 }
-// FP16 sums in gridInK (sm_120, --approx). Alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.75
+// FP16 sums in gridInK (sm_120, and sm_89 when LF_HACC_SM89=1; --approx). Alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.75
 // [+0.02, +1.54], where the bound is -2
 #ifndef LF_GRID_IN_H16
 #define LF_GRID_IN_H16 1
+#endif
+#ifndef LF_GRID_IN_H16_SM89
+#define LF_GRID_IN_H16_SM89 LF_HACC_SM89
 #endif
 constexpr int gridInMinB(int C, int WARPS, int NCI, int MT) {
   return (WARPS == 4 && NCI == 64 && MT == 1 && (C == 128 || C == 64)) ? 3
@@ -2146,7 +2149,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   unsigned* ovf = nullptr;
 #if LF_GRID_IN_H16
   if constexpr (MT == 1) {
-    if (ccOf() == 120 && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ovf = gridInOvf();
+    if (((LF_GRID_IN_H16_SM89 && ccOf() == 89) || ccOf() == 120) && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ovf = gridInOvf();
     if (ovf) fl90::PV_HACC_USED = true;
   }
 #endif
