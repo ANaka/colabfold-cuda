@@ -210,7 +210,9 @@ for port in "${ports[@]}"; do
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
-  stamp="$arch split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
+  # carries PTX for a newer card)
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
@@ -250,7 +252,7 @@ for port in "${ports[@]}"; do
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          sleep 1; done \
     && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
-    && rm -f "$out.o" "$out".*.o && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
+    && rm -f "$out.o" "$out".*.o && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
 done

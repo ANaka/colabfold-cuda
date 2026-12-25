@@ -100,4 +100,32 @@ if grep -q "code=compute_90a" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90,
   exit 1
 fi
 
+# 4. A card's own build and `--archs=90a` share the name sm_90a but not the flags: asking for the second after the first
+# must compile again, and asking twice must not.
+cat > "$SB3/bin/nvidia-smi" <<'EOF'
+#!/usr/bin/env bash
+echo 9.0
+EOF
+chmod +x "$SB3/bin/nvidia-smi"
+build3() { : > "$SB3/bin/nvcc.log"; PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" "$@" af3 >/dev/null 2>&1; }
+build3
+build3 --archs=90a
+grep -q "code=compute_90" "$SB3/bin/nvcc.log" || { echo "FAIL: --archs=90a after a native sm_90a build kept the native binary" >&2; exit 1; }
+build3 --archs=90a
+if grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log"; then echo "FAIL: the same build twice compiled twice" >&2; exit 1; fi
+
+# 5. A stamp that cannot be written must not leave the old stamp beside the new binary (native, then 90a without its
+# stamp, then native again: the last must compile).
+build3
+cat > "$SB3/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+/usr/bin/mv "$@" || exit 1
+case "$*" in *cf-af3.building*) exit 1 ;; esac     # (stopped between the rename and the stamp)
+EOF
+chmod +x "$SB3/bin/mv"
+build3 --archs=90a && { echo "FAIL: an interrupted build reported success" >&2; exit 1; }
+rm -f "$SB3/bin/mv"
+build3
+grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log" || { echo "FAIL: an old stamp survived beside a newer binary" >&2; exit 1; }
+
 echo "PASS test_build_sh"
