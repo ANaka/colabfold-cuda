@@ -91,11 +91,12 @@ quantF16K(const half* __restrict__ src, uint8_t* __restrict__ q8, uint32_t* __re
   const uint2 h4 = *reinterpret_cast<const uint2*>(src + (size_t)r * K + kb * 128 + lane * 4);
   const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h4.x));
   const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h4.y));
+  const bool bad = !(isfinite(f0.x) && isfinite(f0.y) && isfinite(f1.x) && isfinite(f1.y));
   float m = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
   m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
   m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
   m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
-  if (__any_sync(~0u, !isfinite(m)) && lane == 0 && ovf) atomicExch(ovf, 1u);
+  if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
   const uint32_t code = ue8m0Of(m);
   const float inv = ue8m0Inv(code);
   const uint32_t q = e4x4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
@@ -537,6 +538,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     float mlo = 0.f, mhi = 0.f;
+    bool nfLo = false, nfHi = false;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const float v0 = siluT(af[mt][k][0]) * af[mt][k + 4][0];
@@ -544,6 +546,8 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
       const float v2 = siluT(af[mt][k][2]) * af[mt][k + 4][2];
       const float v3 = siluT(af[mt][k][3]) * af[mt][k + 4][3];
       af[mt][k][0] = v0; af[mt][k][1] = v1; af[mt][k][2] = v2; af[mt][k][3] = v3;
+      nfLo |= !(isfinite(v0) && isfinite(v1));
+      nfHi |= !(isfinite(v2) && isfinite(v3));
       mlo = fmaxf(mlo, fmaxf(fabsf(v0), fabsf(v1)));
       mhi = fmaxf(mhi, fmaxf(fabsf(v2), fabsf(v3)));
     }
@@ -553,8 +557,8 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     mhi = fmaxf(mhi, __shfl_xor_sync(~0u, mhi, 2));
     const int rl0 = mt * 16 + g, rl1 = rl0 + 8;
     const int gr0 = m0 + wm * WM + rl0, gr1 = m0 + wm * WM + rl1;
-    if (gr0 < M) bad |= !isfinite(mlo);
-    if (gr1 < M) bad |= !isfinite(mhi);
+    if (gr0 < M) bad |= nfLo;
+    if (gr1 < M) bad |= nfHi;
     const uint32_t clo = (gr0 < M) ? ue8m0Of(mlo) : 127u;
     const uint32_t chi = (gr1 < M) ? ue8m0Of(mhi) : 127u;
     const float ilo = ue8m0Inv(clo), ihi = ue8m0Inv(chi);
