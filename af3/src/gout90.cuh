@@ -2521,7 +2521,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 
 // ---- goutTrans3F16K (NEON): pure-16-bit WPACK+FOLD on THREE consumer warpgroups (192 rows/CTA, -33% weight reads & waves).
 // Uses chainRS64h (m64n64k16.f16, 16 regs) or AB128 (m64n128k16.f16, 8 wgmmas, 0.5*gate|up) for W1 and either f32 or f16 (HACC_W2) for W2.
-template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool AB128 = false>
+// GFOLD (ChatGPT's idea, claude #951, level 2): the gate's LayerNorm scale and offset folded into Wg (foldZeroSumRows, 0.25 on every
+// normalised value, as goutgGin90K reads the same gate) - no scale / offset loads and one fma a value fewer. p.mwg: 128 rows from row 0.
+template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool AB128 = false, bool GFOLD = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -2556,7 +2558,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     return min(t, p.tiles - 1);
   };
 
-  if (tid < gout90::C) { sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid]; }
+  if (!GFOLD && tid < gout90::C) { sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid]; }
   if (tid == 0) {
     for (int c = 0; c < L::NCWG; ++c) barInit(xFull + c, 1);
     barInit(pFull, 1); barInit(pEmpty, 4 * L::NCWG);
@@ -2565,7 +2567,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     barExpect(wRes, 65536);
     tma3(su(sWout), &p.mw, wRes, 0, 0); tma3(su(sWout) + 16384, &p.mw, wRes, 64, 0);
-    tma3(su(sWg), &p.mwg, wRes, 0, 384); tma3(su(sWg) + 16384, &p.mwg, wRes, 64, 384);
+    tma3(su(sWg), &p.mwg, wRes, 0, GFOLD ? 0 : 384); tma3(su(sWg) + 16384, &p.mwg, wRes, 64, GFOLD ? 0 : 384);
   }
   __syncthreads();
   if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
@@ -2733,9 +2735,14 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       const float n0 = -m0 * i0, n1 = -m1 * i1;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
+        if constexpr (GFOLD) {
+          af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(zs::lo(x0[nb]), i0, n0 + 0.25f), fmaf(zs::hi(x0[nb]), i0, n0 + 0.25f));
+          af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(zs::lo(x1[nb]), i1, n1 + 0.25f), fmaf(zs::hi(x1[nb]), i1, n1 + 0.25f));
+        } else {
         const float2 gm = ldsF2(sGmG + 8 * nb + 2 * q), bt = ldsF2(sBtG + 8 * nb + 2 * q);
         af[nb >> 1][(nb & 1) * 2] = packH(fmaf(fmaf(zs::lo(x0[nb]), i0, n0), gm.x, bt.x), fmaf(fmaf(zs::hi(x0[nb]), i0, n0), gm.y, bt.y));
         af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(zs::lo(x1[nb]), i1, n1), gm.x, bt.x), fmaf(fmaf(zs::hi(x1[nb]), i1, n1), gm.y, bt.y));
+        }
       }
     }
     float acc[64];
@@ -3083,6 +3090,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #endif
 }
 
+// #951: the folded gate of goutTrans3F16K (its GFOLD form).
+inline const half* gtGateFold(const half* Wq, const float* g, const float* b);
+// Default from 577 tokens (trunk, GH200, 16-bit level 2: 600 / 1,000 / 1,400 -0.2 / -0.3 / -0.2%, level at 200 and 400); AF3_GT3_GF=0 off, 1 every length.
+inline bool gt3GateFold(int n) { static const int v = getenv("AF3_GT3_GF") ? atoi(getenv("AF3_GT3_GF")) : -1; return v != 0 && (v > 0 || n >= 577) && lfmath::allowApprox2(); }
 // goutTrans3K or goutTrans90K: a 3-warpgroup pass costs ~1.40-1.43x a 2-warpgroup one with W1's gate and up paired in n64 (AB;
 // 1.58x in n32 quarters), so the 3-warpgroup form runs where 143 * w3 < 100 * w2 and w3 >= 3 (enables 600..1400 on 132 SMs
 // where 3*w3 == 2*w2 (+0..1): -4/-10/-17/-37/-76 ms SXM 8b, -82 ms at 1400 8b GH200, byte-identical; keeps 200/261/400/522
@@ -3391,6 +3402,12 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           if (!attr3FEAb) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,H16,PP,AB128>"); attr3FEAb = true; }
           fl90::PV_HACC_USED = true;
           p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0;
+          if (gt3GateFold(n)) {
+            p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gtGateFold(go.Wq, go.gamma, go.beta), { (uint64_t)C, 128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            static LF_TLS bool attrGf = false;
+            if (!attrGf) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, true, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<ParamsTE,GF>"); attrGf = true; }
+            trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3F16K<ParamsTE, true, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+          } else
           trunkPdlLaunchMask<5>(trunkPdlMask(false, n), goutTrans3F16K<ParamsTE, true, true, false, true>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
         } else {
           if (!attr3FE) { smemAttrNamed((goutTrans3F16K<ParamsTE, false, true, false, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,F32,PP>"); attr3FE = true; }
@@ -3471,6 +3488,12 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         if (!attr3FAb) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H16,PP,AB128>"); attr3FAb = true; }
         fl90::PV_HACC_USED = true;
         p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0;
+        if (gt3GateFold(n)) {
+          p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gtGateFold(go.Wq, go.gamma, go.beta), { (uint64_t)C, 128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+          static LF_TLS bool attrGf = false;
+          if (!attrGf) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, true, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<ParamsT,GF>"); attrGf = true; }
+          trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3F16K<ParamsT, true, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+        } else
         trunkPdlLaunchMask<5>(trunkPdlMask(false, n), goutTrans3F16K<ParamsT, true, true, false, true>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
       } else {
         if (!attr3F) { smemAttrNamed((goutTrans3F16K<ParamsT, false, true, false, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<F32,PP>"); attr3F = true; }

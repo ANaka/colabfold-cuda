@@ -593,6 +593,9 @@ def heads(files, n, s, k):
         if k == "flash90K":
             x = f.rindex("\ntemplate", 0, f.index("struct RBLay {")) + 1
             h += f[x : span(f, k)[0]]
+        elif k == "flash90K_q6Fold":
+            x = f.rindex("\ntemplate", 0, f.index("struct LayQ6Fold {")) + 1
+            h += f[x : span(f, k)[0]]
         return h + flash_body_switches(f, k)
     if n == "tok90":
         t = s[s.index("namespace tk90 {") : s.index("inline CUtensorMapL2promotion tokL2pEnum")]
@@ -845,6 +848,9 @@ def grid_headers(files, n, s, k):
         return h + s[s.index(gg_layout(s)) : span(s, k)[0]]
     h += "}\n" + section(to, "namespace tout90 {", "template <int R, int NST> struct Lay {")
     h += cond(to, "#if LF_GIN90\n__device__ __forceinline__ uint32_t e8x2t")
+    if k in ("toutgTin90K8", "toutgTin90K8H"):
+        h += s[s.index("struct LayTG {") : span(s, "toutGin90K")[0]]
+        return h + s[s.index("struct LayTT8 {") : span(s, "toutgTin90K8")[0]]
     h += s[s.index("struct LayTG {") : span(s, k)[0]]
     return h
 
@@ -876,6 +882,7 @@ def projection_headers(files, name, src, kernel_name):
 
 FLASH_LAUNCHER = re.compile(
     r"^(?:_Z(?:Z+)?N4fl90(?:13mixedQueriesN|12shortBias200|10oddQueries|4runR)I"
+    r"|_ZN4fl9015launchQ6FoldCl2ILi2ELi[45]EEEbRKNS_6ParamsEj$"
     r"|_ZN4fl9015fl90Hacc16Cl2OkEi$)"
 )
 
@@ -902,6 +909,15 @@ def flash_pinned_stubs(p0, specs):
         require(line not in specs.get("flash90K", []) and signature(line) not in out,
                 "Ambiguous split wrapper " + row)
         specs.setdefault("flash90K", []).append(line)
+        out[signature(line)] = symbol
+    for nst in (4, 5):
+        symbol = f"_ZN4fl9015flash90K_q6FoldILi2ELi{nst}EEEvNS_6ParamsE"
+        if not re.search(r"(?m)^[0-9a-f]+ W " + symbol + "$", raw):
+            continue
+        line = f"template __global__ void fl90::flash90K_q6Fold<2, {nst}>(const __grid_constant__ fl90::Params);"
+        require(line not in specs.get("flash90K_q6Fold", []) and signature(line) not in out,
+                "Ambiguous split wrapper " + symbol)
+        specs.setdefault("flash90K_q6Fold", []).append(line)
         out[signature(line)] = symbol
     require(out, "No short-precision flash90K wrappers found")
     return out
@@ -1712,8 +1728,8 @@ def no_flags(code, tag):
 SP_RECIPES = {
     "gout90": list(GT_KERNELS),
     "atomffn90ln": ["atomQkv90LnK", "atomFfn90LnK"],
-    "flash90": ["flash90K", "streamRows16_4x2K", "streamRows8_4x2K", "streamRows16_D16_4x2K"],
-    "tout90": ["toutGin90K"],
+    "flash90": ["flash90K", "flash90K_q6Fold", "streamRows16_4x2K", "streamRows8_4x2K", "streamRows16_D16_4x2K"],
+    "tout90": ["toutGin90K", "toutgTin90K8", "toutgTin90K8H"],
     "goutggin90": ["goutgGin90K"],
     "upswiglu90": ["upSwiglu2WgK", UP_EXTRA, "upSwigluE8ZeroY128x256PersistK", "upSwigluE8ZeroYK"],
     "denoisegemm90": [
@@ -4551,7 +4567,8 @@ def relink(args):
         specs = gather_specs(p0, SP_RECIPES)
         weak = flash_pinned_stubs(p0, specs) if args.flashk else gt_pinned_stubs(p0, specs)
         if args.flashk:
-            specs = {"flash90K": [z for z in specs["flash90K"] if signature(z) in weak]}
+            specs = {k: [z for z in specs.get(k, []) if signature(z) in weak]
+                     for k in ("flash90K", "flash90K_q6Fold")}
         offered = {signature(v) for vv in specs.values() for v in vv}
         # A gate transplant needs a private launcher relocation pass. Preserve the
         # previous scope of profile-only relinks even when the log contains gates.
@@ -4838,6 +4855,10 @@ def relink(args):
             require(tags and len(tags) == len(report), "Missing flash overflow flag binding")
             log("Bound split overflow flag. This test binary needs exactly one visible GPU.")
             for v in report:
+                q6 = re.fullmatch(r"flash90K_q6Fold<2,([45])>", v["label"])
+                if q6:
+                    caller = f"_ZN4fl9015launchQ6FoldCl2ILi2ELi{q6[1]}EEEbRKNS_6ParamsEj"
+                    require(set(v["host_references"]) == {caller}, "Unexpected q6Fold caller")
                 require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
                         "Unexpected flash90K caller")
                 require(any(h != "_ZN4fl9015fl90Hacc16Cl2OkEi" for h in v["host_references"]),
@@ -4990,7 +5011,7 @@ def main():
         help="With --probe, print PIN and the compiler symbol for every probed template. Select known device-global users only. Review before merging into a split pin file.",
     )
     ap.add_argument("--flashk", action="store_true",
-                    help="With --relink, select only in-main short flash90K templates via --focus or --from-profile. Requires one visible GPU when running. The host launcher is unchanged.")
+                    help="With --relink, select only in-main short flash90K and flash90K_q6Fold templates via --focus or --from-profile. Requires one visible GPU when running. The host launcher is unchanged.")
     args = ap.parse_args()
     if args.flashk and (not args.relink or args.dispatcher):
         ap.error("--flashk requires --relink without --dispatcher")

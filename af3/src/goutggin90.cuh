@@ -2008,6 +2008,7 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   return made[key] = d;
 }
 
+inline const half* gtGateFold(const half* Wq, const float* g, const float* b) { return foldZeroSumRows(Wq, gin90::NQ, 384, 128, g, b); }
 inline bool willGath8Gin(const half* Wout) {
   static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN"))) &&
                          !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));   // (runGateGin's own switch: off = nobody reads the E4M3 tile)
