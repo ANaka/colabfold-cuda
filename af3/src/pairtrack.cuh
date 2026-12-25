@@ -1262,7 +1262,17 @@ inline int trianglePlaneM(int n);
 #ifndef LF_TRI_ROW32
 #define LF_TRI_ROW32 1
 #endif
+#ifndef LF_TRI_ROW32_ADA
+#define LF_TRI_ROW32_ADA 1
+#endif
 inline int triangleContractM(int n) { return trianglePlaneM(n); }
+// Logical contraction dimension for Hopper wide-C FP8 triangles (C > 128): contract mC = min(triangleContractM(n), np8)
+// inside widened stride np8 (zero extra FLOPs, matching C == 128), keeping m == 1200 -> 1216 and non-Hopper cards square.
+inline int triangleWideContractM(int n, int np8) {
+  if (!hopperKernels() || !fp8TriHopper()) return np8;
+  const int m0 = triangleContractM(n);
+  return (m0 == 1200 || m0 >= np8) ? np8 : m0;
+}
 inline int trianglePlaneSize(int n, int C) {
   const int m = trianglePlaneM(n);
   if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
@@ -1275,16 +1285,25 @@ inline int trianglePlaneSize(int n, int C) {
     if (m == 1200) return C > 128 ? 1216 : 1280;
     // 128 channels, between those: a plane whose rows are not a multiple of 32 bytes goes up to a multiple of 64, and one 32 short of
     // a multiple of 128 goes up to it, over the widths that were timed. The same bytes. (WARP q260 and C263, 57e031f0, H100 and
-    // GH200: 650 tokens -4.7% of the trunk, 1,100 -3.7%, 1,110 -2.9%, 1,240 -1.4%.) Off: --define=LF_TRI8_STRIDE=0
-    if (LF_TRI8_STRIDE && C == 128) {
-      if (m % 32) return (m + 63) / 64 * 64;
-      if (m >= 736 && m <= 1376 && m % 128 == 96) return m + 32;
+    // GH200: 650 tokens -4.7% of the trunk, 1,100 -3.7%, 1,110 -2.9%, 1,240 -1.4%.) At 256 channels (Protenix-2/Chai-1, no t2 gate
+    // buffer), ceil32 (+16) wins across off-grid widths (Protenix-2 1,040 -1.26%, Chai-1 1,040 -0.63%); m%128 == 96 (+32) and
+    // C >= 320 (t2-bound) stay unpadded. Off: --define=LF_TRI8_STRIDE=0
+    if (LF_TRI8_STRIDE) {
+      if (C == 128) {
+        if (m % 32) return (m + 63) / 64 * 64;
+        if (m >= 736 && m <= 1376 && m % 128 == 96) return m + 32;
+      } else if (C == 256 && (m % 32)) {
+        return (m + 31) / 32 * 32;
+      }
     }
   }
   // sm_120: cuBLASLt's e4m3 contraction wants 32-byte rows. An RTX PRO 4000, 128 channels, a plane of 16 mod 32 against the next
   // multiple of 32: 17 to 28% less from 496 to 1,392 (1,008: 2.32 -> 1.68 ms a call). Below 496 the other kernels' padded
   // rows cost what it saves. Off: --define=LF_TRI_ROW32=0
   if (LF_TRI_ROW32 && ccOf() == 120 && fp8Tensor() && m >= 496) return (m + 31) / 32 * 32;
+  // sm_89 (Ada / L40S): cuBLASLt's e4m3->bf16 contraction also wants 32-byte rows for C <= 256 from m >= 880 (L40S R=3 trunk:
+  // openbind0 1,200 -1.17%, boltz2 1,200 -1.44%, protenix2 1,200 -0.10%; C >= 320 stays unpadded). Off: --define=LF_TRI_ROW32_ADA=0
+  if (LF_TRI_ROW32_ADA && ccOf() == 89 && fp8Tensor() && C <= 256 && m >= 880) return (m + 31) / 32 * 32;
   return m;
 }
 inline int trianglePlaneM(int n) {
@@ -1348,8 +1367,9 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * csA * C);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
-  if (outgoing) triContractTN(np8, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true);
-  else triContractTN(np8, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true);
+  const int mC = triangleWideContractM(n, np8);
+  if (outgoing) triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true);
+  else triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true);
   toutw90::zeroPlanes(pb, csC, K, C);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
@@ -1392,12 +1412,13 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * csA * C);
   auto* pb1 = scratch<__nv_bfloat16>("tri.pbf", csC * C);
   auto* pb2 = scratch<__nv_bfloat16>("tri.pbf2", csC * C);
+  const int mC = triangleWideContractM(n, np8);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, preOut + ".", ab8, nullptr, n, np8, false, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
-  triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8, ab8 + csA * C, pb1, true);
+  triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8, ab8 + csA * C, pb1, true);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, preIn + ".", ab8, nullptr, n, np8, true, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
-  triContractTN(np8, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb2, true);
+  triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb2, true);
   if (!preTrans.empty() && tri90::triOutDualTrans(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".", preTrans + ".")) return true;
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
   return false;
