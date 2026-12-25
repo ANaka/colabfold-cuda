@@ -5075,6 +5075,9 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
 }
 
 
+// The two dispatch blocks in run2x2 below require usePvHacc. It is always false in the
+// inline EF2 build. Keep these kernels in AF3 and the separate token translation unit.
+#if defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)
 // 5-sample x 2-Q-tile bias-stationary SW128 token attention (5 consumer WGs x 88 regs + 1 producer WG x 40 regs).
 // Single {48,64,5} SW128 TMA boxes for Q/K/V, untouched [48,56) ONES holes (0x18001800 = 1/512) under APPROX=true,
 // 5-sample x 1-Q-tile SW128 token attention (QT=7 -> 112 CTAs exact 1 wave on 114 SMs at L=400).
@@ -8580,6 +8583,7 @@ __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const _
   }
 #endif
 }
+#endif
 
 inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   const size_t W = (size_t)heads * D;
@@ -8616,6 +8620,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if (usePvHacc) { p.pvOvf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
 #endif
+#if defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)
   static const int tok5s1qEnv = 1;
   static const int tok5s2qEnv = 1;
   static const int tok5s3qEnv = 1;
@@ -8927,6 +8932,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       return;
     }
   }
+#endif
   static const int tok7wg600 = 1;
   if (!(TOK90_BIAS_E8 && !usePvHacc) && (tok7wg600 >= 2 || (tok7wg600 == 1 && sms >= 128)) && rows == 5 && heads == 16 && QT == 10) {
     SixWgParams p7{};
