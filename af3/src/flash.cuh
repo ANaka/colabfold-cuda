@@ -279,8 +279,8 @@ template <int D> __device__ __forceinline__ int fa2Kv(int r, int c) {
   else if constexpr (D == 8) return r * 8 + c;
   else return r * (D + 8) + c;
 }
-template <int D, int WARPS, int BK = FA_BK> __host__ __device__ constexpr size_t faStage() {
-  return (size_t)2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * WARPS) * (BK + 8) * 2 + BK * 4;
+template <int D, int WARPS, int BK = FA_BK, bool KEYMASK = true> __host__ __device__ constexpr size_t faStage() {
+  return (size_t)2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * WARPS) * (BK + 8) * 2 + (KEYMASK ? BK * 4 : 0);
 }
 
 // eight f16 as eight e4m3, saturating (an FP8 card's device code only: elsewhere no caller launches the form)
@@ -329,7 +329,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
   // rows a head's bias plane holds (0: n), its first being query qlo's
   constexpr int BQ = 16 * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * 32;
   static_assert(BK % 16 == 0, "a key tile is whole k16 steps of the PV product");
-  constexpr size_t STAGE = faStage<D, WARPS, BK>();
+  constexpr size_t STAGE = faStage<D, WARPS, BK, MASKED || STRIDED || D != 48 || WARPS != 8>();      // (8 warps: tokWide12's, no room for a mask it does not read)
   extern __shared__ __align__(16) unsigned char smem[];
   auto Kst = [&](int s) { return (half*)(smem + s * STAGE); };
   auto Vst = [&](int s) { return Kst(s) + BK * LDK; };
@@ -2968,12 +2968,40 @@ inline bool flashGridHalfOut8Ready() {
   }();
   return ok;
 }
+// sm_120 with fewer than 114 SMs: the denoiser's token attention in blocks of eight warps (128 queries) where they take fewer waves
+// than four-warp ones. An SM's 100 KB seats two blocks of either, so eight warps a block are 16 an SM where there were 8, and K and V
+// are copied once for 128 queries. The same bytes. On an RTX PRO 4000 (70 SMs), five samples: 200 tokens 26.9 -> 22.2 us a call,
+// 400 86.9 -> 75.8, 600 167 -> 130; with as many waves it can lose (192 tokens +7%), as one sample does past 1,100 tokens (1,279:
+// +5%): that limit is this card's, others under 114 SMs were not timed. (Samples sharing one block's bias tile were 3 to 13% behind this form: with their K and V one block fills the SM.)
+// --define=LF_TOK_WIDE12=0: off
+#ifndef LF_TOK_WIDE12
+#define LF_TOK_WIDE12 1
+#endif
+template <bool OUT8>
+bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#if LF_TOK_WIDE12
+  constexpr int bytes = 2 * faStage<48, 8, 48, false>();
+  static_assert(2 * (bytes + 1024) <= 100 << 10, "two blocks an SM");
+  const size_t sms = gemm16Sms();
+  if (ccOf() != 120 || sms >= 114 || n > 1100 || rows * heads > 65535) return false;
+  auto waves = [&](int q) { return ((size_t)((n + q - 1) / q) * rows * heads + 2 * sms - 1) / (2 * sms); };
+  if (waves(128) >= waves(64)) return false;
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((flashGridHalf<48, 8, false, 48, false, 2, false, OUT8>), bytes); attr = true; }
+  flashGridHalf<48, 8, false, 48, false, 2, false, OUT8><<<dim3((n + 127) / 128, (unsigned)(rows * heads)), 256, bytes, STREAM>>>(
+    qkvg, bias, stride, nullptr, out, n, heads, 0, false, scale, qBias, 0, 0, 0, 0, 0, 0, 0);
+  return true;
+#else
+  return false;
+#endif
+}
 inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
                               int n, int heads, size_t rows, float scale, const float* qBias) {
   if (flashGrid2ROut8For(n, rows)) {
     flashGrid2RRun<48, 4, 48, 2, 1, false, false, uint8_t, true>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias);
     return;
   }
+  if (tokWide12<true>(qkvg, bias, stride, reinterpret_cast<half*>(out8), n, heads, rows, scale, qBias)) return;
   constexpr int D = 48, WARPS = 4, BK = 48, MINB = 4;
   dim3 grid((n + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   const int bytes = 2 * faStage<D, WARPS, BK>();
@@ -3047,7 +3075,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   }
 #endif
   // 4 warps (64 queries) a block across both the token transformer and the pair track's grid attention:
-  // at D = 48, BK = 48 with __launch_bounds__(128, 4), 4 warps beat 8 warps at every size measured
+  // at D = 48, BK = 48 with __launch_bounds__(128, 4), 4 warps beat 8 warps at every size measured before sm_120 (tokWide12: there)
   // (256 tokens: 10.6 vs 13.5 us; 384: 13.4 vs 16.9 us; 256x5: 19.5 vs 26.6 us; 1024: 55.4 vs 78.4 us).
   // ...and a query range (several GPUs, the diffusion's tokens split: a rank's few hundred queries over every key) too:
   // a simulated rank of 8's 25 steps 89.6 -> 84.1 ms at 988 tokens, 161 -> 149 at 2,964 (2 warps 82.8 / 161, 1 warp
@@ -3103,6 +3131,8 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       return;
     }
+    if (!mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
+        tokWide12<false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
     // an A100 below 1,700 tokens (the A100 branch's 9b66c302 and d39dc470, after the RTX PRO 6000 agent's 09f1963 and c2201d8,
     // each counted for this card; not on others, where it was not measured):
     // - several samples: four warps a block are four blocks an SM on 48-key tiles; where five warps (80 queries, three an SM)
