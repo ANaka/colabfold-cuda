@@ -5,6 +5,7 @@
 #include "pairtrack.cuh"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
 #include "atomatt90.cuh"     // (Hopper: two-head RS-mode WGMMA + structural-sparse PV atom attention)
+#include "atom80.cuh"        // (sm_80+: fused cross-arch atom QKV + FFN kernels on mma.sync)
 #include "../../plm/esm2.cuh"
 #include "../../plm/export.cuh"
 
@@ -1013,8 +1014,11 @@ inline bool atomU4On() {
 }
 inline bool atomAttH2On() {
   static const bool on = [] {
-    if (!hopperKernels()) return false;
-    return true;
+    if (hopperKernels()) return true;
+#if LF_ATOM80
+    if (ccMajor() >= 8) return true;
+#endif
+    return false;
   }();
   return on;
 }
@@ -1583,6 +1587,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   bool up; std::string w1 = upGatedTransition1(B, C, I, up);
   static const bool upOn = true;
   const bool canFuseFfn = std::is_same_v<T, half> && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 && affn90::useLn(C, I, R);
+  const bool canFuseFfn80 =
+#if LF_ATOM80
+      std::is_same_v<T, half> && !canFuseFfn && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 &&
+      atom80::useFfnLn(C, I, R, q1, up, hasTr2, st.noResidual);
+#else
+      false;
+#endif
   bool fusedQkv = false;
   static const size_t atomE8MinA = (size_t)(175 * tri90::smCount());
   const bool useAtomE8 = fp8Denoiser() && lfmath::allowApprox() && R >= atomE8MinA;     // (its products sum in f16)
@@ -1597,6 +1608,14 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                        (qC16 && actIn16) ? actBf16All : nullptr, qC16, qC16 && actIn16, useAtomE8);
       fusedQkv = true;
     }
+#if LF_ATOM80
+    else if ((!st.noResidual || canFuseFfn80) && !bc.chained && !part && atom80::useQkvLn(C, Wd, R, q1, preNormed)) {
+      atom80::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
+                       Wh(B + ".qProjection"), Wh(B + ".gatingQuery"), Wh(B + ".kProjection"), Wh(B + ".vProjection"),
+                       (int)R, (int)q1, preNormed, ADA_RAW, prevAtt, prevAttGate);
+      fusedQkv = true;
+    }
+#endif
   }
   if (!fusedQkv) {
   if (!preNormed) {
@@ -1767,6 +1786,20 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       if (a16 && didAct16Out) *didAct16Out = true;
       fusedFfn = true;
     }
+#if LF_ATOM80
+    else if (canFuseFfn80) {
+      const bool doFold = !st.noResidual && deferAdd && foldMode && didFold != nullptr;
+      half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
+      half* a16 = (!st.noResidual && !deferAdd && act16Out) ? act16Out : nullptr;
+      atom80::runFfnLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
+                       hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
+                       tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, up, st.noResidual, ADA_RAW,
+                       attOut, doFold, a16);
+      if (doFold) *didFold = true;
+      if (a16 && didAct16Out) *didAct16Out = true;
+      fusedFfn = true;
+    }
+#endif
   }
   if (!fusedFfn) {
     if (hasTr2) {
@@ -2817,7 +2850,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual, o.slotRope };
   static const bool aggr16 = hopperKernels();
   static const bool fuseHalve = true;
-  const bool useAggr16 = ATOM_HALF && aggr16 && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
+  const bool useAggr16 = ATOM_HALF && (aggr16 || atom80::useAggr16()) && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
   half* act16 = useAggr16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
   bool didAct16 = false;
   bool prevFolded = false;
