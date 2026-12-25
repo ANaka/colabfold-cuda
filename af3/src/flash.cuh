@@ -2563,6 +2563,27 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 #ifndef LF_FLASH8_2X2
 #define LF_FLASH8_2X2 1
 #endif
+#include "f8l2.h"
+#if LF_FLASH8_L2_SM12 && defined(LF_AF3_MAIN_TU)
+inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+                            half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
+                            bool useSpec, bool nogate, int sw) {
+  if ((ccOf() != 120 && ccOf() != 121) || n < 512 || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
+    return false;
+  if ((stride & 7) != 0 || (NK & 63) != 0) return false;
+  if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+  if (((rows + f8l2::RR - 1) / f8l2::RR) * (size_t)heads > 65535) return false;
+  if (!fitsSmem(f8l2::SMEM)) return false;
+  static LF_TLS int state = -1;
+  if (state < 0) {
+    if (capturingNow()) return false;
+    state = f8l2::ready() ? 1 : 0;
+  }
+  if (!state) return false;
+  f8l2::launch(useSpec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, STREAM);
+  return true;
+}
+#endif
 inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
                       int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
                       bool tc = true) {
@@ -2585,6 +2606,22 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
+#if LF_FLASH8_L2_SM12 && defined(LF_AF3_MAIN_TU)
+  {
+    const bool useSpec = (spec > 0 || (spec < 0 && n >= 1024));
+#if LF_GATE_OUT_SM12
+    const bool nogate = go12::GATE_OUT12.in;
+#else
+    const bool nogate = false;
+#endif
+    if (flash8L2Sm12Try(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, useSpec, nogate, sw)) {
+#if LF_GATE_OUT_SM12
+      if (nogate) go12::GATE_OUT12.att = true;
+#endif
+      return;
+    }
+  }
+#endif
   // the block's 64 rows as four warps of one tile, or two warps of two (MAIZE: an L40S's OpenBind-0 trunk -3.2 to -6.2% from
   // 1,052 to 4,000 tokens): the same bytes, each tile rescaling on its own rows' maxima alone
   auto go = [&](auto warps) {
