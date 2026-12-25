@@ -2820,7 +2820,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
   bool i8In = false;
   if constexpr (std::is_same_v<T, half>)
-    i8In = LF_GRID_I8 && !rawBias && !gFused && !streamNorm && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
+    i8In = LF_GRID_I8 && !rawBias && !gFused && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
            !GRID_JOIN.want && int8Asked() &&
            gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
@@ -2897,7 +2897,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   constexpr bool gridWhole = LF_GRID_WHOLE;
   if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
-  if (i8In) maxR = n;
+  // (when streamNorm is set, stay chunked so grid.qkvg/o fit beside the pair)
+  if (i8In && !streamNorm) maxR = n;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
   else R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
@@ -2907,7 +2908,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
     const T* act = streamNorm || gFused || i8In ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !gFused) {
+    if (streamNorm && !gFused && !i8In) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
