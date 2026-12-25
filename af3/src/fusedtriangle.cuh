@@ -1906,6 +1906,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #if LF_GRID_IN_H16
   if constexpr (MT == 1) {
     if (ccOf() == 120 && lfmath::allowApprox() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+      fl90::PV_HACC_USED = true;
       constexpr int MB = gridInMinB(C, WARPS, NCI, MT);
       WITH_PAIR_T(
         static LF_TLS bool attrH = false;
