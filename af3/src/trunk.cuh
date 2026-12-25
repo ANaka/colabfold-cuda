@@ -4794,8 +4794,8 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
             runPairUpdate<T>(u, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
           }
         }
+        RESIDUAL_UNTRANSPOSED = false;
         if (!didDualTriTrans) {
-          RESIDUAL_UNTRANSPOSED = false;
           runPairUpdate<T>(PairUpdate::Transition, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
         }
         RESIDUAL_INTO = nullptr;
