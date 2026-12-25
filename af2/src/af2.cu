@@ -156,6 +156,40 @@ __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L,
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); t += __shfl_xor_sync(~0u, t, o); }
   if (lane == 0) out[p] = t / s;
 }
+// paeTmPairsK + tmInterfaceK in one warp-cooperative pass over the 64 PAE logits (one load, one max, one expf per bin),
+// preserving exact arithmetic and warp-reduction order so PAE, global TM and interface TM stay bit-identical.
+__global__ void paeTmInterfacePairsK(const float* __restrict__ logits, size_t rows, size_t r0, int L, float d0,
+                                     const int* __restrict__ chainOf, int nc, const float* __restrict__ d0s,
+                                     float* __restrict__ pae, double* __restrict__ tm, double* __restrict__ tmI) {
+  size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const size_t p = r0 + r;
+  const float d0i = d0s[chainOf[p / L] * nc + chainOf[p % L]];
+  const float* l = logits + r * 64;
+  float l0 = l[lane], l1 = l[lane + 32], mx = fmaxf(l0, l1);
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  double s = 0, e = 0, t = 0, ti = 0;
+  for (int k = 0; k < 2; ++k) {
+    int b = lane + k * 32;
+    float c = b < 63 ? b * 0.5f + 0.25f : 62 * 0.5f + 0.25f + 0.5f;
+    double w = expf((k ? l1 : l0) - mx);
+    s += w;
+    e += w * c;
+    t += w / (1 + (c / d0) * (c / d0));
+    ti += w / (1 + (c / d0i) * (c / d0i));
+  }
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(~0u, s, o);
+    e += __shfl_xor_sync(~0u, e, o);
+    t += __shfl_xor_sync(~0u, t, o);
+    ti += __shfl_xor_sync(~0u, ti, o);
+  }
+  if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; tmI[p] = ti / s; }
+}
+#ifndef LF_AF2_FUSE_PAE_TM
+#define LF_AF2_FUSE_PAE_TM 1       // (build.sh af2 --define=LF_AF2_FUSE_PAE_TM=0: separate paeTmPairsK + tmInterfaceK)
+#endif
 // the predicted TM-score from the per-pair terms: the best row's mean (over the other chains' columns for the interface)
 static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector<int>& asym, bool interface) {
   float best = 0;
@@ -965,12 +999,20 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (on a card short of room the last pass's logits a chunk at a time, each chunk's terms on the device too: they went
     // to the host whole and were softmaxed there, 4.9 s of 9GOC's 1,702-residue fold)
     if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* chunk, size_t r0, size_t r) {
-      paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
-      tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+      if (LF_AF2_FUSE_PAE_TM) {
+        paeTmInterfacePairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, d0, chainOfD, nc, d0sD, pe + r0, tt + r0, ti);
+      } else {
+        paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
+        tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+      }
     });
     else {
-      paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
-      tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      if (LF_AF2_FUSE_PAE_TM) {
+        paeTmInterfacePairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, d0, chainOfD, nc, d0sD, pe, tt, ti);
+      } else {
+        paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
+        tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      }
     }
     pae = download(pe, pairs);
     std::vector<double> tm(pairs);
