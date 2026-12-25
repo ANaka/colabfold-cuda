@@ -17,8 +17,9 @@
 #define LF_TC5_ATTN2 1
 #endif
 
+// (8-bit K and V with --fp8 --approx: off until FoldBench has scored it on Chai-1 and IntelliFold-2)
 #ifndef LF_TC5_D64_F8
-#define LF_TC5_D64_F8 1
+#define LF_TC5_D64_F8 0
 #endif
 
 namespace tc5attn2 {
