@@ -3404,6 +3404,41 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             w8.first = poolAllocT<uint8_t>(e);
             glu90::packW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wo, w8.first, w8.second, Wd, C);
           }
+          // GENIE: the width-generic form of gout90K (goutw90.cuh). One kernel reads the gathered
+          // rows and the pair block, does the output projection on wgmma and adds the residual in
+          // place, replacing the cuBLAS e4m3 GEMM below.
+          //
+          // Shipped ONLY where it is measured to win a whole fold (issue #5, comment 8074031259):
+          //   C == 256 && heads == 8 && D == 32   Protenix-2. Chai-1 also has Wd == 256 but as
+          //     4 heads x 64 with a different output scale, and it is not timed, so it keeps cuBLAS.
+          //   n >= 600   The weight block is resident per CTA and amortizes over the row tiles that
+          //     CTA takes, so the win grows with n and saturates by 800. ABBA, one binary, arms
+          //     A B B A, fresh process per arm, warm = mean of folds 2-3, H100 SXM 132 SMs:
+          //         n=600   -0.86%   n=800   -1.14%   n=1200   -1.10%   (whole fold)
+          //     At 400 it measured -0.27% with only a 2.0x margin over the within-arm spread: a
+          //     win, but not one to switch on by default.
+          //   8-bit only: tu_launchGoutwE8 instantiates the e4m3 kernel and nothing else.
+          // Not byte-identical and cannot be - it replaces an e4m3 cuBLAS product with another
+          // e4m3 product at the same scales. Accuracy against stock at n=800: pLDDT 90.04 -> 90.02,
+          // pTM 0.5161 -> 0.5172.
+          //
+          // Off with --define=LF_GOUTW90=0.
+#if LF_GOUTW90
+          if (!trOutChunk && C == 256 && Wd == 256 && heads == 8 && D == 32 && n >= 600 && prs % n == 0) {
+            goutw90::Params gp{};
+            gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
+                               std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            gp.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, { (uint64_t)Wd, (uint64_t)C, 1 }, { (uint64_t)Wd, (uint64_t)C * Wd },
+                               { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            gp.ob = nullptr;
+            gp.n = n; gp.a0 = (int)r0; gp.tilesRow = (n + 63) / 64;
+            gp.tiles = (int)(prs / n) * gp.tilesRow; gp.tr = false;
+            gp.alpha = 1.f / (gridOut8Sc * w8.second);
+            static const int gsms = [] { int d, s; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
+            if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
+          }
+#endif
           if (trOutChunk)
             fp8GemmTN(C, (int)rows, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, (long long)rows * Wd,
                       pairRow(into(pair), r0, C), C, (long long)n * C, n, CUDA_R_16BF, 1.f);
