@@ -3055,6 +3055,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           go12::GATE_OUT12.qb = gateBias;
         }
 #endif
+        // (sm_120's FP8 chunk, not --approx - its flash8hSm12K reads f16 queries, as #299's kernel does on 150 SMs and more: the queries e4m3 out of gridInK, GRID_Q8)
+        GRID_Q8 = GridQ8{};
+        if (gridQ8Built() && f8 && ccOf() == 120 && gemm16Sms() < 150 && !lfmath::allowApprox() && !tc5a::ready() && C == 128 && Wd == 128) GRID_Q8.qs = scale * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From 240 tokens: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
@@ -3129,7 +3132,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
-        if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone);
+        const bool q8 = GRID_Q8.done;
+        GRID_Q8 = GridQ8{};
+        if (f8) flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (gout90::FUSE_GIN.want) {
           if (!tr && whole && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && (!outBias || gridbias90::enabled())) {

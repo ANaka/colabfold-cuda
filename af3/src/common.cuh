@@ -2362,6 +2362,20 @@ inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
   return on;
 }
+// The pair attention's queries e4m3 out of the projection (fusedtriangle.cuh's GridQ8): compiled for sm_120 alone, so asked of a
+// build that holds sm_120's code. --define=LF_GRID_Q8=0: f16 queries
+#ifndef LF_GRID_Q8
+#define LF_GRID_Q8 1
+#endif
+#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#define LF_GRID_Q8_DEVICE 1
+#else
+#define LF_GRID_Q8_DEVICE 0
+#endif
+inline bool gridQ8Built() {
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && a.ptxVersion == 120; }();
+  return on;
+}
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)
 inline LF_TLS std::map<std::string, size_t> SCRATCH_ASKED;

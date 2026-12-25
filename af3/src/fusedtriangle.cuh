@@ -1051,7 +1051,8 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
                                                  // [grid row][dim][NK], each 64-key group in vtPerm64's order, its padding zero
     size_t wlo = 0, size_t whi = SIZE_MAX,       // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
                                                  // grid rows); every row's LN, and its bias where `bias` - see gridInRaw
-    unsigned* __restrict__ pvOvf = nullptr) {    // HACC: set where a sum of a live row passed FP16's range (fl90::pvOverflowed)
+    unsigned* __restrict__ pvOvf = nullptr,      // HACC: set where a sum of a live row passed FP16's range (fl90::pvOverflowed)
+    float q8s = 0.f) {                           // q8s (with kv8): q written e4m3 too - GRID_Q8 below
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   extern __shared__ __align__(16) unsigned char smem[];
   // stage 0 of Wst sits at smem[0 .. C*LDW); Xs sits right after stage 0 during the prologue (aliasing stage 1 of Wst + YsBase,
@@ -1310,6 +1311,25 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
             } else *reinterpret_cast<uint2*>(dst + row * WQ + c) = v8;
           }
         }
+#if LF_GRID_Q8_DEVICE
+      } else if (kv8 && q8s != 0.f && j * NC < WQ) {       // q: e4m3 at the attention's scale, bytes at the head of its quarter
+        auto q2 = [q8s](uint32_t h) -> uint32_t {            // (flash8's own conversion of the f16 query it would have read)
+          const float2 a = __half22float2(*reinterpret_cast<const half2*>(&h));
+          const half2 b = __floats2half2_rn(a.x * q8s, a.y * q8s);
+          __half2_raw r = *reinterpret_cast<const __half2_raw*>(&b);
+          return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
+        };
+#pragma unroll
+        for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
+          int r = i * (32 / (NC / 8)) + lane / (NC / 8), c = (lane % (NC / 8)) * 8;
+          size_t row = tileRow0 + r;
+          if (row < rows && row >= wlo && row - wlo < wRows && (!VT16 || r < tileLen)) {
+            uint4 h = *reinterpret_cast<const uint4*>(Ys + r * LDW + c);
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + (row - wlo) * NQ) + j * NC + c) =
+              make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
+          }
+        }
+#endif
       } else {
 #pragma unroll
         for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
@@ -2122,6 +2142,13 @@ inline unsigned* gridInOvf() {
   return d;
 }
 #endif
+// The queries e4m3 out of the projection (with kv8, flash8's chunk; sokrypton's e0d3ea09): flash8 turns each f16 query into
+// e4m3 as it loads it, so the projection writes those bytes itself (the query times qs, rounded to f16 and then e4m3: bit for
+// bit what flash8 made) at the head of qkvg's q quarter - 128 bytes a position written and read where 256 were.
+// The caller arms qs; gridInAt passes it on and says so (`done`), and the caller tells flash8Run. Any other
+// projection leaves `done` down and the queries f16.
+struct GridQ8 { float qs = 0.f; bool done = false; };
+inline LF_TLS GridQ8 GRID_Q8;
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
 #ifndef LF_GRID_VT16
 #define LF_GRID_VT16 1
@@ -2160,7 +2187,8 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr(kern, (int)smem); attr = true; }
     kern<<<blocksIn, 32 * WARPS, smem, STREAM>>>(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb,
-                                                kv8, vt8, wlo, whi, ovf);
+                                                kv8, vt8, wlo, whi, ovf, kv8 ? GRID_Q8.qs : 0.f);
+    if (kv8 && GRID_Q8.qs != 0.f) GRID_Q8.done = true;
   };
   using F = std::false_type; using T = std::true_type;
   auto go2 = [&](auto pt, auto H) {
