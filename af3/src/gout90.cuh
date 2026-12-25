@@ -753,6 +753,10 @@ inline bool goutTrans3W1hOn() {
   static const bool on = !(getenv("AF3_GT3_W1H") && !atoi(getenv("AF3_GT3_W1H")));
   return on && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
+inline bool goutTrans3HaccAllOn() {
+  static const bool on = !(getenv("AF3_GT3_HACC_ALL") && !atoi(getenv("AF3_GT3_HACC_ALL")));
+  return on && zs::F16 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+}
 inline bool goutTrans3F16AbOn() {
   static const bool on = !(getenv("AF3_GT3F16_AB128") && !atoi(getenv("AF3_GT3F16_AB128")));
   return on && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
@@ -1736,11 +1740,12 @@ __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, f
   const float2 s1 = __bfloat1622float2(sa), s2 = __bfloat1622float2(sb), q1 = __bfloat1622float2(qa), q2 = __bfloat1622float2(qb);
   s = (s1.x + s1.y) + (s2.x + s2.y); q = (q1.x + q1.y) + (q2.x + q2.y);
 }
-template <typename PT, bool AB = false, bool GO_E8 = false, bool W1H = false, bool W2RES = false>
+template <typename PT, bool AB = false, bool GO_E8 = false, bool W1H = false, bool W2RES = false, bool HACC_ALL = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   static_assert(!W2RES || (GO_E8 && AB), "goutTrans3K W2RES requires GO_E8 && AB");
+  static_assert(!HACC_ALL || (GO_E8 && AB && W1H && W2RES), "goutTrans3K HACC_ALL requires GO_E8 && AB && W1H && W2RES");
   using L = std::conditional_t<W2RES, LayT3W2, LayT3>;
   constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
   constexpr int NHW = (tr90::I / tr90::BH) / 2, PER = 3;     // (four 128-wide hidden steps a tile: W1 gate, W1 up, W2)
@@ -1783,7 +1788,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   };
 
   if (tid < gout90::C) {
-    const float gSc = GO_E8 ? 4.f : 1.f;
+    const float gSc = HACC_ALL ? 0.25f : (GO_E8 ? 4.f : 1.f);
     const float tSc = W1H ? 2.f : 16.f;
     sGmG[tid] = gSc * p.gmG[tid]; sBtG[tid] = gSc * p.btG[tid];
     sGmT[tid] = tSc * p.gmT[tid]; sBtT[tid] = tSc * p.btT[tid];       // (GT_ALU: E8's x16, or x2 for W1H f16-accum headroom)
@@ -2031,8 +2036,37 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         }
       }
     }
-    float acc[64];
-    if constexpr (GO_E8) {
+    float acc[HACC_ALL ? 1 : 64];
+    uint32_t accH[HACC_ALL ? 32 : 1];
+    __half2 mxAll0 = __float2half2_rn(0.f), mxAll1 = __float2half2_rn(0.f);
+    auto absH2g = [](uint32_t u) __attribute__((always_inline)) { return __habs2(*reinterpret_cast<const __half2*>(&u)); };
+    auto chainRS128e8h = [](uint32_t (&d)[32], const uint32_t (&a)[4][4], uint64_t dw) __attribute__((always_inline)) {
+      const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
+      mma128e8hz<0>(d, a[0], lo, hi); mma128e8h<32>(d, a[1], lo, hi);
+      mma128e8h<64>(d, a[2], lo, hi); mma128e8h<96>(d, a[3], lo, hi);
+    };
+    auto downFirstE8h0 = [](uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi, int j) __attribute__((always_inline)) {
+      asm volatile(
+        "{\n.reg .pred keep;\nsetp.ne.s32 keep, %38, 0;\n.reg .b64 ds;\nmov.b64 ds, {%36, %37};\n"
+        "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, keep, 1, 1;\n}\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+          "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]),
+          "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]),
+          "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "r"(j));
+    };
+    if constexpr (HACC_ALL) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      wgFence();
+      chainRS128e8h(accH, go8, desc(su(sWg)));
+      wgCommit();
+      wgWait0();
+      fenceR32(accH);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+    } else if constexpr (GO_E8) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       wgFence();
@@ -2060,14 +2094,29 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     }
     // ---- Phase 1b: gate the gathered tile (read from XY via ldTile128 / ldTile128E8Raw), Wout
     if constexpr (GO_E8) {
-      // Pack + tanh 64 f32 gate accumulators -> 32 f16x2 BEFORE barWait(xFull) (-32 live regs across load).
+      // Pack + tanh 64 gate accumulators -> 32 f16x2 BEFORE barWait(xFull).
       uint32_t th0[16], th1[16];
+      if constexpr (HACC_ALL) {
+        const __half2 e8hgH2 = __float2half2_rn(16.f * p.e8hg);
+        const uint32_t e8hgU = *reinterpret_cast<const uint32_t*>(&e8hgH2);
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t v0 = packH(p.e8hg * acc[4 * nb],     p.e8hg * acc[4 * nb + 1]);
-        const uint32_t v1 = packH(p.e8hg * acc[4 * nb + 2], p.e8hg * acc[4 * nb + 3]);
-        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th0[nb]) : "r"(v0));
-        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(v1));
+        for (int nb = 0; nb < 16; ++nb) {
+          mxAll0 = __hmax2_nan(mxAll0, absH2g(accH[2 * nb]));
+          mxAll1 = __hmax2_nan(mxAll1, absH2g(accH[2 * nb + 1]));
+          uint32_t v0, v1;
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v0) : "r"(accH[2 * nb]),     "r"(e8hgU));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v1) : "r"(accH[2 * nb + 1]), "r"(e8hgU));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th0[nb]) : "r"(v0));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(v1));
+        }
+      } else {
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const uint32_t v0 = packH(p.e8hg * acc[4 * nb],     p.e8hg * acc[4 * nb + 1]);
+          const uint32_t v1 = packH(p.e8hg * acc[4 * nb + 2], p.e8hg * acc[4 * nb + 3]);
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th0[nb]) : "r"(v0));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(v1));
+        }
       }
       barWait(xFull + cw, it & 1);
 #pragma unroll
@@ -2075,10 +2124,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       if (p.x8) {
         uint32_t e0[8], e1[8];
         ldTile128E8Raw(e0, e1, uXw, wiw, ln);
+        const float woutSc = fminf(0.25f, 32.f * p.e8io);
+        const __half2 qH2 = __float2half2_rn(woutSc);
+        const uint32_t qU = *reinterpret_cast<const uint32_t*>(&qH2);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t x0w = cvtE8Pair(e0[nb >> 1], nb & 1);
-          const uint32_t x1w = cvtE8Pair(e1[nb >> 1], nb & 1);
+          uint32_t x0w = cvtE8Pair(e0[nb >> 1], nb & 1);
+          uint32_t x1w = cvtE8Pair(e1[nb >> 1], nb & 1);
+          if constexpr (HACC_ALL) {
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(x0w) : "r"(x0w), "r"(qU));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(x1w) : "r"(x1w), "r"(qU));
+          }
           uint32_t g0, g1;
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(x0w), "r"(th0[nb]));
           asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(x1w), "r"(th1[nb]));
@@ -2089,11 +2145,19 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       } else {
         uint32_t xa[16], xb[16];
         ldTile128(xa, xb, uXw, wiw, ln);
+        const float woutSc = fminf(0.25f, 32.f * p.e8io);
+        const __half2 qH2 = __float2half2_rn(woutSc);
+        const uint32_t qU = *reinterpret_cast<const uint32_t*>(&qH2);
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
+          uint32_t a0 = xa[nb], b0 = xb[nb];
+          if constexpr (HACC_ALL) {
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(a0) : "r"(a0), "r"(qU));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(b0) : "r"(b0), "r"(qU));
+          }
           uint32_t g0, g1;
-          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(xa[nb]), "r"(th0[nb]));
-          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(xb[nb]), "r"(th1[nb]));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g0) : "r"(a0), "r"(th0[nb]));
+          asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(g1) : "r"(b0), "r"(th1[nb]));
           const int st = nb >> 2, hhi = (nb >> 1) & 1, sh = 16 * (nb & 1);
           go8[st][2 * hhi]     |= e8x2h(g0) << sh;
           go8[st][2 * hhi + 1] |= e8x2h(g1) << sh;
@@ -2117,7 +2181,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
       }
     }
-    if constexpr (GO_E8) {
+    if constexpr (HACC_ALL) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      wgFence();
+      chainRS128e8h(accH, go8, desc(su(sWout)));
+      wgCommit();
+    } else if constexpr (GO_E8) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       wgFence();
@@ -2152,13 +2222,42 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         __syncwarp();
         if (ln == 0) barArrive(pEmpty);
       }
-      if constexpr (GO_E8) {
+      if constexpr (HACC_ALL) {
+        wgWait0(); fenceR32(accH);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      } else if constexpr (GO_E8) {
         wgWait0(); fenceF(acc);
 #pragma unroll
         for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       }
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
-      if (p.bfStats) {
+      if constexpr (HACC_ALL) {
+        const float woutSc = fminf(0.25f, 32.f * p.e8io);
+        const float e8ioEff = p.e8io / woutSc;
+        const __half2 e8ioH2 = __float2half2_rn(e8ioEff);
+        const uint32_t e8ioU = *reinterpret_cast<const uint32_t*>(&e8ioH2);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          mxAll0 = __hmax2_nan(mxAll0, absH2g(accH[2 * nb]));
+          mxAll1 = __hmax2_nan(mxAll1, absH2g(accH[2 * nb + 1]));
+          uint32_t v0, v1;
+          if constexpr (zs::F16) {
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(v0) : "r"(accH[2 * nb]),     "r"(e8ioU), "r"(x0[nb]));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(v1) : "r"(accH[2 * nb + 1]), "r"(e8ioU), "r"(x1[nb]));
+          } else {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+            v0 = zs::pk(fmaf(f0.x, e8ioEff, zs::lo(x0[nb])), fmaf(f0.y, e8ioEff, zs::hi(x0[nb])));
+            v1 = zs::pk(fmaf(f1.x, e8ioEff, zs::lo(x1[nb])), fmaf(f1.y, e8ioEff, zs::hi(x1[nb])));
+          }
+          x0[nb] = v0; x1[nb] = v1;
+          const float a = zs::lo(v0), b = zs::hi(v0), c = zs::lo(v1), d = zs::hi(v1);
+          s0 += a + b; s1 += c + d;
+          q0 = fmaf(a, a, fmaf(b, b, q0));
+          q1 = fmaf(c, c, fmaf(d, d, q1));
+        }
+      } else if (p.bfStats) {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t v0 = GO_E8 ? zs::pk(fmaf(acc[4 * nb], p.e8io, zs::lo(x0[nb])),     fmaf(acc[4 * nb + 1], p.e8io, zs::hi(x0[nb])))
@@ -2226,13 +2325,14 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       // AF3_GT3_W1H: m64n64k32.f16.e4m3.e4m3 (2x16 half accum regs) with q0..q3 single-hf8 overlap,
       // split-power packed tanh.approx.f16x2 SwiGLU, and ChatGPT's pv-only HMNMX2.NAN(|pv|) nonfinite guard.
       const float inv1Eff = 8.f * p.inv1;
+      const float w2Sc = fminf(0.125f, 8.f * p.inv2);
       const __half2 hinv1H2 = __float2half2_rn(0.5f * inv1Eff);
-      const __half2 inv14H2 = __float2half2_rn(4.f * inv1Eff);
+      const __half2 inv14H2 = __float2half2_rn((HACC_ALL ? w2Sc : 4.f) * inv1Eff);
       const uint32_t hinv1U = *reinterpret_cast<const uint32_t*>(&hinv1H2);
       const uint32_t inv14U = *reinterpret_cast<const uint32_t*>(&inv14H2);
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};
       uint32_t ab0[16], ab1[16];
-      __half2 mxPv0 = __float2half2_rn(0.f), mxPv1 = __float2half2_rn(0.f);
+      __half2 mxPv0 = mxAll0, mxPv1 = mxAll1;
       auto runW1 = [&](uint32_t (&ab)[16], uint32_t lo, uint32_t hi, auto offTag) __attribute__((always_inline)) {
         constexpr int O = decltype(offTag)::value;
         wgFence();
@@ -2310,12 +2410,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
             fenceR4(hfA); fenceR4(hfB);
             if (H == 0 && it == 0 && j == 0) barWait(readyW2, 0);
             wgFence();
-            if (H == 0) { downFirstE8<0>(acc, hfA, lo3, hi3, j); mma128e8<32, 1>(acc, hfB, lo3, hi3); }
-            else        { mma128e8<64, 1>(acc, hfA, lo3, hi3);   mma128e8<96, 1>(acc, hfB, lo3, hi3); }
+            if constexpr (HACC_ALL) {
+              if (H == 0) { downFirstE8h0(accH, hfA, lo3, hi3, j); mma128e8h<32>(accH, hfB, lo3, hi3); }
+              else        { mma128e8h<64>(accH, hfA, lo3, hi3);      mma128e8h<96>(accH, hfB, lo3, hi3); }
+            } else {
+              if (H == 0) { downFirstE8<0>(acc, hfA, lo3, hi3, j); mma128e8<32, 1>(acc, hfB, lo3, hi3); }
+              else        { mma128e8<64, 1>(acc, hfA, lo3, hi3);   mma128e8<96, 1>(acc, hfB, lo3, hi3); }
+            }
             wgCommit();
           }
         }
-        wgWait0(); fenceR4(hfA); fenceR4(hfB);
+        wgWait0(); if constexpr (HACC_ALL) fenceR32(accH); fenceR4(hfA); fenceR4(hfB);
       } else {
       constexpr auto O0 = std::integral_constant<int, 0>{};
       constexpr auto O1 = std::integral_constant<int, 8192>{};
@@ -2360,11 +2465,20 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         wgFence(); mma128e8<96, 1>(acc, hf8, lo3, hi3); wgCommit();
       }
       }
+      if constexpr (HACC_ALL) {
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          mxPv0 = __hmax2_nan(mxPv0, absH2g(accH[2 * nb]));
+          mxPv1 = __hmax2_nan(mxPv1, absH2g(accH[2 * nb + 1]));
+        }
+      }
       const __half2 finPv = __hmax2_nan(mxPv0, mxPv1);
       if (fl90::expCarry2(*reinterpret_cast<const uint32_t*>(&finPv)) & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
-      wgWait0();
-      fenceF(acc);
-      fenceR4(hf8);
+      if constexpr (!HACC_ALL) {
+        wgWait0();
+        fenceF(acc);
+        fenceR4(hf8);
+      }
     } else {
       uint32_t hf8[4] = {0u, 0u, 0u, 0u};              // (outside the quarters: read by the W2 step in flight until the next wait)
 #pragma unroll 1
@@ -2469,6 +2583,24 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
       uint32_t x0[16], x1[16];
       ldTile128(x0, x1, uXw, wiwE, lnE);
       __syncwarp();
+      if constexpr (HACC_ALL) {
+        const float w2Sc = fminf(0.125f, 8.f * p.inv2);
+        const float inv2Eff = (4.f * p.inv2) / w2Sc;
+        const __half2 inv2H2 = __float2half2_rn(inv2Eff);
+        const uint32_t inv2U = *reinterpret_cast<const uint32_t*>(&inv2H2);
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          if constexpr (zs::F16) {
+            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(x0[nb]) : "r"(accH[2 * nb]),     "r"(inv2U));
+            asm("fma.rn.f16x2 %0, %1, %2, %0;\n" : "+r"(x1[nb]) : "r"(accH[2 * nb + 1]), "r"(inv2U));
+          } else {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+            x0[nb] = zs::pk(fmaf(f0.x, inv2Eff, zs::lo(x0[nb])), fmaf(f0.y, inv2Eff, zs::hi(x0[nb])));
+            x1[nb] = zs::pk(fmaf(f1.x, inv2Eff, zs::lo(x1[nb])), fmaf(f1.y, inv2Eff, zs::hi(x1[nb])));
+          }
+        }
+      } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (W1H) {
@@ -2478,6 +2610,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
           x0[nb] = zs::pk(zs::lo(x0[nb]) + acc[4 * nb],     zs::hi(x0[nb]) + acc[4 * nb + 1]);
           x1[nb] = zs::pk(zs::lo(x1[nb]) + acc[4 * nb + 2], zs::hi(x1[nb]) + acc[4 * nb + 3]);
         }
+      }
       }
       stTile128(uXw, x0, x1, wiwE, lnE);
     }
@@ -3294,10 +3427,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   // (dev/af3.md, 2026-12-13)
   // (not Helico: its structures stay inside the spread but its mean pLDDT falls 2.5 on every
   // seed, 87.91 -> 85.40 over twelve on 6MRR without an alignment, where AlphaFold 3 loses 0.29)
-  struct W8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr; uint8_t* w1p = nullptr; float s1 = 1.f, s2 = 1.f; };
+  struct W8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr, *w2q = nullptr; uint8_t* w1p = nullptr; float s1 = 1.f, s2 = 1.f; };
   static LF_TLS std::map<const half*, W8> w8made;
   static LF_TLS bool w8hook = false;
-  if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
+  if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); CK(cudaFreeAsync(kv.second.w2q, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
   W8 w8;
   if (e8) {
     W8& m = w8made[ft.W1];
@@ -3323,6 +3456,9 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C);
       for (int j = 0; j < NH / 2; ++j)      // (step j: [C outputs][the step's 128 hidden])
         packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128);
+      CK(cudaMalloc(&m.w2q, (size_t)(NH / 2) * C * 128));
+      for (int j = 0; j < NH / 2; ++j)      // (the same at s2 / 4: goutTrans3K HACC_ALL)
+        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128);
     }
     w8 = m;
   }
@@ -3367,6 +3503,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         smemAttrNamed((goutTrans3K<ParamsTE, true, true, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3K<edge>AB_E8_W1H");
         smemAttrNamed((goutTrans3K<ParamsTE, true, true, false, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W2R");
         smemAttrNamed((goutTrans3K<ParamsTE, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W1H_W2R");
+        smemAttrNamed((goutTrans3K<ParamsTE, true, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<edge>AB_E8_W1H_W2R_HA");
         attr3E = true;
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -3393,7 +3530,18 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
       if (goE8 && goutTrans3W1hOn() && p.inv1 >= 1.f / (16.f * 512.f)) {
         fl90::PV_HACC_USED = true;
-        if (w2Res) { p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p); }
+        if (w2Res) {
+          p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0;
+          if (goutTrans3HaccAllOn() && p.e8hg >= 1.f / 2048.f && p.e8io >= 1.f / 512.f && p.inv2 >= 1.f / 512.f)
+            {
+            // (W2 at a quarter of its scale, the hidden values 4x larger: they stay above e4m3's subnormals and under its 448)
+            auto q = p; q.inv2 = 4.f * p.inv2;
+            q.m2e = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.w2q, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C, 1 }, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C * 128 }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
+          }
+          else
+            trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
+        }
         else       trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
       } else if (goE8) {
         if (w2Res) trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
@@ -3456,6 +3604,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       smemAttrNamed((goutTrans3K<ParamsT, true, true, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3KAB_E8_W1H");
       smemAttrNamed((goutTrans3K<ParamsT, true, true, false, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W2R");
       smemAttrNamed((goutTrans3K<ParamsT, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W1H_W2R");
+      smemAttrNamed((goutTrans3K<ParamsT, true, true, true, true, true>), (size_t)LayT3W2::SMEM, "gout90::goutTrans3KAB_E8_W1H_W2R_HA");
       attr3 = true;
     }
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -3479,7 +3628,18 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
     if (goE8 && goutTrans3W1hOn() && p.inv1 >= 1.f / (16.f * 512.f)) {
       fl90::PV_HACC_USED = true;
-      if (w2Res) { p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p); }
+      if (w2Res) {
+        p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0;
+        if (goutTrans3HaccAllOn() && p.e8hg >= 1.f / 2048.f && p.e8io >= 1.f / 512.f && p.inv2 >= 1.f / 512.f)
+          {
+            // (W2 at a quarter of its scale, the hidden values 4x larger: they stay above e4m3's subnormals and under its 448)
+            auto q = p; q.inv2 = 4.f * p.inv2;
+            q.m2e = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.w2q, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C, 1 }, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C * 128 }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, q);
+          }
+        else
+          trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
+      }
       else       trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
     } else if (goE8) {
       if (w2Res) trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);

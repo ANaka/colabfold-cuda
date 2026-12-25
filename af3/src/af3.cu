@@ -309,9 +309,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strncmp(argv[i], "--d320=", 7)) dgemm90::D320 = atoi(argv[i] + 7);   // 320x128 out/down tile at 16a2 M 6337..7040; default 1; 0 = the 192x256 tile
     else if (!strncmp(argv[i], "--n96-prew=", 11)) {
-      int pw = atoi(argv[i] + 11);
-      if (pw != 4 && pw != 8) { fprintf(stderr, "unsupported --n96-prew=%d (expected 4 or 8)\n", pw); return 1; }
-      dgemm90::N96_PREW = pw;
+      const char* v = argv[i] + 11;
+      if (!strcmp(v, "4")) dgemm90::N96_PREW = 4;
+      else if (!strcmp(v, "8")) dgemm90::N96_PREW = 8;
+      else { fprintf(stderr, "unsupported --n96-prew=%s (expected 4 or 8)\n", v); return 1; }
     }
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
