@@ -620,7 +620,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (warm) passes = 1;
   StructureOut so{};
   float* plddtLogits = nullptr; float* paeLogits = nullptr;
-  if (profile && !warm) { prof::init(); prof::start(); }
+  prof::Window trace;
+  if (profile && !warm) { prof::init(); trace.start(); }
   auto tf = std::chrono::steady_clock::now();
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
@@ -962,6 +963,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   }
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
+  if (profile && !warm) trace.stop(30);
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
@@ -975,7 +977,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (AF2_TIGHT) releaseScratch();
     return 0;
   }
-  if (profile) prof::stop(30);
   std::vector<float> pl = download(plddtLogits, (size_t)L * 50);
   std::vector<float> centres(50); for (int b = 0; b < 50; ++b) centres[b] = (b + 0.5f) * 2.f;
   std::vector<float> plddt = expectation(pl, L, 50, centres);
@@ -1304,6 +1305,13 @@ static int foldMain(int argc, char** argv) {
 static int multiMain(int argc, char** argv) {
   std::vector<std::vector<std::string>> groups(1);
   for (int i = 2; i < argc; ++i) { if (!strcmp(argv[i], "::")) groups.emplace_back(); else groups.back().push_back(argv[i]); }
+  // CUPTI records every lane in the process, even if only one asked to be profiled.
+  if (groups.size() > 1)
+    for (const auto& group : groups)
+      if (std::find(group.begin(), group.end(), "--profile") != group.end()) {
+        fprintf(stderr, "af2: --profile needs a single lane, run it separately from --multi\n");
+        return 1;
+      }
   std::vector<std::thread> threads; std::vector<int> codes(groups.size(), 0);
   for (size_t g = 0; g < groups.size(); ++g)
     threads.emplace_back([&, g] {
