@@ -412,8 +412,9 @@ adaLnChained128K(float* __restrict__ x, const float* __restrict__ s1, const floa
          c2.z * ((q2 - mean2) * inv2) + d.z, c2.w * ((q3 - mean2) * inv2) + d.w);
 }
 
-template <class TO, bool RAW = false, class TY = TO>
-__global__ void __launch_bounds__(128, 12)
+// (W 5: a block an atom, a warp each of its five samples - rows `period` apart that read the same conditioning)
+template <class TO, bool RAW = false, class TY = TO, int W = 4>
+__global__ void __launch_bounds__(W * 32, W == 4 ? 12 : 9)
 adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __restrict__ h1,
         const float* __restrict__ s2, const float* __restrict__ h2, TO* __restrict__ o1, TO* __restrict__ o2,
         size_t rows, int C, size_t period,
@@ -421,7 +422,7 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
         const float* __restrict__ rowMask = nullptr,
         const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ o3 = nullptr,
         const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr) {
-  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
   float* xr = x + row * C;
@@ -491,12 +492,12 @@ inline std::string pairedWeight(const std::string& a, const std::string& b, int 
   return concatColumns(a + "|" + b + "~", C, {{a, Wd, false}, {b, Wd, false}});
 }
 // act += y * sigmoid(gate); out = sigmoid(scale) * LN(act) + shift; warp per row
-template <class TO, bool RAW = false, class TY = TO>
-__global__ void __launch_bounds__(128, 12)
+template <class TO, bool RAW = false, class TY = TO, int W = 4>
+__global__ void __launch_bounds__(W * 32, W == 4 ? 12 : 9)
 gatedAddAdaLnRowsK(float* __restrict__ act, const TY* __restrict__ y, const float* __restrict__ gate,
                    const float* __restrict__ scale, const float* __restrict__ shift,
                    TO* __restrict__ out, size_t rows, int C, size_t period) {
-  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
   float* a = act + row * C;
@@ -1583,6 +1584,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   bool up; std::string w1 = upGatedTransition1(B, C, I, up);
   static const bool upOn = true;
   const bool canFuseFfn = std::is_same_v<T, half> && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 && affn90::useLn(C, I, R);
+  // sm_120 with fewer than 114 SMs: the adaptive LayerNorms take an atom's five samples in one block, so the conditioning - f32,
+  // the same for all of them - is read once and not once a sample. Same bytes. --define=LF_ATOM_BYSAMPLE=0: rows in order
+#ifndef LF_ATOM_BYSAMPLE
+#define LF_ATOM_BYSAMPLE 1
+#endif
+  const bool bySample = LF_ATOM_BYSAMPLE && NS == 5 && !part && ccOf() == 120 && tri90::smCount() < 114;
   bool fusedQkv = false;
   static const size_t atomE8MinA = (size_t)(175 * tri90::smCount());
   const bool useAtomE8 = fp8Denoiser() && lfmath::allowApprox() && R >= atomE8MinA;     // (its products sum in f16)
@@ -1618,6 +1625,8 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       T* o3 = st.noResidual ? tn : nullptr;
       if (ADA_RAW) adaLn2K<T, true, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, qScale, qShift, kScale,
                                                                               kShift, xq, xk, R, C, q1, prevY, prevGate, prevMask, s3, h3, o3, prevAtt, prevAttGate);
+      else if (bySample) adaLn2K<T, false, T, 5><<<(unsigned)q1, 160, 0, STREAM>>>(act, qScale, qShift, kScale, kShift, xq, xk,
+                                                                  R, C, q1, prevY, prevGate, prevMask, s3, h3, o3, prevAtt, prevAttGate);
       else adaLn2K<T, false, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, qScale, qShift, kScale, kShift, xq, xk,
                                                                   R, C, q1, prevY, prevGate, prevMask, s3, h3, o3, prevAtt, prevAttGate);
     }
@@ -1775,6 +1784,8 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     }
     if (!st.noResidual) {
       if (ADA_RAW) gatedAddAdaLnRowsK<T, true, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
+                                                                            tn, R, C, q1);
+      else if (bySample) gatedAddAdaLnRowsK<T, false, T, 5><<<(unsigned)q1, 160, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
                                                                             tn, R, C, q1);
       else gatedAddAdaLnRowsK<T, false, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
                                                                             tn, R, C, q1);
