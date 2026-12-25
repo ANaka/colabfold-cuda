@@ -2134,7 +2134,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   size_t smem = gridInSmem(WARPS, NCI, C);
   // v in flash8's transposed form, 16 bytes at a time (whole grid rows, each padded to 16 keys)
   constexpr bool V16 = LF_GRID_VT16 && C == 128 && WARPS == 8 && NCI == 64 && MT == 1;
-  const bool vt16 = V16 && vt8 && kv8 && ccMajor() == 12 && n >= 240 && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
+  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= 240 && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
   const unsigned blocksIn = vt16 ? (unsigned)((rows / n * (((size_t)n + 15) / 16) + WARPS - 1) / WARPS) : (unsigned)((rows + R - 1) / R);
   // q, k and v alone where the output projection makes the gate (go12, flash.cuh)
   constexpr bool NG = LF_GATE_OUT_SM12 && C == 128 && NCI == 64 && MT == 1;
