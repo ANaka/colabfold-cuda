@@ -51,6 +51,7 @@ TOL_AFFINITY, TOL_BINDER = 0.05, 0.01
 # comes out neutral, so the case cannot pass on a binder featurised as written
 ATP_4MINUS = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)([O-])OP(=O)([O-])OP(=O)([O-])[O-])[C@@H](O)[C@H]1O"
 ATP_STANDARDISED = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)(O)OP(=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O"
+NUCLEIC_CODES = {"A", "C", "G", "U", "DA", "DC", "DG", "DT", "I", "DI", "N"}
 
 
 def chain_sequence(pdb, chain):
@@ -167,8 +168,9 @@ def cases():
 def run(name, model, inputs, fold, ref, codes=None):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
-    if os.path.exists(pdb):
-        os.remove(pdb)
+    for stale in (pdb, pdb[:-4] + "_affinity.json"):
+        if os.path.exists(stale):
+            os.remove(stale)
     cmd = [os.path.join(REPO, "cf-af3"), f"--out={pdb}", f"--model={model}", *inputs, *fold]
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
@@ -200,9 +202,18 @@ def run(name, model, inputs, fold, ref, codes=None):
         if b.returncode:
             detail = (b.stdout + b.stderr).strip().splitlines()
             return {"error": "bonds failed: " + (detail[-1] if detail else f"exit {b.returncode}")}
+        want_cls = set()
+        for code in codes.split(","):
+            c = code.strip().upper()
+            if c:
+                want_cls.add("nucleic" if c in NUCLEIC_CODES else "ligand")
         for cls in ("ligand", "nucleic"):
-            v = re.search(cls + r" ([\d.]+)", b.stdout)
-            if v: got[cls] = float(v.group(1))
+            v = re.search(rf"\b{cls}\s+(\S+)", b.stdout)
+            if v and re.fullmatch(r"\d+(?:\.\d+)?", v.group(1)):
+                got[cls] = float(v.group(1))
+            elif cls in want_cls:
+                raw = v.group(1) if v else "missing"
+                return {"error": f"bonds failed: missing or invalid {cls} RMS ({raw})"}
     return got
 
 
@@ -213,29 +224,54 @@ def served_seeds():
     each fold handed to it with `--server=<dir>` - and the third fold, seed 1 again, must also be a fresh fold's.
     Returns a problem, or None."""
     binary, serve = os.path.join(REPO, "cf-af3"), os.path.join(TMP, "served-seeds")
+    for tag in ("a", "b", "c", "cold"):
+        stale = os.path.join(TMP, f"served-seed-{tag}.pdb")
+        if os.path.exists(stale):
+            os.remove(stale)
     log = open(os.path.join(TMP, "served-seeds.log"), "w")
     server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25"], stdout=log, stderr=subprocess.STDOUT)
     try:
+        ready = False
         for _ in range(600):
-            if server.poll() is not None or "serving" in open(log.name).read():
+            with open(log.name) as lf:
+                ready = "serving" in lf.read()
+            if server.poll() is not None or ready:
                 break
             time.sleep(0.1)
         if server.poll() is not None:
-            return "the resident server did not start: " + open(log.name).read().strip()[-200:]
+            with open(log.name) as lf:
+                return "the resident server did not start: " + lf.read().strip()[-200:]
+        if not ready:
+            with open(log.name) as lf:
+                return "the resident server timed out before serving: " + lf.read().strip()[-200:]
         out = {}
-        for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
-            pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
-            subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
+        try:
+            for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
+                pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
+                subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
+                               check=True, capture_output=True)
+                if not os.path.exists(pdb):
+                    return f"served-seeds fold did not write {pdb}"
+                with open(pdb) as f:
+                    out[tag] = [l for l in f if l.startswith("ATOM")]
+            cold = os.path.join(TMP, "served-seed-cold.pdb")
+            subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
                            check=True, capture_output=True)
-            out[tag] = [l for l in open(pdb) if l.startswith("ATOM")]
-        cold = os.path.join(TMP, "served-seed-cold.pdb")
-        subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
-                       check=True, capture_output=True)
+            if not os.path.exists(cold):
+                return f"served-seeds fold did not write {cold}"
+            with open(cold) as f:
+                cold_atoms = [l for l in f if l.startswith("ATOM")]
+        except subprocess.CalledProcessError as e:
+            detail = (e.stdout or b"") + (e.stderr or b"")
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            detail = detail.strip()[-200:]
+            return f"served-seeds fold failed (exit {e.returncode})" + (f": {detail}" if detail else "")
         if out["a"] == out["b"]:
             return "seeds 1 and 2 folded the same structure on the resident server"
         if out["a"] != out["c"]:
             return "seed 1 folded twice on the resident server came back different"
-        if out["a"] != [l for l in open(cold) if l.startswith("ATOM")]:
+        if out["a"] != cold_atoms:
             return "seed 1 on the resident server is not a fresh process's seed 1"
         return None
     finally:
@@ -268,16 +304,24 @@ def command_seeds():
         log = open(os.path.join(root, "server.log"), "w")
         server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25", "--seed=1"], stdout=log, stderr=subprocess.STDOUT)
         try:
+            ready = False
             for _ in range(600):
-                if server.poll() is not None or "serving" in open(log.name).read():
+                with open(log.name) as lf:
+                    ready = "serving" in lf.read()
+                if server.poll() is not None or ready:
                     break
                 time.sleep(0.1)
             if server.poll() is not None:
-                return "the resident server did not start: " + open(log.name).read().strip()[-200:]
+                with open(log.name) as lf:
+                    return "the resident server did not start: " + lf.read().strip()[-200:]
+            if not ready:
+                with open(log.name) as lf:
+                    return "the resident server timed out before serving: " + lf.read().strip()[-200:]
             fold(f"--server={serve}", f"--job={job}", f"--out={root}/served1.pdb")
         finally:
             server.terminate()
             server.wait()
+            log.close()
     except RuntimeError as e:
         return str(e)
     if atoms(f"{root}/batch1.pdb") != atoms(f"{root}/cold1.pdb"):
@@ -347,7 +391,10 @@ def main():
         for name in only:
             if name not in valid:
                 sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
-    base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    base = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE, encoding="utf-8") as f:
+            base = json.load(f)
     failed = 0
     for case in folds:
         name, model, inputs, fold, ref = case[:5]
@@ -401,7 +448,15 @@ def main():
         if failed:
             print(f"not writing {BASELINE} ({failed} case(s) failed)")
         else:
-            json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True, allow_nan=False)
+            tmp = BASELINE + ".part"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+                os.replace(tmp, BASELINE)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
             print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")
