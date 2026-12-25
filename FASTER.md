@@ -307,6 +307,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | 8df1a629 | NEON | Hopper, `--approx` only | Token attention sums in 16 bits past 1,400 tokens too, under the same overflow check (`LF_TOK_LONG_HACC`). Without recycles: OpenDDE at 1,400 -5.4% in 16-bit and -6.9% in 8-bit, OpenBind-0 at 1,600 -3.6% and -8.5%. |
 | 0238c545 | CUBE (colabfold-cpp #198, #199, #200); KITE's review | featurisers | Files read in one go, Chai-1's and RosettaFold3's alignment pools and the templates' geometry on several threads. The same files over 1,092 runs of 14 model families, 12 of the jobs with templates and up to 1,640 tokens. |
 | (this commit) | R's report; KITE's note | DGX Spark, build | cf-af3 builds with GCC 13: nvcc does not take that compiler's `arm_neon.h`, so the disorder score counts in its scalar loop there. |
+| 47648dd7 | NEON | Hopper, `--approx`, RosettaFold3 from 401 tokens | The token attention's FP16-summing form (V at 1/512) with normed queries and keys too: the norm never touched V. NEON, warm H100, 16-bit: −7 to −60 ms from 400 to 1,400 tokens (−3.2%); 8-bit −18 to −77 ms from 600 (−4.7%). CA RMSD 0.05–0.45 Å, pLDDT the same. `LF_TOK_V512_KQNORM=0` for the old form. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
