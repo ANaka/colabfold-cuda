@@ -2824,6 +2824,12 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   else go(std::integral_constant<int, 4>{});
 }
 #include "flash90.cuh"
+#ifndef LF_TC5_ATTN2
+#define LF_TC5_ATTN2 1
+#endif
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+#include "tc5attn2host.cuh"
+#endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
 inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
@@ -3147,6 +3153,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
           if (fl90::use(n, rows)) {      // (a Hopper card: flash90.cuh at 16-wide heads - 0.282 against 0.429 ms a call at 512 tokens, 1.78 against 3.00 at 1,024)
             fl90::run<half, 16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D); break;
           }
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+          if (!FLASH_QHI && tc5attn2::flashTc16DirectRun<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D)) break;
+#endif
           flashGrid2RRun<16, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
       }
@@ -3159,6 +3168,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
         if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 64 && fl90::use(n, rows)) {
           fl90::run<half, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D); break;
         }
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+        if (!flashRegStaged() && !mask && !FLASH_QHI && tc5attn2::flashTc64DirectRun<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D)) break;
+#endif
         if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
           flashGrid2RRun<64, 4, 48, 1, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
@@ -3216,6 +3228,9 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     fl90::run<OT, 16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
   }
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+  if (D == 16 && tc5attn2::flashTc16DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
+#endif
   if (D == 16 && rows >= 32 && fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) {
     flashGrid2RRun<16, 2, 48, 2, 2, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
@@ -3224,6 +3239,9 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     fl90::run<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
   }
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+  if (D == 32 && !fl90::GATE_OUT.in && tc5attn2::flashTc32DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
+#endif
   if (D == 32 && fitsSmem(2 * fa2Stage<32, 2, 48, 2, 2>())) {
     // AF3's family (no LF_ACC16): the 48-key form with f16 P V accumulators (A16), four blocks an SM where the 64-key f32 form held
     // three. On an A100 (n x n rows, the f32 form / this one, ms): 256 tokens 0.136 / 0.125, 512 0.692 / 0.621, 1,024 4.51 / 4.19,
@@ -3258,6 +3276,9 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     fl90::run<OT, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
   }
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+  if (D == 64 && tc5attn2::flashTc64DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
+#endif
   // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->
   // 375.9 ms at 256 tokens, 1452 -> 1427 at 512, 7227 -> 6944 at 1,024; <4, 48, 2, 1> 1440 and 7054, <4, 32, 1, 1> 1447 and
   // 7160, <2, 32, 2, 2> 1446 and 7066, <2, 48, 2, 2> 1451 and 7163; behind: <4, 64, 1, 1>, <4, 16, 2, 1>, <4, 48, 2, 2>,
@@ -3285,6 +3306,10 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     // (the diffusion's token attention on a B200: flash_tc5.cuh's flashTcH - no mask, every query, rows from 0 - from 512
     // tokens, where it is measured faster: test_flash_tc5 h, 5 samples, 0.044 against 0.047 ms at 512, 0.084 / 0.112 at
     // 1,000, 0.242 / 0.458 at 2,048, 0.772 / 1.720 at 4,096; 0.025 / 0.022 at 256, its 96 work items short of the SMs)
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+    else if (D == 48 && !mask && !FLASH_QHI && r0 == 0 && !tr &&
+             tc5attn2::flashTcH48Run(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) {}
+#endif
     else if (D == 48 && n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
       tc5a::flashTcHRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);

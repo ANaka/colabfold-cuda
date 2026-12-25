@@ -1055,6 +1055,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   const bool prevFork = ST_FORK, prevEager = ST_EAGER_LOOP;
   const bool useConfFork = confForkOn && CONF_HALF && p16 && nb > 1 && mg::WORLD == 1 && !STAGES && !shortPair(pairs, C);
   if (useConfFork) { ST_FORK = true; ST_EAGER_LOOP = true; }
+#if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
+  tc5attn2::Conf16Scope tc5Conf16Scope;
+#endif
   for (int k = 0; k < nb; ++k)
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
