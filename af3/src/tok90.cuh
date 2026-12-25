@@ -92,6 +92,11 @@ inline bool use(int n, size_t rows) {
   return on && n >= 64 && rows * n < ((size_t)1 << 24);
 }
 #else
+#if !defined(LF_TOK90_TU)
+// (the training programs' single-unit builds name these two in diffusion.cuh; the forms they choose live in cf-af3's token unit)
+inline bool wantV512(int, int, int, size_t) { return false; }
+inline bool vt8Takes(int, int, int) { return false; }
+#endif
 using namespace fl90;
 constexpr int D = 48, PL = BK * 16 * 2, PL32 = BK * 32 * 2, KV_B = 3 * PL;  // 32-ch plane 4 KB + 16-ch plane 2 KB = 6 KB
 constexpr int KV_B128 = BK * 64 * 2, KV_T128 = 16 * 64 * 2;                 // {48,64}/{48,16} SW128 SMEM footprint (8 KB / 2 KB; 6 KB / 1.5 KB TMA payload)

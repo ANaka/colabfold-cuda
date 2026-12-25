@@ -697,7 +697,9 @@ inline BiasTile biasBf(const Sdpa& a, int Qp, int Kp) {
 }
 // 2^x in one MUFU instruction (2^-inf = 0); the exponentials below are taken in base 2
 __device__ __forceinline__ float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+#ifndef LOG2E      // (a macro of the same float where af3/src/flash90_kern.cuh came first)
 constexpr float LOG2E = 1.4426950408889634f;
+#endif
 __device__ __forceinline__ float bfToF(uint16_t x) { return __uint_as_float((uint32_t)x << 16); }
 // key k's additive term (the mask and every per-key bias; -inf past K)
 __device__ __forceinline__ float keyAdd(const Sdpa& a, int b, int h, int k) {

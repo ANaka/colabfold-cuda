@@ -1807,6 +1807,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
         static const int atomWgmmaEnv = 1;
         const bool packedOnTop = atomU4On() && sh.subsets <= 1024;
+#if defined(LF_AF3_MAIN_TU)       // (atom90_tu.cu is linked into cf-af3 alone: the training programs keep the kernels below)
         if (atomWgmmaEnv > 0 && hopperKernels() && !part && heads == 4 && packedOnTop && q1 >= 128) {
           const size_t fullPer = (size_t)sh.subsets * heads * 32 * 128;
           const int* consecBase = reinterpret_cast<const int*>(
@@ -1820,7 +1821,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
               st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, consecBase,
               q1, plH, gathered, subs, heads, NS, 1.f / sqrtf((float)D), outScale,
               wOrd, STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn(), atomAttHacc);
-        } else {
+        } else
+#endif
+        {
         static const int atomOrdEnv = -1;
         static const int atomOrdMin = 120;
         const int atomOrd = (NS >= 2 && subs >= atomOrdMin)
