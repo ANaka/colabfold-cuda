@@ -906,12 +906,26 @@ inline EncodeFn encoder() {
   }
   return fn;
 }
+// (fable #932) The L2 promotion of every map made by map3: 128 B, where it was 256 B. map3 serves the pair producers (tin90,
+// tout90, gout90, goutggin90, trans90, glu90, tc8_90, the opm and template kernels, pair_tc5: ~330 call sites), not the
+// attention loop's own maps (fl90::map3L2p and the 4-D K / V encoder have their own rules). With 256 B a missed 64-B or 128-B
+// box row drags its neighbours in, which belong to other tiles. A promotion setting cannot change a result: the same bytes.
+// H100 SXM (gemini), trunk of R2 S1, 128 B against 256 B in one binary (mean of unset and explicit 256 B as the control),
+// balanced squares, n = 8: 8-bit 400 -0.22 ms, 600 -0.49, 800 -1.49, 1,400 -3.1 (trunk -0.2..-0.4 %); 16-bit 400 -0.32 ms,
+// 600 -0.37, 800 -0.20 (level), 1,400 -1.4 (inside its error); no losing cell. No promotion at all loses at 600 and 1,400.
+// On the GH200s the settings are level (Dec 16 / 18 / 20), so the constant follows the SXM.
+// AF3_MAP3_L2P = 0 none | 1 64 B | 2 128 B | 3 256 B (3 = before).
+inline CUtensorMapL2promotion map3Promotion() {
+  static const int v = getenv("AF3_MAP3_L2P") ? atoi(getenv("AF3_MAP3_L2P")) : 2;
+  return v == 0 ? CU_TENSOR_MAP_L2_PROMOTION_NONE : v == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B
+       : v == 3 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+}
 inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
                         std::array<uint32_t, 3> box, CUtensorMapSwizzle sw) {
   CUtensorMap m;
   const cuuint32_t es[3] = { 1, 1, 1 };
   CUresult r = encoder()(&m, t, 3, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                         sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                         sw, map3Promotion(), CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }
