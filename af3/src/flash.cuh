@@ -2538,7 +2538,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc) {
   if (!tc || spec >= 0 || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Attn() ||
-      (ccOf() != 89 && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
+      (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
       (((uintptr_t)bias | (uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)K8 | (uintptr_t)Vt8) & 15))
     return false;
   constexpr int W12 = 2, MT12 = 2, RR12 = 4, BQ12 = 16 * MT12 * W12;

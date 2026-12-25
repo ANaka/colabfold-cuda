@@ -251,7 +251,7 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
   constexpr size_t SMEM = 49152;
   if (C != 128 || I <= 0 || (I % 32) != 0 || rows == 0 || !x || !lnScale || !lnOffset || !W1 || !W2 ||
       !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
-      (ccOf() != 89 && ccOf() != 120 && ccOf() != 121) || !fitsSmem(SMEM) ||
+      (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || !fitsSmem(SMEM) ||
       (((uintptr_t)W1 | (uintptr_t)W2) & 15) || (((uintptr_t)x) & (PAIR16 ? 7 : 15)))
     return false;
   static LF_TLS int ready = -1;
