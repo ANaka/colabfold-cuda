@@ -151,11 +151,11 @@ opmPackLRMx8K(const half* __restrict__ L, const half* __restrict__ R,
     const float f1 = __half2float(sm[side][lane * 4 + 1][ch]);
     const float f2 = __half2float(sm[side][lane * 4 + 2][ch]);
     const float f3 = __half2float(sm[side][lane * 4 + 3][ch]);
+    bad |= !(isfinite(f0) && isfinite(f1) && isfinite(f2) && isfinite(f3));
     float m = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
     m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
     m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
     m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
-    bad |= !isfinite(m);
     const uint32_t code = ue8m0Of(m);
     const float inv = ue8m0Inv(code);
     const uint32_t q = e4x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv);
@@ -485,11 +485,14 @@ opmFusedMx8K(const __grid_constant__ CUtensorMap tmL, const __grid_constant__ CU
           const float v2 = accP[mt][jh * 4 + 1][sub * 2 + 0], v3 = accP[mt][jh * 4 + 1][sub * 2 + 1];
           const float v4 = accP[mt][jh * 4 + 2][sub * 2 + 0], v5 = accP[mt][jh * 4 + 2][sub * 2 + 1];
           const float v6 = accP[mt][jh * 4 + 3][sub * 2 + 0], v7 = accP[mt][jh * 4 + 3][sub * 2 + 1];
+          if (iOk && (j0 + jLoc) < n) {
+            bad |= !(isfinite(v0) && isfinite(v1) && isfinite(v2) && isfinite(v3) &&
+                     isfinite(v4) && isfinite(v5) && isfinite(v6) && isfinite(v7));
+          }
           float m = fmaxf(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))),
                           fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
           m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
           m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
-          if (iOk && (j0 + jLoc) < n) bad |= !isfinite(m);
           const uint32_t code = ue8m0Of(m);
           const float inv = ue8m0Inv(code);
           const uint2 q2 = make_uint2(e4x4(v0 * inv, v1 * inv, v2 * inv, v3 * inv),
