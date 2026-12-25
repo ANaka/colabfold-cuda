@@ -276,6 +276,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | b92120a7 | POKO (#213) | RTX 50, RTX PRO 6000/4000, DGX Spark, 16-bit | The denoiser's half-precision GEMMs choose their tile by the waves it fills. RTX PRO 6000: the same bytes at 30 of 30 cases and the same speed; RTX PRO 4000 (POKO): OpenBind-0 -16.1% at 400 tokens and -10.6% at 1,000, over the branch as it stood. |
 | c6d8f022 | POKO (#246); KITE and AZML on the tests | RTX 50, RTX PRO 6000/4000 | The FP8 triangle contraction on rows that are a multiple of 32 bytes. RTX PRO 6000: 70 of 70 cases the same bytes, up to -2.9% of the trunk under memory caps. AZML on an RTX 5090: trunk -4.2% at 1,000 tokens and -4.8% at 1,200, the same bytes. `--define=LF_TRI_ROW32=0`. |
 | 5f35c8b6, e186b7e7, 66f8e474 | PLUMB; CZ on the last | Hopper | Three fixes: Chai-1's fused blocks leave no flag set behind them, a skipped single attention leaves its transition the kernel it had, and `cf-ef2`'s clustered launch waits for weights packed just before it. |
+| (the whole batch) | PLUMB | all cards | The gates of the three programs against the branch before it: the same rows on a T4, L40S, B200 and RTX PRO 6000. On an H100 three short folds move in the last digit (Protenix-2 on 6mrr RMSD 0.651 -> 0.649 A, Helico on 6mrr and 5caj), the same from run to run; the commit is not traced yet. No A10G could be had. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
