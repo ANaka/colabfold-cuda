@@ -1,7 +1,7 @@
 // f8l2.h - GeForce/Spark Blackwell (sm_120 / sm_121) L2-tiled 2-CTA/SM FP8 pair attention (flash8, default mode).
 // Separate translation unit (f8l2_tu.cu) so af3.cu's unit is untouched and --define=LF_FLASH8_L2_SM12=0 restores
 // feba8afa SASS 100% bit-exact. Uses standard sm_89+ mma.sync.e4m3.f32 + cp.async + ldmatrix (no sm_120a PTX
-// required; works natively on RTX 5090 sm_120 and DGX Spark GB10 sm_121).
+// required). Launched on sm_120 alone (sm_121 not timed).
 //
 // Geometry: BQ=128 (WARPS=4, MT=2), RR=2, BK=64 with 0-conflict XOR-swizzled bias (48 KB SMEM, 2 CTAs/SM = 16w/SM,
 // 128r/0 spills). Cuts L2 traffic 92.7% -> 58.3% and delivers -5.1% (~-325 ms @ L=1400) 0-ulp SHA-256 bit-exact!

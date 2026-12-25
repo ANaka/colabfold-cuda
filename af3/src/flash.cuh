@@ -18,7 +18,7 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
                                  size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
   else {
-    if ((ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || heads <= 0 || !bias || !qkvg || !out) return false;
+    if (ccOf() != 120 || rows == 0 || n <= 0 || heads <= 0 || !bias || !qkvg || !out) return false;
     const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
     if (blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
@@ -2568,7 +2568,7 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                             half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                             bool useSpec, bool nogate, int sw) {
-  if ((ccOf() != 120 && ccOf() != 121) || n < 512 || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
+  if (ccOf() != 120 || n < 512 || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
     return false;
   if ((stride & 7) != 0 || (NK & 63) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;

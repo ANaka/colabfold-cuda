@@ -102,7 +102,7 @@ opmPackLRMx8K(const half* __restrict__ L, const half* __restrict__ R,
               uint8_t* __restrict__ Rt8, uint32_t* __restrict__ sfR,
               int n, int S, int Sp, int nI, int nJ, unsigned* __restrict__ ovf) {
 #if OPM12_MX8_DEV
-  __shared__ half sm[2][128][40];                                        // 80 B/row = 16B aligned for uint4
+  __shared__ __align__(16) half sm[2][128][40];                                        // 80 B/row = 16B aligned for uint4
   const int tok = (int)blockIdx.x, kb = (int)blockIdx.y;
   const int s0 = kb * 128;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -182,7 +182,7 @@ opmPackLRH16K(const half* __restrict__ L, const half* __restrict__ R,
               half* __restrict__ Lt16, half* __restrict__ Rt16,
               int n, int S, int Sp16, int nI, int nJ, float scL, float scR) {
 #if OPM12_TMA_DEV
-  __shared__ half sm[2][64][40];                                         // 80 B/row = 16B aligned for uint4
+  __shared__ __align__(16) half sm[2][64][40];                                         // 80 B/row = 16B aligned for uint4
   const int tok = (int)blockIdx.x, sb = (int)blockIdx.y;
   const int s0 = sb * 64;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;

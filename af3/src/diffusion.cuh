@@ -4392,7 +4392,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool sp24Done = false;
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
-        if (!up8 && !blk16 && !tok && !up &&
+        if (!up8 && !blk16 && !tok && !up && !noResidual &&
             mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
           upSwF16Done = sp24Done = true;
         }
@@ -4491,7 +4491,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       bool upMx8Done = false;
       if constexpr (std::is_same_v<T, half>)
-        if (!up8 && !upSwF16Done && !blk16 && !tok && up &&
+        if (!up8 && !upSwF16Done && !blk16 && !tok && up && !noResidual &&
             mx8df12::runLinear(at(tn, C), at(wide, (size_t)3 * I), krows, C, 3 * I, w1)) upMx8Done = true;
       if (!up8 && !upSwF16Done && !upMx8Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
 #else
@@ -4561,7 +4561,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)
-          if (!dDone && !blk16 && !tok && mx8df12::runLinear(at(gated, I), at(proj, C), krows, I, C, B + ".ffwTransition2")) dDone = true;
+          if (!dDone && !blk16 && !tok && !noResidual && mx8df12::runLinear(at(gated, I), at(proj, C), krows, I, C, B + ".ffwTransition2")) dDone = true;
 #endif
         if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }

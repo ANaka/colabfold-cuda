@@ -1,7 +1,7 @@
 // fg2rl2.h - GeForce Blackwell (sm_120 / sm_121) L2-tiled 32-wide FP16-accum grid attention (flashGrid2R A16).
 // Separate translation unit (fg2rl2_tu.cu) so af3.cu's unit is untouched and --define=LF_FG2R_L2_SM12=0 restores
 // feba8afa SASS 100% bit-exact. Uses standard sm_80+ mma.sync.f16.f16 + cp.async + ldmatrix (no sm_120a PTX
-// required; works natively on both RTX 5090 sm_120 and DGX Spark GB10 sm_121).
+// required). Launched on sm_120 alone: on a GB10 only mode 2 was timed, and it gained nothing.
 //
 // Scope control:
 //   -DLF_FG2R_L2_SM12=0 : compiled out (100% pure-SASS bit-exact to feba8afa)

@@ -4,14 +4,14 @@
 // works natively on both RTX 5090 sm_120 and DGX Spark GB10 sm_121).
 //
 // Scope control:
-//   -DLF_TRIIN_H16_SM12=0 : compiled out (100% pure-SASS bit-exact to feba8afa)
+//   -DLF_TRIIN_H16_SM12=0 (default until its FoldBench test): compiled out (100% pure-SASS bit-exact to feba8afa)
 //   -DLF_TRIIN_H16_SM12=1 : active in --no-fp8 --approx on sm_120 / sm_121 (all lengths stacked with #270
 //                           LF_TRICONTRACT_H16_SM12=1 OSC FP16 a/b: -216.8 ms @ L=1400, -26.5 ms @ L=400; standalone
 //                           BF16 a/b gated to n <= 640: -13.8 ms @ L=400, 0-ulp bit-exact @ L=1400).
 //                           Non-approx --no-fp8, default, and --fp8 --approx are 100% untouched.
 #pragma once
 #ifndef LF_TRIIN_H16_SM12
-#define LF_TRIIN_H16_SM12 1
+#define LF_TRIIN_H16_SM12 0
 #endif
 #if LF_TRIIN_H16_SM12
 #include <cstddef>

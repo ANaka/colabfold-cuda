@@ -2,14 +2,14 @@
 // Separate translation unit (opmfused12_tu.cu) so af3.cu's unit is untouched and --define=LF_OPM_FUSED_SM12=0 restores
 // stock feba8afa SASS 100% bit-exact.
 //
-// Compile-time knob (-DLF_OPM_FUSED_SM12=<mode>, default 1):
+// Compile-time knob (-DLF_OPM_FUSED_SM12=<mode>, default 0 until its FoldBench test):
 //   0 : compiled out (pure-SASS SHA-256 bit-exact opt-out)
 //   1 : MXFP8 fused OPM in `default` & `--fp8 --approx`; HMMA.F16 fused OPM in `--no-fp8 --approx`
 //       (leaves `--no-fp8`, `--f32`, and Chai-1 grouped OPM 100% bit-exact untouched)
 //   2 : `--approx` only (MXFP8 in `--fp8 --approx`, HMMA.F16 in `--no-fp8 --approx`; `default` untouched)
 #pragma once
 #ifndef LF_OPM_FUSED_SM12
-#define LF_OPM_FUSED_SM12 1
+#define LF_OPM_FUSED_SM12 0
 #endif
 #if LF_OPM_FUSED_SM12
 #include <cstdint>
