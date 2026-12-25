@@ -372,6 +372,105 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 2 : 3) gridIn8K(const
 #endif
 }
 
+// The triangle multiplication's e4m3 contraction by hand: P[c][i][j] = alpha sum_k a[c][i][k] b[c][j][k], f32 sums, bf16 out -
+// cuBLASLt's product (fp8GemmTN) and its bytes. On sm_120 that one runs a plane under 496 at 10-33% of what the tensor cores take
+// (37-123 of 369 TFLOP/s on an RTX PRO 4000), worst where the rows are 16 mod 32 bytes; triProd8Takes (tricontract.cuh) says where this one is taken.
+// A block is one channel's tm x tn tile on WM x WN warps, a warp MT row tiles of 16 (a's rows, A fragments) by NT2 * 16 columns
+// (b's rows, a B fragment load feeding 2 MT MMAs); a's and b's rows come KC k at a time by cp.async through ST stages; the output
+// goes through shared memory, 16 bytes a store. The planes' rows and np are multiples of 16; rows and k from np on are not read.
+// Timed: 8 x 1 warps of 16 x 128, 64 k, 3 stages (48 KB, two blocks an SM) - glu80::upK's block. 2 x 2 warps of 64 x 64 (cuBLASLt's
+// own shape), 4 x 2 of 32 x 64, 256 x 128 tiles, 32 or 128 k a stage and blocks that stay and store while they compute: level or slower.
+template <int WM, int WN, int MT, int NT2, int KC, int ST> constexpr int tp8Smem() {
+  const int st = ST * (WM * MT * 16 + WN * NT2 * 16) * KC, y = WM * WN * MT * 16 * NT2 * 32;
+  return st > y ? st : y;
+}
+template <int WM, int WN, int MT, int NT2, int KC, int ST, int MINB>
+__global__ void __launch_bounds__(WM * WN * 32, MINB) triProd8K(const F8* __restrict__ a, const F8* __restrict__ b, __nv_bfloat16* __restrict__ p,
+    int np, int ld, size_t csA, int ldC, size_t csC, float alpha, int tm, int tn, int tilesM, int tilesN) {
+#if LF_P8_DEVICE
+  constexpr int RA = WM * MT * 16, RB = WN * NT2 * 16, NTH = WM * WN * 32, CP = KC / 16, STAGE = (RA + RB) * KC;
+  static_assert(CP == 2 || CP == 4 || CP == 8, "a stage row is 2, 4 or 8 pieces of 16 bytes");
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3, wm = warp % WM, wn = warp / WM;
+  const unsigned bx = blockIdx.x, tj = bx % (unsigned)tilesN, ti = (bx / (unsigned)tilesN) % (unsigned)tilesM, c = bx / (unsigned)(tilesN * tilesM);
+  const int i0 = (int)ti * tm, j0 = (int)tj * tn;
+  const int mLive = tm < np - i0 ? tm : np - i0, nLive = tn < np - j0 ? tn : np - j0;
+  const F8* ap = a + (size_t)c * csA + (size_t)i0 * ld;
+  const F8* bp = b + (size_t)c * csA + (size_t)j0 * ld;
+  const int S = (np + KC - 1) / KC;
+  // (the 16-byte pieces of eight consecutive rows at one k in 32 different banks: ldmatrix reads them together)
+  auto sw = [](int r, int k) { return r * KC + ((((k >> 4) ^ (r / (8 / CP))) & (CP - 1)) << 4) + (k & 15); };
+  auto issue = [&](int s, int st) {
+    if (s < S) {
+      unsigned char* A = smem + st * STAGE; unsigned char* B = A + RA * KC;
+      constexpr int NCH = (RA + RB) * CP;
+#pragma unroll
+      for (int q = 0; q < (NCH + NTH - 1) / NTH; ++q) {
+        const int idx = tid + q * NTH;
+        if (idx < RA * CP) {
+          const int r = idx / CP, k16 = (idx % CP) * 16, k = s * KC + k16;
+          if (r < mLive) f8k::cpAsync16(A + sw(r, k16), ap + (size_t)r * ld + k, k < np);
+        } else if (idx < NCH) {
+          const int r = (idx - RA * CP) / CP, k16 = (idx % CP) * 16, k = s * KC + k16;
+          if (r < nLive) f8k::cpAsync16(B + sw(r, k16), bp + (size_t)r * ld + k, k < np);
+        }
+      }
+    }
+    cpCommit();
+  };
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) issue(s, s);
+  float acc[MT][NT2 * 2][4] = {};
+  const int r0 = wm * MT * 16, c0 = wn * NT2 * 16;
+  const bool live = r0 < mLive && c0 < nLive;
+  int st = 0;
+  for (int s = 0; s < S; ++s) {
+    cpWait<ST - 2>();                  // step s has landed; the barrier also frees step s - 1's stage for step s + ST - 1
+    __syncthreads();
+    issue(s + ST - 1, st == 0 ? ST - 1 : st - 1);
+    const unsigned char* A = smem + st * STAGE; const unsigned char* B = A + RA * KC;
+    st = st == ST - 1 ? 0 : st + 1;
+    if (!live) continue;
+#pragma unroll
+    for (int ks = 0; ks < KC / 32; ++ks) {
+      uint32_t xa[MT][4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) f8k::ldsm4(xa[mt], A + sw(r0 + mt * 16 + (lane & 15), ks * 32 + (lane >> 4) * 16));
+#pragma unroll
+      for (int n2 = 0; n2 < NT2; ++n2) {
+        if (c0 + n2 * 16 < nLive) {
+          uint32_t f[4];
+          f8k::ldsm4(f, B + sw(c0 + n2 * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 32 + ((lane >> 3) & 1) * 16));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) { mma8f(acc[mt][2 * n2], xa[mt], f[0], f[1]); mma8f(acc[mt][2 * n2 + 1], xa[mt], f[2], f[3]); }
+        }
+      }
+    }
+  }
+  cpWait<0>();
+  __syncthreads();
+  if (!live) return;
+  constexpr int CH = NT2 * 2, YR = CH * 16;      // a warp's [MT * 16][NT2 * 16] bf16, a row's 16-byte pieces XOR-swizzled by the row
+  unsigned char* Y = smem + warp * (MT * 16 * YR);
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < CH; ++nt) {
+      const int off = ((nt ^ (g & (CH - 1))) << 4) + tig * 4;
+      *reinterpret_cast<__nv_bfloat162*>(Y + (mt * 16 + g) * YR + off) = __floats2bfloat162_rn(alpha * acc[mt][nt][0], alpha * acc[mt][nt][1]);
+      *reinterpret_cast<__nv_bfloat162*>(Y + (mt * 16 + g + 8) * YR + off) = __floats2bfloat162_rn(alpha * acc[mt][nt][2], alpha * acc[mt][nt][3]);
+    }
+  __syncwarp();
+  __nv_bfloat16* pp = p + (size_t)c * csC + (size_t)(i0 + r0) * ldC + j0 + c0;
+#pragma unroll
+  for (int it = 0; it < MT * CH / 2; ++it) {
+    const int q = lane + 32 * it, r = q / CH, ch = q % CH;
+    if (r0 + r < mLive && c0 + ch * 8 < nLive)
+      *reinterpret_cast<uint4*>(pp + (size_t)r * ldC + ch * 8) = *reinterpret_cast<const uint4*>(Y + r * YR + ((ch ^ (r & 7 & (CH - 1))) << 4));
+  }
+#endif
+}
+
 template <class PT, class T2, bool BIAS = true>
 __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,

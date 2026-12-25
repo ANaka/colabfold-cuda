@@ -19,6 +19,14 @@ constexpr size_t triIn8Smem() {
   const size_t main = 2 * stage + (ab > t2s ? ab : t2s);
   return rows > main ? rows : main;
 }
+// sm_120: the triangle's e4m3 contraction on triProd8K (fp8kern.cuh) where triProd8Takes says. Off: -DLF_TRI8_PROD12=0
+#ifndef LF_TRI8_PROD12
+#define LF_TRI8_PROD12 1
+#endif
+constexpr size_t triProd8Smem() { return (size_t)3 * (128 + 128) * 64; }
+// p[c][i][j] = alpha sum_k a[c][i][k] b[c][j][k] over C channels: a, b e4m3 [np][ld] at stride csA, p bf16 [np][ldC] at stride csC
+void launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
+                    int C, float alpha, cudaStream_t stream);
 // the SwiGLU transition at C 128, wm row tiles of 16 a block: the rows, two stages of a's, b's and W2's chunks, the
 // residual's staging
 size_t transition8Smem(int wm);

@@ -38,6 +38,15 @@ void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const flo
   if (pairBf16) { if (t2e4m3) go(BF{}, T8{}); else go(BF{}, TH{}); }
   else { if (t2e4m3) go(FL{}, T8{}); else go(FL{}, TH{}); }
 }
+void launchTriProd8(const __nv_fp8_e4m3* a, const __nv_fp8_e4m3* b, __nv_bfloat16* p, int np, int ld, size_t csA, int ldC, size_t csC,
+                    int C, float alpha, cudaStream_t stream) {
+  static_assert(tp8Smem<8, 1, 1, 8, 64, 3>() == (int)triProd8Smem(), "fp8pair.h's size is this form's");
+  static thread_local bool done = false;
+  smemOnce(triProd8K<8, 1, 1, 8, 64, 3, 2>, done, triProd8Smem());
+  // tiles of 128 or less, all of one size (in 16s): 208 is 2 x 112 a side, 400 is 4 x 112
+  const int tiles = (np + 127) / 128, tm = ((np + tiles - 1) / tiles + 15) / 16 * 16;
+  triProd8K<8, 1, 1, 8, 64, 3, 2><<<(unsigned)(C * tiles * tiles), 256, triProd8Smem(), stream>>>(a, b, p, np, ld, csA, ldC, csC, alpha, tm, tm, tiles, tiles);
+}
 size_t transition8Smem(int wm) {
   const size_t R = (size_t)16 * wm, hs = (size_t)2 * R * PT8_NC * 2, xs = R * 128 > hs ? R * 128 : hs;
   const size_t stage = (size_t)2 * PT8_NC * 128 + (size_t)PT8_NC * 128 * 2;      // a's and b's e4m3 tiles, W2's f16 chunk
