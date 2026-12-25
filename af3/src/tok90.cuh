@@ -479,13 +479,21 @@ inline CUtensorMap tokMap3(CUtensorMapDataType t, const void* ptr, std::array<ui
   if (r != CUDA_SUCCESS) { fprintf(stderr, "tok90 tokMap3 failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }
+#ifndef LF_TOK_L2P_1024
+#define LF_TOK_L2P_1024 1
+#endif
+inline bool tokFp8KvL2On(int n) {
+  if (!LF_TOK_L2P_1024 || TOK90_E8 <= 0.f || !tokApproxOn() || !TOK90_QK8 || !TOK90_VT8 || n <= 896 || n > 1024) return false;
+  static const int sms = [] { int dev = 0, s = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return sms >= 128;
+}
 inline CUtensorMapL2promotion tokKvL2p(int n) {
-  static const int v = -1; // -1: none past 832 tokens, else LF_TOK_L2P
-  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : LF_TOK_L2P));
+  static const int v = -1; // -1: LF_TOK_L2P for n<=832 or 897..1024 on FP8 K/V >=128-SM --approx (PR #253 / C270)
+  return tokL2pEnum(v >= 0 ? v : ((n <= 832 || tokFp8KvL2On(n)) ? LF_TOK_L2P : 0));
 }
 inline CUtensorMapL2promotion tokBL2p(int n) {
-  static const int v = -1; // -1: none past 832 tokens, else LF_TOK_L2P
-  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : LF_TOK_L2P));
+  static const int v = -1; // -1: LF_TOK_L2P for n<=832 or 897..1024 on FP8 K/V >=128-SM --approx (PR #253 / C270)
+  return tokL2pEnum(v >= 0 ? v : ((n <= 832 || tokFp8KvL2On(n)) ? LF_TOK_L2P : 0));
 }
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
