@@ -1348,7 +1348,11 @@ static int foldMain(int argc, char** argv) {
       });
       confSlotsHooked = true;
     }
-    if (confSlots.size() < cn) confSlots.resize(cn);
+    // (a slot is three n x n planes of pinned memory: at most 2 GB of them, a sample past that taking the slot of one whose
+    // host work is done - a hundred samples of 1,400 tokens, or five of 10,000, would pin more than a machine may have)
+    const size_t confSlotB = ((size_t)t.n * t.n * 3 + (size_t)t.n * 24) * sizeof(float);
+    const size_t nSlots = std::min(cn, std::max<size_t>(1, ((size_t)2 << 30) / confSlotB));
+    if (confSlots.size() < nSlots) confSlots.resize(nSlots);
     const size_t betaNeed = cn * (size_t)nD * 3;
     if (pinBetaCap < betaNeed) {
       if (pinBeta) CK(cudaFreeHost(pinBeta));
@@ -1458,9 +1462,11 @@ static int foldMain(int argc, char** argv) {
         bool last = c0 + k + 1 == runs.size();
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
-        deferHere = !shortHere && dense <= 24 && !M.flag("trunk.dialect.chaiConfidence");
+        deferHere = !shortHere && dense <= 24 && !M.flag("trunk.dialect.chaiConfidence") &&
+                    !M.flag("confidence.hf3");          // (the two heads without a deferred form)
         if (deferHere && !lastDeferSlot) confStart = s1;
-        CONF_DEFER = deferHere ? &confSlots[k] : nullptr;
+        if (deferHere && (size_t)k >= nSlots) hostWork[k - nSlots].wait();
+        CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere && !affinityPass,
                             [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
                                       // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
@@ -1479,7 +1485,7 @@ static int foldMain(int argc, char** argv) {
         }
       }
       HF3_CONF_POSITIONS = nullptr;
-      ConfDeferred* slot = deferHere ? &confSlots[k] : nullptr;
+      ConfDeferred* slot = deferHere ? &confSlots[k % nSlots] : nullptr;
       if (slot) lastDeferSlot = slot;
       else confMs += ms(s1, clock());
       auto d = std::make_unique<SampleDone>();
