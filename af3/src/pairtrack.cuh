@@ -3597,7 +3597,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                               nullptr, nullptr, n, np8 };
 #if defined(LF_AF3_MAIN_TU)
         static const bool f16Sums = LF_TT8H && haccAllowed();
-        if (f16Sums && n >= 384)
+        if (f16Sums && n >= LF_TT8H_MIN)
           tout90::FUSE_TIN8.win8 = tout90::tinE8Weight(tin90::packed4iFolded64<true>(tout90::FUSE_TIN8.Wp, tout90::FUSE_TIN8.Wgate,
                                                                                      tout90::FUSE_TIN8.g_in, tout90::FUSE_TIN8.b_in));
 #endif

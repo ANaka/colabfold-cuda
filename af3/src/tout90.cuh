@@ -3354,6 +3354,12 @@ struct ParamsTT8 {
 #ifndef LF_TT8H
 #define LF_TT8H 1      // (build.sh af3 --define=LF_TT8H=0: f32 sums under --approx too)
 #endif
+// (the shortest input it takes, f16 sums and all. At 200 tokens 800 tiles are three waves of three a block over 132 SMs, as many waves
+// as the edge kernel's 650 of two: warm, R10: -3% of OpenBind-0's trunk
+// there, distances from --f32 level. --define=LF_TT8H_MIN=384: only from 384 tokens)
+#ifndef LF_TT8H_MIN
+#define LF_TT8H_MIN 193
+#endif
 struct LayTT8H {
   static constexpr int R = 3, WG_SZ = 40960;
   static constexpr int WO_O  = R * WG_SZ;        // e4m3, 16 KB
