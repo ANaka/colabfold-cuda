@@ -51,6 +51,17 @@ class ProfileTest(unittest.TestCase):
         out = self.profile(rows, "--window-ns", "23500000", "28000001", "--joint", "B", "A")
         self.assertEqual(out.splitlines()[1],
                          "joint ns: A=3000001 B=4500001 overlap=3000001 union=4500001")
+        self.assertIn("kernel range [23500000, 28000001) ns, A='B' x 2, B='A' x 2", out)
+
+    def test_joint_early_gap(self):
+        # A pause inside the first call exceeds the gap before the second.
+        rows = [(0, 1, "init"), (15, 18, "A"), (17, 19, "B"), (22, 24, "A"), (23, 25, "B")]
+        out = self.profile(rows, "--joint", "A", "B")
+        self.assertIn("estimated after largest gap", out)
+        self.assertIn("kernel range [15000000, 25000000) ns, A='A' x 2, B='B' x 2", out)
+        out = self.profile(rows, "--joint", "A", "B", "--window-ns", "21000000", "26000000")
+        self.assertIn("kernel range [22000000, 25000000) ns, A='A' x 1, B='B' x 1", out)
+        self.assertIn("overlap=1000000 union=3000000", out)
 
     def test_joint_disjoint(self):
         rows = [(1, 3, "left"), (3, 4, "leftAgain"), (5, 9, "right")]
@@ -64,6 +75,7 @@ class ProfileTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError) as error:
                 self.profile(rows, "--joint", *names)
             self.assertIn(message, error.exception.output)
+            self.assertNotIn("span ", error.exception.output)
 
     def test_sequence(self):
         rows = [(0, 100, "first"), (5, 10, "second"), (20, 25, "third"),

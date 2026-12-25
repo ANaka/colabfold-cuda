@@ -16,9 +16,11 @@ trace or the specified window. Use one GPU and process. All streams are pooled
 in start order (longest first on ties). This excludes idle gaps and cannot
 establish a critical path or predict the savings from removing a kernel.
 
---joint uses the same fold or window as the top table. A and B follow argument
-order. Each value counts a nanosecond at most once, even with simultaneous
-launches of the same name. All grid shapes sharing the short name are pooled.
+--joint uses the same fold or window as the top table. Verify the reported
+launch counts or pass --window-ns when comparing calls. Span runs from the
+first clipped start to the last clipped end, including any gaps between them.
+Each value counts a nanosecond at most once, even with simultaneous launches
+of the same name. All shapes and template variants sharing a short name are pooled.
 Overlap in a trace does not imply simultaneous residency on one SM.
 """
 import argparse
@@ -94,8 +96,7 @@ else:
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
 agg = collections.Counter(); cnt = collections.Counter()
 for a, b, nm, *_ in fold: agg[nm] += (b - a) / 1e6; cnt[nm] += 1
-span = max(r[1] for r in fold) - fold[0][0]
-print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, span / 1e6, sum(agg.values()), reason))
+start, end = fold[0][0], max(r[1] for r in fold)
 if args.joint:
     a, b = args.joint
     if a == b:
@@ -103,7 +104,10 @@ if args.joint:
     for name in (a, b):
         if name not in cnt:
             sys.exit("no kernel named " + name + " in " + label)
+    reason += f", kernel range [{start}, {end}) ns, A={a!r} x {cnt[a]}, B={b!r} x {cnt[b]}"
 
+print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, (end - start) / 1e6, sum(agg.values()), reason))
+if args.joint:
     def covered(*names):
         selected = [r for r in fold if r[2] in names]
         return sum(added for _, _, added in coverage(selected))
