@@ -279,6 +279,30 @@ void launch(Param a) {
         if invalid.exists():
             raise RuntimeError("Discovery accepted with a previous assignment")
 
+        hints = tmp / "pins.txt"
+        exported = sp.check_output(
+            [sys.executable, "-B", str(here / "warp-pins.py"), base, "--stub", base / ".sp/stub.c", "--include-existing"]
+        )
+        hints.write_bytes(exported + b"_Z6absentv\n")
+        seeded = tmp / "hints"
+        out = call(*opts, "--slot", seeded, "--pin-hints", hints)
+        if out.count("Compiled part") != 3 or "Probed part" in out:
+            raise RuntimeError("Expected one complete object pass from text hints")
+        if (seeded / ".sp-pin").read_bytes() != (same / ".sp-pin").read_bytes():
+            raise RuntimeError("Stale hints survived the current assignment")
+        if instructions(seeded) != instructions(same):
+            raise RuntimeError("Different linked instructions with hints")
+        print(call("--replay", seeded))
+        hints.write_bytes(b"")
+        empty = tmp / "empty-hints"
+        out = call(*opts, "--slot", empty, "--pin-hints", hints)
+        if "Repeating with" not in out or instructions(empty) != instructions(same):
+            raise RuntimeError("Failed to recover a missing hint")
+        hints.write_text("invalid hint\n")
+        call(*opts, "--slot", invalid, "--pin-hints", hints, expected=False)
+        if invalid.exists():
+            raise RuntimeError("Bad hints reached staging")
+
         candidate = instructions(same)
         if candidate != instructions(new) or candidate == instructions(base):
             raise RuntimeError("Edited code did not match across the two build methods")

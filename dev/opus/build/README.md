@@ -56,6 +56,21 @@ are assigned to objects and checks the device-global scan reports. The last comm
 compiles the host launcher and checks its dependencies against the matching split.
 Omit `--dispatcher tt16` to check every launcher. The source must still match the split.
 
+For a fresh build on another machine, copy just the pin names from a
+checked build of the same revision. The exporter reads the old stub again
+to include recovered names missing from its assignments.
+
+```sh
+python3 -B "$tools/warp-pins.py" "$base" --stage final &&
+python3 -B "$tools/warp-pins.py" "$base" --stub "$base/.sp/stub.c" --include-existing > pins.txt
+```
+
+Use the resulting file with `--pin-hints pins.txt` only if both commands
+succeed. The builder keeps only currently assignable template names,
+builds all objects from source and scans every side. A missing hint can
+cause a retry. An unnecessary active hint can change the final layout.
+Use this option on its own, without `--previous`, `--replay` or `--discover-pins`.
+
 For a first build where most side parts will need to move templates to main,
 try `--discover-pins`. It compiles temporary device images for the side parts
 with `nvcc --cubin` to find initial pins without compiling disposable host code.
