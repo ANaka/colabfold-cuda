@@ -1464,8 +1464,13 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     triOutG90K<0, GResidualParams><<<grid, NTHR, G_SMEM, STREAM>>>(r);
     return;
   }
-  // Pack 1..16 right-edge columns into 8x16 tiles whenever doing so saves a wave on 114 SMs.
-  if (edgeOutOn && !dst && !output && sms == 114 && L > 192 && rem > 0 && rem <= 16 &&
+  // Pack the 16-column edge if it saves a wave on 114 SMs. On 132 SMs
+  // require a quarter fewer waves to pay for the narrower product loads.
+  bool pack16 = sms == 114;
+#if defined(LF_EF2_BF16_EDGE132) && LF_EF2_BF16_EDGE132
+  pack16 |= sms == 132 && 4 * edgeWaves <= 3 * fullWaves;
+#endif
+  if (edgeOutOn && !dst && !output && pack16 && L > 192 && rem > 0 && rem <= 16 &&
       Lp == (L / BJ) * BJ + 16 && edgeWaves < fullWaves) {
     GEdgeParams e = edgeParams();
     static bool attr16 = false;
