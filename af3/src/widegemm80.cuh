@@ -404,7 +404,10 @@ inline bool useTransition(int C, int I, size_t rows) {
 #if LF_WIDEGEMM80
   if (!PAIR16 || !eligibleCard() || (I & 63) != 0 || rows < 16384) return false;
   if (C == 320 || C == 448) return true;
-  if (C == 384 || C == 512) return smemLimit() < 131072;
+  // (measured a card: at 384 channels -5% of OpenDDE's trunk on an A10G, +1% on an L40S, level on an RTX PRO 6000; at 512 -0.2 to
+  // -1.3% on the RTX PRO 6000 and +0.5 to +0.9% on the L40S)
+  if (C == 384) return ccOf() == 86;
+  if (C == 512) return smemLimit() < 131072 && ccOf() != 89;
   return false;
 #else
   (void)C; (void)I; (void)rows;
@@ -476,38 +479,7 @@ inline void launchTransUpChunk(const float* xRow, const float* sc, const float* 
 #endif
 }
 
-// Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C in {384, 512} on <128 KB SMEM cards).
-inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
-                          bool neverWhole, size_t rowsMost) {
-#if LF_WIDEGEMM80
-  if (!useTransition(C, I, rows)) return false;
-  const half* Wg = transUpWeights(Wh(pre + ".transition1"), C, I);
-  // Budget accounts for BOTH gated [r, I] and xLn [r, C] (C = I/4 -> +25% of gated).
-  const size_t full = std::min<size_t>(std::max(rows, rowsMost) * (size_t)(I + C), (size_t)1 << 29);
-  const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf", "tr.wg80ln"}))
-                      ? full : CHUNK / 2;
-  const size_t rowsPer = std::max<size_t>(128, (budget / (size_t)(I + C)) / 128 * 128);
-  const size_t allocRows = std::min(rowsPer, rows);
-  P16* gated = scratch<P16>("tr.gatedbf", allocRows * (size_t)I);
-  half* xLn = scratch<half>("tr.wg80ln", allocRows * (size_t)C);
-  const float* sc = W(pre + ".inputLayerNormScale");
-  const float* of = W(pre + ".inputLayerNormOffset");
-  for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
-    const size_t r = std::min(rowsPer, rows - r0);
-    const float* xRow = pairRow(x, r0, C);
-    if (C == 320)      launchTransUpChunk<320>(xRow, sc, of, Wg, xLn, gated, r, I);
-    else if (C == 384) launchTransUpChunk<384>(xRow, sc, of, Wg, xLn, gated, r, I);
-    else if (C == 448) launchTransUpChunk<448>(xRow, sc, of, Wg, xLn, gated, r, I);
-    else               launchTransUpChunk<512>(xRow, sc, of, Wg, xLn, gated, r, I);
-    linear<P16, P16>(gated, reinterpret_cast<P16*>(pairRow(dst, r0, C)), r, I, C, pre + ".transition2", false, 1.f);
-  }
-  return true;
-#else
-  (void)x; (void)dst; (void)rows; (void)C; (void)I; (void)pre; (void)neverWhole; (void)rowsMost;
-  return false;
-#endif
-}
-
+// (runTransition, which slices the pair as this port does: pairtrack.cuh - af2 includes this file too)
 template <int C, bool TR>
 inline void launchLnPlane(const float* pair, half* out, int n, int np, const float* sc, const float* of,
                           size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0) {

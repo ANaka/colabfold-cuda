@@ -1824,7 +1824,7 @@ static int foldMain(int argc, char** argv) {
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaDeviceSynchronize());
       freeTrunk(t); CHIRALITY = Chirality{};
-      releaseScratch();
+      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);

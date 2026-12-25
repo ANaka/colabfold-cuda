@@ -1010,6 +1010,39 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "th16h.cuh"        // (sm_120 --approx: the bf16 contraction on TMA + f16 MMAs, the scale hoisted into triIn256K)
 #endif
 #include "triingemm.cuh"
+namespace widegemm80 {
+// Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C in {384, 512} on <128 KB SMEM cards).
+inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
+                          bool neverWhole, size_t rowsMost) {
+#if LF_WIDEGEMM80
+  if (!useTransition(C, I, rows)) return false;
+  const half* Wg = transUpWeights(Wh(pre + ".transition1"), C, I);
+  // Budget accounts for BOTH gated [r, I] and xLn [r, C] (C = I/4 -> +25% of gated).
+  const size_t full = std::min<size_t>(std::max(rows, rowsMost) * (size_t)(I + C), (size_t)1 << 29);
+  const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf", "tr.wg80ln"}))
+                      ? full : CHUNK / 2;
+  const size_t rowsPer = std::max<size_t>(128, (budget / (size_t)(I + C)) / 128 * 128);
+  const size_t allocRows = std::min(rowsPer, rows);
+  P16* gated = scratch<P16>("tr.gatedbf", allocRows * (size_t)I);
+  half* xLn = scratch<half>("tr.wg80ln", allocRows * (size_t)C);
+  const float* sc = W(pre + ".inputLayerNormScale");
+  const float* of = W(pre + ".inputLayerNormOffset");
+  for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+    const size_t r = std::min(rowsPer, rows - r0);
+    const float* xRow = pairRow(x, r0, C);
+    if (C == 320)      launchTransUpChunk<320>(xRow, sc, of, Wg, xLn, gated, r, I);
+    else if (C == 384) launchTransUpChunk<384>(xRow, sc, of, Wg, xLn, gated, r, I);
+    else if (C == 448) launchTransUpChunk<448>(xRow, sc, of, Wg, xLn, gated, r, I);
+    else               launchTransUpChunk<512>(xRow, sc, of, Wg, xLn, gated, r, I);
+    linear<P16, P16>(gated, reinterpret_cast<P16*>(pairRow(dst, r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+  }
+  return true;
+#else
+  (void)x; (void)dst; (void)rows; (void)C; (void)I; (void)pre; (void)neverWhole; (void)rowsMost;
+  return false;
+#endif
+}
+}  // namespace widegemm80
 #include "fp8host.cuh"
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
 // ...and, for the family's 256-channel models (Protenix-2, Chai-1, IntelliFold-2, OpenDDE, Mol-1), ESMFold2's: its trunk is this

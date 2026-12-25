@@ -647,7 +647,7 @@ static int foldMain(int argc, char** argv) {
       } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
-      releaseScratch();
+      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);
