@@ -80,15 +80,14 @@ fi
 if [ "$arch" = sm_90a ] && [ ${#arch_list[@]} -eq 0 ]; then
   archflags="-gencode arch=compute_90a,code=sm_90a"
 fi
-# nvcc's own optimiser in one piece: with --split-compile 0 it is cut in as many as the machine has cores, and the same source
-# gives other machine code on another machine (a B200, OpenDDE at 1,000 tokens: 3% slower from 8 pieces than from 1 or 96)
-nvccsplit=1
-compileflags="$archflags"
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
-# ptxas on its own threads (nvcc's --split-compile is the NVVM optimiser's alone): the same SASS, kernel for kernel - 332 MB
+# Keep nvcc's optimiser in one piece by using its default. Driver --split-compile 0 can give
+# different code on different machines. Explicit --split-compile 1 also reaches ptxas in CUDA 13.0
+# and overrides the assembler's own --split-compile=0 below.
+# ptxas on its own threads: the same SASS, kernel for kernel - 332 MB
 # of sm_90a PTX in 2,847 kernels took 560 s on one thread and 112 s on 30 (CUDA 12.8). ptxas is asked, since 12.6's lacks it
 # (its help read whole: `| grep -q` closes the pipe on it, which pipefail reads as no)
 ptxsplit=(); [ -n "$nvcc_bin" ] && [[ "$("$(dirname "$nvcc_bin")/ptxas" --help 2>&1)" == *--split-compile* ]] && ptxsplit=(-Xptxas --split-compile=0)
@@ -222,7 +221,7 @@ for port in "${ports[@]}"; do
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
@@ -245,14 +244,14 @@ for port in "${ports[@]}"; do
   objs=(); for x in ${others[@]+"${others[@]}"}; do objs+=("$out.$(basename "$x" .cu).o"); done
   ( cd "$here/$port" && {
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
-      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} -c src/$port.cu \
         -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; esac
-        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
+        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
           ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
