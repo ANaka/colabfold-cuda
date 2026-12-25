@@ -3528,6 +3528,67 @@ inline float down8Scale() {
 // DT_FORK: a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3) runs it on the second
 // stream beside its attention
 inline LF_TLS bool DT_FORK = false;
+// GeForce / Workstation Blackwell (12.0), --approx only: the token transformer's four projections (query/key/value/gate, attention output, up, down) with
+// their sums held in f16 (CUBLAS_COMPUTE_16F: twice the f32-sum tensor rate on sm_120; skipped on 273 GB/s sm_121 UMA where the scan costs +95 ms) in place of linear<>'s f32 ones. Their products are
+// scanned for an f16 Inf or NaN (exponent bits 0x7C00) as each GEMM ends - NOT left to the residual stream to carry: a sigmoid, a softmax weight
+// or a SwiGLU can swallow an Inf - and one is flagged into fl90::pvOvfDev(), so af3.cu runs the group again with f32 sums (PV_HACC_OFF).
+// -DLF_DIFF_BLK16_SM12=0 leaves every projection as it was.
+#ifndef LF_DIFF_BLK16_SM12
+#define LF_DIFF_BLK16_SM12 1
+#endif
+inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
+#if LF_DIFF_BLK16_SM12 && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  return haccAllowed() && lfmath::allowApprox() && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+  return false;
+#endif
+}
+#if LF_DIFF_BLK16_SM12
+// one flag a launch: any f16 in y[0, n) with an all-ones exponent (Inf, NaN) sets *flag
+__global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, unsigned* flag) {
+  const size_t t = (size_t)blockIdx.x * 256 + threadIdx.x, stride = (size_t)gridDim.x * 256;
+  bool bad = false;
+  if ((reinterpret_cast<uintptr_t>(y) & 15) == 0 && (n & 7) == 0) {
+    const uint4* v = reinterpret_cast<const uint4*>(y);
+    for (size_t i = t; i < n / 8; i += stride) {
+      const uint4 u = v[i];
+      bad |= __vcmpeq2(u.x & 0x7C007C00u, 0x7C007C00u) != 0 || __vcmpeq2(u.y & 0x7C007C00u, 0x7C007C00u) != 0 ||
+             __vcmpeq2(u.z & 0x7C007C00u, 0x7C007C00u) != 0 || __vcmpeq2(u.w & 0x7C007C00u, 0x7C007C00u) != 0;
+    }
+  } else {
+    const unsigned short* v = reinterpret_cast<const unsigned short*>(y);
+    for (size_t i = t; i < n; i += stride) bad |= (v[i] & 0x7C00u) == 0x7C00u;
+  }
+  if (__any_sync(0xffffffffu, bad) && (threadIdx.x & 31) == 0) atomicExch(flag, 1u);
+}
+#endif
+// linear<T, T> for the token transformer's projections. `on`: diffBlk16Active() at a transformer of 768 channels, not sharded. Anything the
+// 16-bit form cannot take (a plan cuBLAS refuses, a first call inside a graph capture before the flag exists) is linear<>'s.
+template <class T>
+inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int out, const std::string& w,
+                          bool transposed = false, float beta = 0.f, float alpha = 1.f) {
+#if LF_DIFF_BLK16_SM12
+  if constexpr (std::is_same_v<T, half>) {
+    static LF_TLS unsigned* ovf = nullptr;
+    if (on && rows && beta == 0.f && lenW(w) == (size_t)in * out && !(!ovf && capturingNow())) {
+      if (!ovf) ovf = fl90::pvOvfDev();
+      const __half a = __float2half(alpha), b = __float2half(beta);
+      const cublasStatus_t st = cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &a,
+                                             Wh(w), CUDA_R_16F, transposed ? in : out, X, CUDA_R_16F, in, &b,
+                                             Y, CUDA_R_16F, out, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (st == CUBLAS_STATUS_SUCCESS) {
+        const size_t n = rows * (size_t)out;
+        nonFiniteH16K<<<(unsigned)std::min<size_t>((n / 8 + 255) / 256, 1024), 256, 0, STREAM>>>(Y, n, ovf);
+        fl90::PV_HACC_USED = true;
+        return;
+      }
+    }
+  }
+#else
+  (void)on;
+#endif
+  linear<T, T>(X, Y, rows, in, out, w, transposed, beta, alpha);
+}
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -3708,6 +3769,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     const float qkv8Sc = []() { static const float s = 16.f; return s; }();
     bool kqNorm = hasW(B + ".queryLayerNormScale");
+    const bool blk16 = std::is_same_v<T, half> && !tok && !shardedQ && C == 768 && diffBlk16Active();
     bool useO8 = false, useO8Lt = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8Denoiser() && true && true
@@ -3943,7 +4005,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           qDone = qkvEarly = true;
         }
       }
-      if (!qDone) linear<T, T>(x, qkvg, grows, C, 3 * Wd, wq);
+      if (!qDone) diffLinear16F<T>(blk16, x, qkvg, grows, C, 3 * Wd, wq);
     } else {
       std::string wq = useTokV512 ? qkvgWeightV512(B, C, Wd) : qkvgWeight(B, C, Wd, false);
       if (grows) {
@@ -3973,7 +4035,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = qkvEarly = true;
           }
         }
-        if (!qDone) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
+        if (!qDone) diffLinear16F<T>(blk16, at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
     }
     if (kqNorm && krows) {
@@ -4095,7 +4157,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           oDone = true;
         }
       }
-      if (!oDone) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
+      if (!oDone) diffLinear16F<T>(blk16, at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     const float downScale = down8Scale();
@@ -4242,7 +4304,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = true;
         }
       }
-      if (!up8 && !upSwF16Done) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8 && !upSwF16Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
@@ -4305,7 +4367,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dDone = true;
           }
         }
-        if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+        if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
   }
@@ -5190,6 +5252,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preLevels = levels; f.usePre = true;
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
+  if (diffBlk16Active() && !capturingNow()) (void)fl90::pvOvfDev();     // (its first call allocates: not inside a graph's capture)
   f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
   static const bool preGOn = true;
   static const bool preGLtOn = true;
