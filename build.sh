@@ -19,20 +19,23 @@
 #   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
-# No environment variable is read: every setting is one of these flags.
+# --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
+# Keep the toolchain and build environment fixed. Use a fresh build after changing system headers,
+# conditional header availability or compilers. Do not edit sources or run two builds concurrently.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=()
+archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
     --rpath=?*) rpath_dir="${a#--rpath=}" ;;
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
     --define=?*) defines+=("-D${a#--define=}") ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], each with a value)" >&2; exit 1 ;;
+    --incremental) incremental=1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
@@ -186,6 +189,73 @@ if [ "${ports[*]}" = featurise ]; then
 fi
 if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
+
+
+# Opt-in developer builds keep objects. The list of dependencies is an output of
+# the current compiler, not a cache. In particular, adding a header earlier on
+# CPATH can change the result while every file in the old list still matches.
+if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
+  nvcc_id="$("$nvcc_bin" --version)" && self_id="$(sha256sum -- "$0")" || { wait; exit 1; }
+fi
+
+objstamp() {
+  local obj="$1" src="$2" dep="$3" text f found=""
+  shift 3
+  [ -s "$dep" ] && [ -s "$obj" ] || return 1
+  # nvcc writes "target : src ...", including a space before the colon.
+  # Fall back to compiling on an unknown format (including escaped paths).
+  text="$(cat "$dep")" || return 1
+  text=${text//$'\\\n'/ }
+  [[ "$text" =~ ^qb-unit[[:space:]]*: && "$text" != *$'\n'* && "$text" != *\\* ]] || return 1
+  local -a files
+  read -r -a files <<< "${text#*:}" || return 1
+  for f in "${files[@]}"; do
+    [ -f "$f" ] || return 1
+    [ "$src" -ef "$f" ] && found=1
+  done
+  [ -n "$found" ] || return 1
+  {
+    printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "$src" "$@" &&
+    sha256sum -- "$obj" "${files[@]}"
+  } | sha256sum | cut -d' ' -f1
+}
+
+compile_obj() {
+  local obj="$1" src="$2" dep="$1.d.building" sig
+  shift 2
+  if [ -z "$incremental" ]; then
+    # Never validate a default build's output with an old incremental stamp.
+    rm -f "$obj.stamp" && "$@" -c "$src" -o "$obj"
+    return
+  fi
+  rm -f "$dep" "$obj.building" "$obj.stamp.building" || return 1
+  if [ -s "$obj.stamp" ] && [ -s "$obj" ] &&
+     "$@" -M "$src" -MT qb-unit -MF "$dep" &&
+     sig="$(objstamp "$obj" "$src" "$dep" "$@")" && [ "$sig" = "$(cat "$obj.stamp")" ]; then
+    rm -f "$dep" || return 1
+    echo "up to date: $obj"
+    return 0
+  fi
+  rm -f "$obj.stamp" "$dep" || return 1
+  if ! "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building"; then
+    rm -f "$obj.building" "$dep"
+    return 1
+  fi
+  mv -f "$obj.building" "$obj" || return 1
+  if sig="$(objstamp "$obj" "$src" "$dep" "$@")"; then
+    printf '%s\n' "$sig" > "$obj.stamp.building" && mv -f "$obj.stamp.building" "$obj.stamp" || return 1
+  else
+    echo "Not caching $obj (no usable dependencies)"
+  fi
+  rm -f "$dep"
+}
+
+
+# Preserve argument boundaries. One quoted definition can contain spaces and -D.
+define_key=""
+if [ ${#defines[@]} -gt 0 ]; then
+  define_key="$(printf '%s\0' "${defines[@]}" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
+fi
 building=(); ready=()
 for port in "${ports[@]}"; do
   case "$port" in featurise) continue ;; af3|af2) fast=--use_fast_math ;; plm|ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
@@ -222,9 +292,12 @@ for port in "${ports[@]}"; do
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} $define_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
-  if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
+  # A header found via -I or CPATH can change outside the quoted-include walk above.
+  # An incremental binary must not satisfy a subsequent ordinary build's ready check.
+  [ -z "$incremental" ] || stamp="incremental $stamp"
+  if [ -z "$incremental" ] && [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
   building+=("./cf-$port")
@@ -245,15 +318,17 @@ for port in "${ports[@]}"; do
   objs=(); for x in ${others[@]+"${others[@]}"}; do objs+=("$out.$(basename "$x" .cu).o"); done
   ( cd "$here/$port" && {
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
-      $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} -c src/$port.cu \
-        -o "$out.o" >> "$log" 2>&1 & subpids+=($!)
+      compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} \
+        --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
+        ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; esac
-        $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-          ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 & subpids+=($!)
+        compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc -O1 -std=c++17 $archflags \
+          ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast \
+          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
     } \
@@ -266,7 +341,8 @@ for port in "${ports[@]}"; do
          fi
          sleep 1; done \
     && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
-    && rm -f "$out.o" "$out".*.o && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
+    && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \
+    && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
 done
