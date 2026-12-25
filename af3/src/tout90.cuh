@@ -3214,7 +3214,7 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
             return;
           }
         }
-        if ((tgH == 1 && p.L <= 512) || tgH == 3) {
+        if ((tgH == 1 && p.L <= 512 && PROD_P8.mode == 0) || tgH == 3) {      // (#933: an E4M3 product has its own three-warpgroup form below)
           using L3 = LayTG_<3, true>;
           static LF_TLS bool attrS3 = false;
           if (!attrS3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3"); attrS3 = true; }
@@ -3324,7 +3324,13 @@ inline bool canProdP8Gin(int L, int Lp) {
   constexpr bool lmOk = false;
 #endif
   if (!hopper || !FUSE_GIN.want || !FUSE_GIN.k8 || !FUSE_GIN.q8 || !e8On() || !lmOk || !spEnv || !neEnv || pfEnv == 0) return false;
-  if (L <= 512 || (Lp % 16) != 0 || FUSE_GIN.heads != 4) return false;
+  // (claude #933: 512 and below were kept out while the three-warpgroup reader those lengths take had no E4M3 product form; it has
+  // one since C211 (H3_P8). GH200, 8a2 R10, trunk ms, old bound -> this: 400 332.8 -> 329.8, 430 387.9 -> 381.7, 490 500.9 -> 494.6.
+  // AF3_TG_P8_MINL=513: as before. A length whose tail of 1..16 columns runs edge tiles stays out, those read the bf16 product
+  // (ChatGPT: 449..464 under AF3_EDGE_V8T=0; at the default dials no length of the window has them))
+  static const int minL = getenv("AF3_TG_P8_MINL") ? atoi(getenv("AF3_TG_P8_MINL")) : 384;
+  if (L < minL || (Lp % 16) != 0 || FUSE_GIN.heads != 4) return false;
+  if (L <= 512 && (L & 63) >= 1 && (L & 63) <= 16 && !fl90::flS8_400(L) && !fl90::edgeV8T(L)) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const bool edgeFirst = efEnv >= 0 ? (efEnv != 0) : (sms == 114 ? (L >= 257 && L <= 272) : true);
   if (!edgeFirst) return false;
