@@ -126,6 +126,14 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // Timed with cuBLASLt 12.8's 16 offers; a release that offers other tiles falls back to its own first.
 inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
   const int cc = ccOf();
+  // ...but the denoiser's shapes (768 or 1,536 in, tokens x samples columns), on a small sm_120 card (an RTX PRO 4000, 70 SMs, the only
+  // count timed): tile 18, 128 x 64, the same bytes. 768 -> 768 from 1,025 to 1,440 rows 17 to 24% less, 1,536 -> 768 1 to 7% from 704 and
+  // 20 to 26% from 1,040, 768 -> 3,072 up to 5% at 736 to 1,024. 20 where 18 is not offered. --define=LF_LT8_DIFF_TILE=0: 20 everywhere
+#ifndef LF_LT8_DIFF_TILE
+#define LF_LT8_DIFF_TILE 1
+#endif
+  if (LF_LT8_DIFF_TILE && cc == 120 && !e8 && m != n && (k == 768 || k == 1536) && gemm16Sms() < 150 &&
+      ((m == 768 && n >= (k == 768 ? 1025 : 704) && n <= 1440) || (m == 3072 && n >= 736 && n <= 1024))) return 18;
   if (cc != 90 && cc != 100) return 20;
   if (m != n || n != k) return 0;
 #ifndef LF_TRI_SXM_TILES
@@ -251,9 +259,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
     cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    const int want = lt8Tile(m, n, k, lda, fp8Out);
+    const int first = lt8Tile(m, n, k, lda, fp8Out);
     int pick = -1;
-    for (int i = 0; i < got && pick < 0; ++i) {
+    for (int want : {first, first == 18 ? 20 : 0}) for (int i = 0; i < got && pick < 0; ++i) {
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
       if (want && res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= FP8LT_WS &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
