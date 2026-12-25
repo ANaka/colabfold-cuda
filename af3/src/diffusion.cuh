@@ -4316,6 +4316,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, ADA_RAW ? 2.f : 1.f);
           oDone = true;
         }
+        // (an RTX PRO 4000: the tile that fills one wave, glu80.cuh)
+        if (!oDone && !tok && !blk16 && glu80::gemm12(at(o, Wd), grows, Wd, C, Wh(B + ".Transition2"), at(att, C), ADA_RAW ? 2.f : 1.f)) oDone = true;
       }
 #if (LF_MXFP8_DIFF_SM12 & 2) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>)
@@ -4558,6 +4560,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             else dgemm90::launchF16Ct<2, 144, 6, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           }
+          if (!dDone && !tok && !blk16 && glu80::gemm12(at(gated, I), grows, I, C, Wh(B + ".ffwTransition2"), at(proj, C))) dDone = true;
         }
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)

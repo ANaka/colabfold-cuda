@@ -397,4 +397,124 @@ inline void upExact12(const half* xn, size_t rows, int C, int I, const half* w, 
   upK<half, true, false, false, ST, true><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, smem, STREAM>>>(
     reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
 }
+// out [rows][N] = alpha x [rows][K] wt^T, wt [N][K] (ptc::kMajor's), f16 with f32 sums in K order: cuBLAS's f16 GEMM to the bit, on
+// upK's ring. A block is 4 warps side by side over MR rows x 128 columns (a warp MR x 32), small enough for two blocks an SM - the
+// token transformer's two 768-column projections where cuBLASLt's 128 x 128 tile (one block an SM) leaves its last wave mostly empty.
+template <int MR, int ST>
+__global__ void __launch_bounds__(128, 2) gemmK(const half* __restrict__ x, const half* __restrict__ wt, half* __restrict__ out,
+                                                int rows, int K, int N, float alpha) {
+  constexpr int SE = (MR + BN) * LDS, PIECES = (MR + BN) * 4, NP = (PIECES + 127) / 128, MI = MR / 16, LDO = 80;
+  static_assert(MR % 16 == 0 && 4 * 16 * LDO <= ST * SE * 2, "the output tiles fit in the stages");
+  extern __shared__ __align__(16) uint8_t smem[];
+  half* sm = reinterpret_cast<half*>(smem);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int m0 = blockIdx.y * MR, n0 = blockIdx.x * BN, kc = K / BK, c8 = 8 * (tid & 3);
+  int dstOff[NP]; const half* gBase[NP]; bool valid[NP], live[NP];
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+    const int piece = tid + 128 * p, row = piece >> 2;
+    live[p] = piece < PIECES;
+    dstOff[p] = sw32(live[p] ? row : 0, c8);
+    if (row < MR) { const int r = m0 + row; valid[p] = r < rows; gBase[p] = x + (size_t)(valid[p] ? r : 0) * K + c8; }
+    else { valid[p] = live[p]; gBase[p] = wt + (size_t)(live[p] ? n0 + row - MR : 0) * K + c8; }
+  }
+  auto issue = [&](int k) {
+    half* s = sm + (k % ST) * SE;
+#pragma unroll
+    for (int p = 0; p < NP; ++p) if (live[p]) cp16(su32(s + dstOff[p]), gBase[p] + (size_t)k * BK, valid[p]);
+  };
+  float acc[MI][4][4];
+#pragma unroll
+  for (int i = 0; i < MI; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
+  const int aRow0 = lane & 15, aColBase = (lane >> 4) * 8;
+  const int bRowBase = warp * 32 + (lane & 7) + 8 * (lane >> 4), bColBase = ((lane >> 3) & 1) * 8;
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) { if (s < kc) issue(s); cp_commit(); }
+  for (int k = 0; k < kc; ++k) {
+    cp_wait<ST - 2>();
+    __syncthreads();
+    if (k + ST - 1 < kc) issue(k + ST - 1);
+    cp_commit();
+    const half* sA = sm + (k % ST) * SE;
+    const half* sB = sA + MR * LDS;
+#pragma unroll
+    for (int kk = 0; kk < BK; kk += 16) {
+      uint32_t a[MI][4], b[2][4];
+#pragma unroll
+      for (int i = 0; i < MI; ++i) ldsm4(a[i], su32(sA + sw32(aRow0 + i * 16, kk + aColBase)));
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) ldsm4(b[jj], su32(sB + sw32(bRowBase + jj * 16, kk + bColBase)));
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj)
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+          mmaH(acc[i][2 * jj], a[i], b[jj][0], b[jj][1]);
+          mmaH(acc[i][2 * jj + 1], a[i], b[jj][2], b[jj][3]);
+        }
+    }
+  }
+  cp_wait<0>();
+  __syncthreads();
+  // (a warp's 16 x 32 tile through the finished stages' memory and 16-byte stores, as upK's)
+  const int g = lane >> 2, q = 2 * (lane & 3);
+  uint8_t* Os = smem + (size_t)warp * 16 * LDO;
+#pragma unroll
+  for (int i = 0; i < MI; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      *reinterpret_cast<uint32_t*>(Os + g * LDO + (j * 8 + q) * 2) = pack2<half>(alpha * acc[i][j][0], alpha * acc[i][j][1]);
+      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + (j * 8 + q) * 2) = pack2<half>(alpha * acc[i][j][2], alpha * acc[i][j][3]);
+    }
+    __syncwarp();
+    const int rb = m0 + i * 16;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int p = lane + k * 32, orow = p >> 2, oc = (p & 3) * 16;
+      if (rb + orow < rows)
+        *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(out) + ((size_t)(rb + orow) * N + n0 + warp * 32) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * LDO + oc);
+    }
+    __syncwarp();
+  }
+}
+// The tile's rows, or 0 for cuBLAS. An RTX PRO 4000 (70 SMs), 768 columns: where the 128 x 128 tile takes two or three waves and fills
+// under 3/4 of them, and cuBLASLt's 128 x 64 does not fit two waves (1,473 to 2,176 rows and 2,945 to 3,312), the height - 96, else 144 -
+// that puts every block in ONE wave of two an SM. A block's four projections in order: 1% less at 2,000 rows (400 tokens x 5 samples),
+// 4% at 2,950 to 3,190; the diffusion of a fold: 1.1% less at 400 tokens, 3.7% at 600.
+// Off: --define=LF_DT_GEMM12=0
+#ifndef LF_DT_GEMM12
+#define LF_DT_GEMM12 1
+#endif
+inline int gemm12Rows(size_t rows, int N) {
+  const int sms = gemm16Sms();
+  if (!LF_DT_GEMM12 || ccOf() != 120 || sms != 70 || N != 768 || rows > 8000) return 0;
+  const int ct = N / BN, b = ct * (int)((rows + 127) / 128), w = (b + sms - 1) / sms;
+  if (w < 2 || 4 * b >= 3 * w * sms) return 0;
+  if (ct * (int)((rows + 63) / 64) <= 2 * sms) return 0;       // (cuBLASLt's tile 18 fits two waves)
+  for (int bm : {96, 144}) if (ct * (int)((rows + bm - 1) / bm) <= 2 * sms) return bm;
+  return 0;
+}
+// W [K][N] as linear() takes it; false: cuBLAS's
+inline bool gemm12(const half* x, size_t rows, int K, int N, const half* W, half* out, float alpha = 1.f) {
+  const int bm = gemm12Rows(rows, N);
+  if (!bm || K % BK || bf16Kernels() == false || SCRATCH_DIRECT || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)out) & 15)) return false;
+  if (!roomFor((size_t)K * N * 2)) return false;     // (a copy of the weight is kept, 151 MB over the 24 blocks: a full card takes cuBLAS's)
+  const half* wt = ptc::kMajor(W, K, N);
+  const dim3 grid((unsigned)(N / BN), (unsigned)((rows + bm - 1) / bm));
+  if (bm == 96) {
+    constexpr size_t smem = 3 * (96 + BN) * LDS * 2;
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((gemmK<96, 3>), smem, "glu80::gemmK 96"); attr = true; }
+    gemmK<96, 3><<<grid, 128, smem, STREAM>>>(x, wt, out, (int)rows, K, N, alpha);
+  } else {
+    constexpr size_t smem = 2 * (144 + BN) * LDS * 2;
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((gemmK<144, 2>), smem, "glu80::gemmK 144"); attr = true; }
+    gemmK<144, 2><<<grid, 128, smem, STREAM>>>(x, wt, out, (int)rows, K, N, alpha);
+  }
+  return true;
+}
 }  // namespace glu80
