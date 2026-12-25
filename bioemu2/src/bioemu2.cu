@@ -24,6 +24,8 @@
 #include <chrono>
 #include <unistd.h>
 
+#include "scope_guard.h"
+
 using namespace be2;
 
 static inline double ms(std::chrono::steady_clock::time_point t0) {
@@ -136,6 +138,18 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   const size_t per = (size_t)N * 3;
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
   float* dx = dalloc(per * batch); float* dd = dalloc(per * batch);
+  auto freeBatch = onExit([&] {
+    const bool unwinding = std::uncaught_exceptions() > 0;
+    const cudaError_t se = cudaStreamSynchronize(STREAM);
+    if (!unwinding) CK(se);
+    for (float** p : {&dx, &dd}) {
+      if (*p) {
+        const cudaError_t fe = cudaFree(*p);
+        *p = nullptr;
+        if (!unwinding) CK(fe);
+      }
+    }
+  });
   std::vector<float> hx(per * batch), hd(per * batch);
   double denoiseMs = 0;
   Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
@@ -159,6 +173,10 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     double vjpMs = 0;
     size_t held = 0;
     Denoiser de = exact ? exact() : Denoiser{};
+    auto freeFkc = onExit([&] {
+      be2vjp::ARENA.release();
+      if (exact) freeDenoiser(de);
+    });
     const Denoiser& dv = exact ? de : d;
     DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles*, double tHat) {
       auto t0 = std::chrono::steady_clock::now();
@@ -166,6 +184,16 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       const StepParams prm = stepParameters(tHat, specs);
       const std::vector<double> ones(specs.size(), 1.0);
       float* xd = dalloc(per);
+      auto freeXd = onExit([&] {
+        const bool unwinding = std::uncaught_exceptions() > 0;
+        const cudaError_t se = cudaStreamSynchronize(STREAM);
+        if (!unwinding) CK(se);
+        if (xd) {
+          const cudaError_t fe = cudaFree(xd);
+          xd = nullptr;
+          if (!unwinding) CK(fe);
+        }
+      });
       std::vector<float> hxf(per);
       for (size_t p = 0; p < xs.size(); ++p) {
         for (size_t i = 0; i < per; ++i) hxf[i] = (float)xs[p][i];
@@ -183,7 +211,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
         r.gs.push_back(v.gs);
         held = std::max(held, v.bytes);
       }
-      CK(cudaFree(xd));
       vjpMs += ms(t0);
       return r;
     };
@@ -194,9 +221,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     printf("steered (edm_fkc, %zu potentials): the denoiser and its VJP %.1f ms (%.2f GB a tape), the host %.1f ms%s\n",
            specs.size(), vjpMs, held / 1e9, ms(t0) - vjpMs,
            nonFinite >= 0 ? (", a NON-FINITE weight from step " + std::to_string(nonFinite)).c_str() : "");
-    be2vjp::ARENA.release();
-    if (exact) freeDenoiser(de);
-    CK(cudaFree(dx)); CK(cudaFree(dd));
     std::vector<float> fmask(mask.begin(), mask.end());
     std::vector<std::vector<float>> out;
     for (auto& v : x) { std::vector<float> f(v.begin(), v.end()); centreMasked(f, fmask); out.push_back(f); }
@@ -205,14 +229,13 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   SteerSettings so;
   so.steps = ss.steps; so.stepScale = ss.stepScale; so.noiseScale = ss.noiseScale; so.gamma0 = ss.gamma0; so.gammaMin = ss.gammaMin;
   so.resamplingInterval = o.sampler == "edm_fk" ? 3 : 0;
+  auto resetSteerTimes = onExit([&] { STEER_TIMES = {}; });
   auto t0 = std::chrono::steady_clock::now();
   Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs);
   const double total = ms(t0);
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", o.sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
-  STEER_TIMES = {};
-  CK(cudaFree(dx)); CK(cudaFree(dd));
   std::vector<float> fmask(mask.begin(), mask.end());
   std::vector<std::vector<float>> out;
   for (auto& v : x) {
@@ -476,19 +499,25 @@ static int foldInput(const Opts& given) {
     double w = 0; for (auto& [k, v] : worst) w = std::max(w, v);
     printf("worst stage relRMS %.3e\n", w);
   }
+  auto cleanup = [&] {
+    freeDenoiser(d);
+    for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
+    sInputs = s = z = nullptr;
+    releaseScratch();
+  };
   if (o.samples > 0) {
     t0 = std::chrono::steady_clock::now();
     SamplerSettings ss; ss.steps = o.steps;
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); return 1; }
+      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); cleanup(); return 1; }
       try {
         out = steeredFold(d, ss, o, o.samples, FAST_PATH ? std::function<Denoiser()>([&] {
           return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        freeDenoiser(d);
+        cleanup();
         return 1;
       }
     } else if (chain) {

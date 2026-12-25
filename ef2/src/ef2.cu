@@ -234,16 +234,28 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const bool split = mg::WORLD > 1 || splitOne;
   INT8_HELD = M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;      // (int8Fast's rule, for the shared kernels that ask int8Asked themselves)
   EF2_SPLIT = split;
+  auto cleanupSplit = [&] {
+    CK(cudaStreamSynchronize(STREAM));
+    if (split) {
+      mg::release({ "" }, mg::FREE);
+      SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
+      EF2_MG_SINPUTS = nullptr; EF2_MG_SI = 0;
+    }
+  };
   if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
   if (mg::WORLD > 1) {
     // several GPUs: the trunk sharded by rows (mgtrunk.cuh) - with the streamed z_init, and one room for every rank's
     // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph: sampler.cuh)
     if (check || (hasMsaEncoder() && !parcae)) {
       fprintf(stderr, "several GPUs fold ESMFold2's released and single-sequence models (not an oracle check) yet\n");
+      cleanupSplit();
+      if (hidden) { CK(cudaFree(hidden)); hidden = nullptr; }
       return 1;
     }
     if (mg::WORLD > (T + 15) / 16) {      // (a rank with no rows would take the one-GPU denoiser: EF2_QROWS 0)
       fprintf(stderr, "%d tokens fold on at most %d GPUs (a GPU takes rows 16 at a time)\n", T, (T + 15) / 16);
+      cleanupSplit();
+      if (hidden) { CK(cudaFree(hidden)); hidden = nullptr; }
       return 1;
     }
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
@@ -285,10 +297,17 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
   }
-  if (o.savePlm && !warm && !e.rows) { fprintf(stderr, "no protein chain to export\n"); return 1; }
+  if (o.savePlm && !warm && !e.rows) {
+    fprintf(stderr, "no protein chain to export\n");
+    cleanupSplit();
+    for (float** p : {&lmZ, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+    return 1;
+  }
   const int* ids = Idev("lm/ids");
   if (!warm && opts.lmMask > 0 && !e.rows) {
     fprintf(stderr, "--lm-mask-rate masks the language model's rows, and this input has none (no protein chain)\n");
+    cleanupSplit();
+    for (float** p : {&lmZ, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
     return 1;
   }
   if (!warm && opts.lmMask > 0 && e.rows) {
@@ -449,6 +468,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
               (int)M.meta("meta/contactBinsFor"), bins);
+      cleanupSplit();
+      if (!split && z) { CK(cudaFree(z)); z = nullptr; }
+      for (float** p : {&sInputs, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+      if (tight) releaseScratch();
       return 1;
     }
     size_t P = (size_t)T * T;
@@ -606,6 +629,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say(")\n");
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
+    cleanupSplit();
+    if (!split && z) { CK(cudaFree(z)); z = nullptr; }
+    for (float** p : {&sInputs, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+    if (tight) releaseScratch();
     return 1;
   }
   if (check && M.has("o/conf/plddt_per_atom")) {        // the head on the reference's own coordinates
