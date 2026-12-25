@@ -344,9 +344,13 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
     }
   }
 }
+#ifndef LF_OPM8_SM89
+#define LF_OPM8_SM89 0
+#endif
 inline bool hasPlain8(int Cm, int o, bool lnGiven) {
   static const bool cm192 = true;
-  return ccMajor() >= 9 && o == 32 && (Cm == 64 || ((Cm == 128 || (cm192 && Cm == 192)) && lnGiven));
+  return (ccMajor() >= 9 && o == 32 && (Cm == 64 || ((Cm == 128 || (cm192 && Cm == 192)) && lnGiven)))
+      || (LF_OPM8_SM89 && ccOf() == 89 && o == 32 && Cm == 64);
 }
 inline bool hasGrouped8(int Cm, int o, int k) {
   return ccMajor() >= 9 && Cm == CM && o == 64 && k == K;
@@ -557,11 +561,12 @@ inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, cons
                       half* lnAtt = nullptr, const float* lnS1 = nullptr, const float* lnO1 = nullptr) {
   static const bool tiled = true;
   static const bool carve = [] {
-    cudaFuncSetAttribute(inK8Tiled<64, 32, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(inK8Tiled<64, 32, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(inK8Tiled<128, 32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8_TILED<128, 32, true>);
-    cudaFuncSetAttribute(inK8Tiled<192, 32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8_TILED<192, 32, true>);
-    cudaFuncSetAttribute(inK8<192, 32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8<192, 32>);
+    CK(cudaFuncSetAttribute(inK8Tiled<64, 32, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    CK(cudaFuncSetAttribute(inK8Tiled<64, 32, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    CK(cudaFuncSetAttribute(inK8Tiled<64, 32, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    if (fitsSmem(SMEM8_TILED<128, 32, true>)) smemAttrNamed((inK8Tiled<128, 32, true>), SMEM8_TILED<128, 32, true>, "gopm8::inK8Tiled<128,32,true>");
+    if (fitsSmem(SMEM8_TILED<192, 32, true>)) smemAttrNamed((inK8Tiled<192, 32, true>), SMEM8_TILED<192, 32, true>, "gopm8::inK8Tiled<192,32,true>");
+    if (fitsSmem(SMEM8<192, 32>)) smemAttrNamed((inK8<192, 32, true>), SMEM8<192, 32>, "gopm8::inK8<192,32,true>");
     return true;
   }();
   (void)carve;

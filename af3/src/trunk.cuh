@@ -2061,7 +2061,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   static const int opmP8Env = 1;
   constexpr float opmP8Sc = 0.125f;
   if constexpr (std::is_same_v<T, half>) {
-    static const bool opm8On = fp8TriHopper();
+    const bool opm8On = fp8TriHopper() || (LF_OPM8_SM89 && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox());
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm8::hasPlain8(Cm, O, lnGiven != nullptr);
     static const bool opm8FusedOn = true;
     if (opm8 && opm8FusedOn && hopperKernels()
@@ -3330,7 +3330,7 @@ void msaBlock(Trunk& t, int k, bool last) {
     bool opm16Fuse = false, opm8Dual = false, opm8NoDual = false;
     bool opm16WideDual = false, opm16WideSingle = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool opm8On = fp8TriHopper();
+      const bool opm8On = fp8TriHopper() || (LF_OPM8_SM89 && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox());
       static const bool opm16FuseOn = true;
       const int Oopm = (int)M.meta(B + ".outerProductMean.outerChannels", 32);
       const bool noBias = !hasW(B + ".outerProductMean.leftProjectionBias");
