@@ -556,6 +556,12 @@ static int foldMain(int argc, char** argv) {
   if (repl) sh::ON = false;
   if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                 pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+  // (an input featurised for another model has none of the structural tokens OpenDDE folds on past its trunk)
+  if (M.flag("trunk.dialect.structuralTokens") && !embeddingsOnly && !M.has("sbatch.tokens")) {
+    fprintf(stderr, "this input was prepared for another model: it has no structural tokens (sbatch.*), which OpenDDE "
+                    "folds on. Prepare it again for this model\n");
+    return 1;
+  }
   if (!openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
   // of them (the one with least room, so that every rank answers alike) AND it is short or batches several
