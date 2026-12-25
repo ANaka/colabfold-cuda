@@ -2,7 +2,7 @@
 // Separate translation unit (mx8diff12_tu.cu) so af3.cu's unit is untouched and --define=LF_MXFP8_DIFF_SM12=0 restores
 // stock feba8afa SASS 100% bit-exact.
 //
-// Compile-time scope bitmask (-DLF_MXFP8_DIFF_SM12=<mask>, default 0 until its FoldBench test):
+// Compile-time scope bitmask (-DLF_MXFP8_DIFF_SM12=<mask>, default 1 since FoldBench passed it on an RTX PRO 6000):
 //   0 : compiled out (pure-SASS SHA-256 bit-exact opt-out)
 //   bit 0 (1): Fused FFW Up+SwiGLU+MXFP8-Quant (`mx8UpSwigluK`) + FFW Down (`mx8DiffGemmK`), plus Boltz-2 up==true FFW
 //   bit 1 (2, opt-in) : Attention OutProj (`mx8DiffGemmK`)
@@ -11,7 +11,7 @@
 // --no-fp8, --no-fp8 --approx, --f32, and Chai-1 100% untouched.
 #pragma once
 #ifndef LF_MXFP8_DIFF_SM12
-#define LF_MXFP8_DIFF_SM12 0
+#define LF_MXFP8_DIFF_SM12 1
 #endif
 #if LF_MXFP8_DIFF_SM12
 #include <cstdint>
