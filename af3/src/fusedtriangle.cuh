@@ -1717,7 +1717,7 @@ gridOutPK(const half* __restrict__ gathered, const half* __restrict__ Wout,
 namespace go12 {
 constexpr int GO_WARPS = 8, GO_LDX = 128 + 8;
 constexpr size_t gridOutGSmem() { return (size_t)2 * 128 * 128 * 2 + (size_t)GO_WARPS * 16 * GO_LDX * 2; }
-static_assert(gridOutGSmem() == 100352 && gridOutGSmem() + 1024 <= (100 << 10), "gridOutGK: one block an sm_120 SM");
+static_assert(gridOutGSmem() == 100352 && gridOutGSmem() + 1024 <= (100 << 10), "gridOutGK: one block an sm_89/sm_12x SM");
 }
 template <class PT>
 __global__ void __launch_bounds__(go12::GO_WARPS * 32, 1)

@@ -49,6 +49,9 @@ inline LF_TLS bool MASK_ALL_ONES = false;
 #ifndef LF_GATE_OUT_SM12
 #define LF_GATE_OUT_SM12 1
 #endif
+#ifndef LF_GATE_OUT_SM89
+#define LF_GATE_OUT_SM89 0
+#endif
 #if LF_GATE_OUT_SM12
 // GATE_OUT on GeForce Blackwell (sm_120 / sm_121), Hopper's fl90::GATE_OUT contract on these kernels: the caller arms `want`
 // for a chunk (gridAttention, pairtrack.cuh); gridInK then writes no gate quarter and says so (`in`, leaving what the gate is
@@ -64,7 +67,7 @@ struct GateOut12 {
   const float* qb = nullptr;                                    // the gate's bias (gatingQueryBias), or none
 };
 inline LF_TLS GateOut12 GATE_OUT12;
-inline bool on() { return ccOf() == 120 || ccOf() == 121; }
+inline bool on() { return ccOf() == 120 || ccOf() == 121 || (LF_GATE_OUT_SM89 && ccOf() == 89); }
 }
 #endif
 
