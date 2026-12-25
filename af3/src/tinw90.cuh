@@ -1071,10 +1071,14 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
   d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.T = tr; d.rowTiles = (int)((pp + 127) / 128);
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (pairBf) {
+#ifndef LF_TINW_PP_MOL1
+#define LF_TINW_PP_MOL1 1
+#endif
     static const int ppEnv = -1;
     static const bool hacc = haccAllowed();
     static const int cl2Mode = 2;
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (C == 384);
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384));
+    const bool useCl2 = (C == 384);
     auto cl2OkFn = []() {
       static LF_TLS int ok = -1;
       if (ok < 0) { int dev = 0, cl = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev)); ok = cl ? 1 : 0; }
@@ -1082,7 +1086,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
     };
     if (usePP) {
       using LP = Lay16PP<C>;
-      if (hacc && cl2Mode >= 1 && cl2OkFn()) {
+      if (useCl2 && hacc && cl2Mode >= 1 && cl2OkFn()) {
         const int clTiles = (d.rowTiles + 1) / 2;
         const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
         cudaLaunchConfig_t cfg{};
