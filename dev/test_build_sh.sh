@@ -109,6 +109,23 @@ echo 9.0
 EOF
 chmod +x "$SB3/bin/nvidia-smi"
 build3() { : > "$SB3/bin/nvcc.log"; PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" "$@" af3 >/dev/null 2>&1; }
+# CUDA 13 passes nvcc's --split-compile 1 on to ptxas after -Xptxas, making the assembler serial.
+# Test both compilation commands and the link, with and without assembler support.
+touch "$SB3/af3/src/side.cu"
+build3
+if grep -q -- 'split-compile' "$SB3/bin/nvcc.log"; then echo "FAIL: split option without ptxas support" >&2; exit 1; fi
+printf '%s\n' '#!/usr/bin/env bash' 'echo "--split-compile"' > "$SB3/bin/ptxas"
+chmod +x "$SB3/bin/ptxas"
+build3
+awk '
+  / -c / {
+    n++
+    if (!sub(/ -Xptxas --split-compile=0 /, " ")) bad=1
+  }
+  /split-compile/ { bad=1 }
+  END { exit (n != 2 || bad) }
+' "$SB3/bin/nvcc.log" || { echo "FAIL: expected only the ptxas split option on both compiles" >&2; exit 1; }
+rm -f "$SB3/bin/ptxas" "$SB3/af3/src/side.cu"
 build3
 build3 --archs=90a
 grep -q "code=compute_90" "$SB3/bin/nvcc.log" || { echo "FAIL: --archs=90a after a native sm_90a build kept the native binary" >&2; exit 1; }
