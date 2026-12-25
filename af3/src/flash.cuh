@@ -1064,12 +1064,15 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 #ifndef LF_FA2_A16_SM12
 #define LF_FA2_A16_SM12 1
 #endif
+#ifndef LF_FA2_A16_SM89
+#define LF_FA2_A16_SM89 0
+#endif
 template <int D, int WARPS, int BK, int MT, int RR, bool ONE, bool A16>
 constexpr int fa2LaunchMinBlocks() {
   constexpr int want = (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4
       : (A16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4
       : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1;
-#if LF_FA2_A16_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if (LF_FA2_A16_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890) || (LF_FA2_A16_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))
   if constexpr (A16 && !ONE && D == 32 && WARPS == 2 && RR == 2 && MT == 2 && (BK == 48 || BK == 32)) {
     constexpr size_t stBytes = (ONE ? 1 : 2) * fa2Stage<D, WARPS, BK, MT, RR>();
     constexpr size_t ysBytes = (size_t)WARPS * RR * 16 * MT * (D + 8) * 2;
@@ -1078,10 +1081,10 @@ constexpr int fa2LaunchMinBlocks() {
 #endif
   return want;
 }
-#if LF_FA2_A16_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
-static_assert(fa2LaunchMinBlocks<32, 2, 48, 2, 2, false, true>() == 2, "sm_12x BK=48 A16 seats 2 blocks/SM");
-static_assert(fa2LaunchMinBlocks<32, 2, 32, 2, 2, false, true>() == 3, "sm_12x BK=32 A16 seats 3 blocks/SM");
-static_assert(fa2LaunchMinBlocks<8, 2, 64, 2, 2, false, true>() == 4, "sm_12x AF2 D=8 BK=64 keeps 4");
+#if (LF_FA2_A16_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890) || (LF_FA2_A16_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))
+static_assert(fa2LaunchMinBlocks<32, 2, 48, 2, 2, false, true>() == 2, "sm_89/sm_12x BK=48 A16 seats 2 blocks/SM");
+static_assert(fa2LaunchMinBlocks<32, 2, 32, 2, 2, false, true>() == 3, "sm_89/sm_12x BK=32 A16 seats 3 blocks/SM");
+static_assert(fa2LaunchMinBlocks<8, 2, 64, 2, 2, false, true>() == 4, "sm_89/sm_12x AF2 D=8 BK=64 keeps 4");
 static_assert(fa2LaunchMinBlocks<32, 2, 64, 2, 2, false, true>() == 3, "sm_12x AF2 D=32 BK=64 keeps 3");
 #endif
 #if LF_GATE_OUT_SM12
@@ -1699,6 +1702,15 @@ inline bool flash2RA16() {
     const size_t block = std::max(2 * fa2Stage<32, 2, 48, 2, 2>(), (size_t)2 * 2 * 16 * 2 * (32 + 8) * 2);
     if (!LF_FA2_A16) return false;
     if ((size_t)perSm >= 4 * (block + 1024)) return true;
+    if constexpr (LF_FA2_A16_SM89 != 0) {
+      const int cc = ccOf();
+      if (cc == 89) {
+        // Require native sm_89 compilation target (ptxVersion == 89), not compute_80 JIT PTX without fitBlocks.
+        cudaFuncAttributes attr;
+        CK(cudaFuncGetAttributes(&attr, flashGrid2R<32, 2, 48, 2, 2, false, false, half, true, true>));
+        return attr.ptxVersion == 89;
+      }
+    }
     if constexpr (LF_FA2_A16_SM12 != 0) {
       const int cc = ccOf();
       if (cc == 120 || cc == 121) {
@@ -2632,8 +2644,8 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     // (AF3's family: the f16-accumulator form where an SM holds four of its blocks, or natively on sm_120/sm_121 - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
       if (flash2RA16()) {
-        if constexpr (LF_FA2_A16_SM12 == 2) {
-          if (ccOf() == 120 || ccOf() == 121) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+        if constexpr (LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 == 2) {
+          if ((LF_FA2_A16_SM89 == 2 && ccOf() == 89) || (LF_FA2_A16_SM12 == 2 && (ccOf() == 120 || ccOf() == 121))) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
         }
         flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
       }
@@ -2723,8 +2735,8 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
   static_assert(D == 32, "go12's attention is the 32-wide heads'");
   if constexpr (!LF_ACC16) {
     if (flash2RA16()) {
-      if constexpr (LF_FA2_A16_SM12 == 2) {
-        if (ccOf() == 120 || ccOf() == 121) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+      if constexpr (LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 == 2) {
+        if ((LF_FA2_A16_SM89 == 2 && ccOf() == 89) || (LF_FA2_A16_SM12 == 2 && (ccOf() == 120 || ccOf() == 121))) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
       }
       flashGrid2RNoGateRun<48, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
     }
@@ -2930,8 +2942,8 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
       if (flash2RA16()) {
-        if constexpr (LF_FA2_A16_SM12 == 2) {
-          if (ccOf() == 120 || ccOf() == 121) {
+        if constexpr (LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 == 2) {
+          if ((LF_FA2_A16_SM89 == 2 && ccOf() == 89) || (LF_FA2_A16_SM12 == 2 && (ccOf() == 120 || ccOf() == 121))) {
             flashGrid2RRun<32, 2, 32, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
             return true;
           }
