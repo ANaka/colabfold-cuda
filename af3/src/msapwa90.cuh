@@ -1135,7 +1135,7 @@ struct PackedW {
 };
 
 inline bool enabled(int S, int n, int Cm, int heads, int d) {
-  static const bool on = fp8TriHopper();
+  static const bool on = fp8Asked90();
   return on && S >= 32 && n >= 16 && (Cm == 64 || Cm == 128) && heads == 8 && d == 32;
 }
 
@@ -2221,7 +2221,7 @@ struct PackedW16 {
 };
 
 inline bool enabled16(int S, int n, int Cm, int heads, int d) {
-  static const bool on = hopperKernels() && !fp8TriHopper();
+  static const bool on = hopperKernels() && !fp8Asked90();
   return on && S >= 32 && n >= 16 && (Cm == 64 || Cm == 128) && heads == 8 && d == 32;
 }
 

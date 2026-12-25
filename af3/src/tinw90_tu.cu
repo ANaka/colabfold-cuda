@@ -12,6 +12,7 @@ thread_local cudaStream_t gStream = cudaStreamPerThread;
   fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 static inline bool hopperKernels() { return true; }
 static inline bool fp8TriHopper() { return false; }
+static inline bool fp8Asked90() { return false; }
 static __device__ __forceinline__ float sigmH(float v) {
   float th;
   asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v));

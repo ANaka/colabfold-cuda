@@ -2336,14 +2336,23 @@ inline bool int8Asked() {
 // are at 64 too, the trunk 38.7 / 41.1 / 59.8 ms.)
 inline int h90TriMin() { static const int m = 64; return m; }
 inline int h90Min() { static const int m = 64; return m; }
-inline bool fp8TriHopper() {
+#ifndef LF_CHAI_CONF16
+#define LF_CHAI_CONF16 1
+#endif
+inline bool DENOISER16 = false;          // (Chai-1: below)
+inline bool fp8Asked90() {               // (the process's answer, which a static may keep; fp8TriHopper()'s is the phase's)
   static const bool on = proc().fp8Asked && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
+}
+inline bool fp8TriHopper() {
+  // (but Chai-1's confidence head: in 8-bit it read the same structures low, FoldBench's mean ranking score by 0.022 and pTM at
+  // 400 and 600 tokens 0.708 and 0.543 where FP32 has 0.749 and 0.614; in 16-bit after the same trunk 0.751 and 0.616. No other
+  // model's score moved that way)
+  return fp8Asked90() && !(LF_CHAI_CONF16 && DENOISER16 && MEM_PHASE[0] == 'c');
 }
 // ...and in the denoiser, for every model but Chai-1: with its denoiser in 8-bit, FoldBench's mean DockQ fell by 0.014
 // [-0.027, -0.002]; in 16-bit under the same 8-bit trunk it moved by -0.001 [-0.011, +0.009] (two seeds each), for 1.4-2.7%
 // of the fold's time on an H100. Set once a model, before its first fold (af3.cu, beside setAdaMode).
-inline bool DENOISER16 = false;
 inline bool fp8Denoiser() { return fp8TriHopper() && !DENOISER16; }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {

@@ -2609,7 +2609,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre, bool fast16) {
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
   size_t rows = (size_t)S * n;
   // (a Hopper card's e4m3 operands, the 8-bit mode's: the front end writes them - gopmin90.cuh)
-  static const bool gopm8On = fp8TriHopper();
+  static const bool gopm8On = fp8Asked90();
   const bool in8 = fast16 && gopm8On && S > 32 && gopm8::hasGrouped8(Cm, O, K);
   const int Sp8 = (S + 63) / 64 * 64;
   constexpr float opm8Sc = 4.f;

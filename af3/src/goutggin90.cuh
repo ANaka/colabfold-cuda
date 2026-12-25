@@ -1666,7 +1666,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const fl90::GateOut& go = fl90::GATE_OUT;
   fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
   if (!on || tr || ((ob || go.qb) && !gridbias90::enabled()) || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
-  static const bool k8on = fp8TriHopper();
+  static const bool k8on = fp8Asked90();
   static const bool q8on = true;
   const bool k8 = k8on;
   const bool q8 = k8 && q8on && FUSE_GIN.qs > 0.f;

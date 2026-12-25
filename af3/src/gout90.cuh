@@ -3259,7 +3259,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
   const FuseTrans& ft = FUSE_TRANS;
-  static const bool e8On = fp8TriHopper();
+  static const bool e8On = fp8Asked90();
   const bool e8Model = !hasW("trunk.embedder.helicoContact");      // (Helico carries its contact table; asked each call - a server may change models)
   const bool e8 = e8On && e8Model && !ft.relu && !ft.b1 && !ft.b2;
   static const bool pkOn = true;

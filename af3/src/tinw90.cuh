@@ -1045,7 +1045,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
 }
 
 inline bool enabled16() {
-  static const bool on = hopperKernels() && !fp8TriHopper();
+  static const bool on = hopperKernels() && !fp8Asked90();
   return on;
 }
 
@@ -2122,7 +2122,7 @@ void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf,
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
               const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, cudaStream_t stream);
 inline bool enabled16() {
-  static const bool on = hopperKernels() && !fp8TriHopper();
+  static const bool on = hopperKernels() && !fp8Asked90();
   return on;
 }
 template <int C>
@@ -2134,7 +2134,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 
 #if !defined(LF_TINW90_TU)
 // where it runs: a Hopper card with FP8 triangle forms on, C 384 or 512 (AF3_TINW90=0 for triInGemmK; GH200 1764631).
-inline bool enabled() { static const bool on = fp8TriHopper(); return on; }
+inline bool enabled() { static const bool on = fp8Asked90(); return on; }
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
 template <int C>
 inline uint8_t* plane(size_t pp) {

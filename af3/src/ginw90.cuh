@@ -1960,7 +1960,7 @@ inline int mode16() {
 }
 
 inline bool use(int C, int NQ, size_t rows, int heads) {
-  static const bool on8 = fp8TriHopper();
+  static const bool on8 = fp8Asked90();
   const int m16 = mode16();
   const bool ok8 = on8 && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512);
   const bool ok16 = (m16 >= 2 && (C == 320 || C == 384 || C == 448 || C == 512)) ||

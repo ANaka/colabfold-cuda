@@ -351,7 +351,7 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
   p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (fl90::GATE_OUT.want) {            // (q, k and v alone: the gate is gout90's)
-    static const bool k8on = fp8TriHopper();
+    static const bool k8on = fp8Asked90();
     fl90::GATE_OUT.k8 = k8on;
     fl90::GATE_OUT.in = true; fl90::GATE_OUT.Wq = Wq; fl90::GATE_OUT.gamma = lnScale; fl90::GATE_OUT.beta = lnOffset; fl90::GATE_OUT.qb = qb;
     const bool q8 = k8on && fl90::GATE_OUT.qs > 0.f;

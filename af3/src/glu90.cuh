@@ -570,7 +570,7 @@ __global__ void floatToBf16StatsK(const float* __restrict__ x, __nv_bfloat16* __
 }
 
 inline bool use16Float(int C, int I, size_t rows) {
-  static const bool on = hopperKernels() && !fp8TriHopper();
+  static const bool on = hopperKernels() && !fp8Asked90();
   static const bool on384 = true;
   return on && (C == 192 || (on384 && C == 384)) && I % HN == 0 && rows >= 16384;
 }
@@ -1225,12 +1225,12 @@ __global__ void packW2e4K(const half* __restrict__ W2, uint8_t* __restrict__ out
 }
 
 inline bool use8(int C, int I, size_t rows) {
-  static const bool on = fp8TriHopper();
+  static const bool on = fp8Asked90();
   return on && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && I % HN == 0 && rows >= 16384;
 }
 inline bool use8Float(int C, int I, size_t rows) {
   // Mode 1 (default): Mol-1 C=192 MSA track + OpenDDE C=384 confidence; Mode 2: also C=256 (Chai-1 MSA).
-  static const int mode = fp8TriHopper() ? (1) : 0;
+  static const int mode = fp8Asked90() ? (1) : 0;
   static const bool on384 = true;
   return mode > 0 && (C == 192 || (on384 && C == 384) || (mode >= 2 && C == 256)) && I % HN == 0 && rows >= 16384;
 }

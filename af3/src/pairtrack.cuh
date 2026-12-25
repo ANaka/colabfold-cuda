@@ -3370,7 +3370,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = trOutWhole || trOutChunk;
       if (!wide8 && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
-        static const bool gridOut8 = fp8TriHopper();
+        static const bool gridOut8 = fp8Asked90();
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX &&
             (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok)) {
           // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
