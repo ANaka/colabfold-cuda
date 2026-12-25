@@ -382,12 +382,16 @@ template <class OT>
 inline void upPlain(const half* xn, size_t rows, int C, int I, const std::string& pre, OT* gated) {
   upPlainW<OT>(xn, rows, C, I, plainWeight(pre, C, I), gated);
 }
-// the same, bit for bit linear<half, half>'s and swiglu's: the denoiser's transition on an RTX PRO 4000 / 50 (sm_120), 3 stages
+// the same, bit for bit linear<half, half>'s and swiglu's: the denoiser's transition on sm_120 and sm_89 (100 KB SMEM), 3 stages (48 KB, 2 blk/SM)
 #ifndef LF_DT_UPGLU12
 #define LF_DT_UPGLU12 1
 #endif
-inline bool useExact12(int C, int I) {
-  return LF_DT_UPGLU12 && ccOf() == 120 && bf16Kernels() && C % 64 == 0 && I % 64 == 0;
+#ifndef LF_DT_UPGLU_SM89
+#define LF_DT_UPGLU_SM89 1
+#endif
+inline bool useExact12(int C, int I, size_t rows = 0) {
+  return LF_DT_UPGLU12 && (ccOf() == 120 || (LF_DT_UPGLU_SM89 && ccOf() == 89 && rows >= 2000)) &&
+         bf16Kernels() && C % 64 == 0 && I % 64 == 0;
 }
 // w: W1 [2I][C] (ptc::kMajor's)
 inline void upExact12(const half* xn, size_t rows, int C, int I, const half* w, half* gated) {

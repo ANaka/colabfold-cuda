@@ -4484,7 +4484,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           glu80::upPlainW<half>(at(tn, C), (size_t)krows, C, I, glu80::plainWeightW(Wh(w1), C, I), at(gated, I));
           upSwF16Done = true;
         } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
-                   !SCRATCH_DIRECT && glu80::useExact12(C, I) && ptc::f16WeightDropBits(3) == 0 &&
+                   !SCRATCH_DIRECT && glu80::useExact12(C, I, (size_t)krows) && ptc::f16WeightDropBits(3) == 0 &&
                    ((((uintptr_t)at(tn, C) | (uintptr_t)at(gated, I)) & 15) == 0)) {
           glu80::upExact12(at(tn, C), (size_t)krows, C, I, ptc::kMajor(Wh(w1), C, 2 * I), at(gated, I));
           upSwF16Done = true;
