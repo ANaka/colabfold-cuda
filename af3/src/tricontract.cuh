@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "tc8_90.cuh"
 #include "ctr16pp.cuh"
+#include "ctr400s.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -357,6 +358,7 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
     if (ctrpp::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     if (tc16::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
+    if (ctr4s::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     if (bf16ContractLt(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, C);
     return;
