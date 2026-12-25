@@ -321,6 +321,25 @@ void launch(Param a) {
             if (control / ".sp/pass1.p0.csv").exists() or instructions(extra) != instructions(control):
                 raise RuntimeError("Retry and fresh compilation disagree")
 
+        # Same template names, now reading host-updated constants on both sides.
+        constants = code.replace("__device__ int counter;", """__device__ int counter;
+__constant__ int scale, table[64];
+void update(int s, const int* t) {
+    cudaMemcpyToSymbol(scale, &s, sizeof(s));
+    cudaMemcpyToSymbol(table, t, sizeof(table));
+}""").replace("a.p[threadIdx.x]=C;", """int v = C;
+    if constexpr(C==8) v += scale;
+    if constexpr(C==10) v += table[threadIdx.x & 63];
+    a.p[threadIdx.x] = v;""")
+        (p / "af3.cu").write_text(constants)
+        for label, args in [("cold", opts), ("warm", fast)]:
+            slot = tmp / ("constants-" + label)
+            print(call(*args, "--slot", slot, "--jobs", "2"))
+            print(call("--replay", slot))
+            main = (slot / ".sp/part0.syms").read_text()
+            if set(re.findall(r"demoILi(\d+)E", main)) != {"3", "8", "10"}:
+                raise RuntimeError(f"Unexpected {label} constant ownership: {main}")
+
         (p / "af3.cu").write_text("this input should fail compilation\n" + code)
         invalid = tmp / "invalid"
         call(*fast, "--slot", invalid, expected=False)

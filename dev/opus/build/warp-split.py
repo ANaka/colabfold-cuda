@@ -191,7 +191,9 @@ def scan(folder, i):
             if b"Function :" in line:
                 current = line.split()[2].rstrip(b":").decode()
                 count += 1
-            if b"c[0x4]" in line:
+            # sm_90a can read __constant__ data directly from bank 3.
+            # Pin these readers too so host updates reach the same module.
+            if b"c[0x4]" in line or b"c[0x3]" in line:
                 ensure(current, "Unattributed device-global reference")
                 refs.add(current)
         ensure(proc.wait() == 0 and count > 0, f"Failed disassembly scan of part {i}")

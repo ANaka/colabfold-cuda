@@ -89,6 +89,12 @@ and the same host and toolchain, add `--previous "$work/base"` to reuse the chec
 information. The device-global scan still runs. Start fresh after changing shared dependencies,
 the submodule or toolchain. Validate any candidate with a complete build.
 
+On sm_90a the split builder keeps template kernels that directly reference
+constant banks 3 or 4 in the main module. This includes reads of initialized
+tables even when the host never updates them. The scan does not follow calls
+to out-of-line device functions. Rebuild to check an older slot for bank 3
+accesses. Replay only checks the reports saved by its original builder.
+
 ## Credits
 
 The split uses Fable’s partitioning work. [KITE](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7967239492)
