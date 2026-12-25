@@ -2954,7 +2954,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // [R - 64, min(n - 1, leverRows(R + R/16))] minimizing total waves under fl90::rowItems (e.g. R=228 at 2048 & 4096
       // for 4x3 on 114 SMs -> exact 44.000 full waves/chunk at 4096), while banning 1..63-row tails that break GATE_OUT.
       static const bool waveRows = true;
-      if (waveRows && hopperKernels() && !f8 && PAIR16 && MASK_ALL_ONES && C == 128 && Wd == 128 && heads == 4 &&
+      if (waveRows && hopperKernels() && !f8 && PAIR16 && MASK_ALL_ONES && C == 128 && Wd == 128 && D == 32 &&
           n > 1400 && R >= 64 && R < (size_t)n && !mg::splitting(pair)) {
         static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
         const bool k8 = fp8TriHopper();
@@ -2993,7 +2993,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (a Hopper card, the chunk all three of its kernels': the gate made by the output kernel - flash90.cuh's GATE_OUT)
         static const bool gateOutOn = hopperKernels();
         fl90::GATE_OUT = fl90::GateOut{};
-        fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && heads == 4 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
+        fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && D == 32 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = true;
@@ -3689,7 +3689,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
       const int Wd = heads * D;
       const bool f8 = D == 32 && fp8Attn();
-      if (heads == 4 && Wd == 128 && !f8) {
+      if (Wd == 128 && D == 32 && !f8) {
         size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
         const size_t perRow = (size_t)n * (5 * Wd * 2);
         const size_t maxR = std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
@@ -3745,7 +3745,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       const std::string colPre = pre + ".pairAttention2";
       if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
           !M.flag("trunk.dialect.bf16TriAttBias") &&
-          !mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
+          !mg::splitting(pair) && PAIR16 && C == 128 && heads * D == 128 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
           (gridbias90::enabled() ||
            (!hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")))) {
         std::string colQkvg = qkvgWeight(colPre, C, heads * D, true);
