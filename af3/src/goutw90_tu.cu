@@ -1,6 +1,7 @@
 // goutw90_tu.cu - the width-generic grid-out kernel as its own unit, so iterating on it costs a
 // relink rather than a rebuild. Carries only what the kernel needs: tr90's PTX helpers and gin90's
 // m64n128k16 wgmma wrapper (the same one gout90_tu.cu defines).
+#define LF_GOUTW90_TU 1
 #include "tu_common.cuh"
 #include "tr90_ptx.cuh"
 #ifndef LF_GIN90

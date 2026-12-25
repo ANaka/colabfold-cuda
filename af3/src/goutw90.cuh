@@ -114,7 +114,7 @@ bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stre
 
 }  // namespace goutw90
 
-#if !defined(LF_AF3_MAIN_TU)
+#if defined(LF_GOUTW90_TU)       // (goutw90_tu.cu alone: cf-af3's main unit and the training programs do not compile the kernel)
 namespace goutw90 {
 
 // The reduction as a compile-time chain: slab KS contributes four m64n128k16 products at the

@@ -3428,8 +3428,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // pTM 0.5161 -> 0.5172.
           //
           // Off with --define=LF_GOUTW90=0.
-#if LF_GOUTW90
-          if (!trOutChunk && C == 256 && Wd == 256 && heads == 8 && D == 32 && n >= 600 && prs % n == 0) {
+          // A card of 132 SMs or more, where it was timed, and launches of 360,000 rows and up (n = 600 whole): a chunk of a few
+          // rows would pay for the resident weight over few tiles (KITE).
+#if LF_GOUTW90 && defined(LF_AF3_MAIN_TU)
+          static const int gsms = [] { int d, s; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
+          if (!trOutChunk && C == 256 && Wd == 256 && heads == 8 && D == 32 && gsms >= 132 && prs >= (size_t)360000) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
@@ -3440,7 +3443,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             gp.n = n; gp.a0 = (int)r0; gp.tilesRow = (n + 63) / 64;
             gp.tiles = (int)(prs / n) * gp.tilesRow; gp.tr = false;
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
-            static const int gsms = [] { int d, s; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
             if (goutw90::tu_launchGoutwE8(gp, C, Wd, gsms, STREAM)) continue;
           }
 #endif
