@@ -5872,9 +5872,10 @@ mixWRes144K(const __grid_constant__ MixWResP p) {
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if (tid != 384) return;
+    // (fable/gemini #1052: keep first two X boxes ahead of cold W3..5 on the same issuer thread; 100% byte-identical)
     if (rBase < rLimit) {
 #pragma unroll
-      for (int ch = 0; ch < 6; ++ch) {
+      for (int ch = 0; ch < 3; ++ch) {
         mbar_expect(wFull + ch, WB);
         tma_load_2d(sW + ch * WB, tmW, wFull + ch, ch * 128, wRow);
       }
@@ -5894,6 +5895,13 @@ mixWRes144K(const __grid_constant__ MixWResP p) {
         if (!firstTile) mbar_wait(xEmpty + s, 1u);
         mbar_expect(xFull + s, XB);
         tma_load_2d(sX + s * XB, &p.tmX8, xFull + s, s * 128, m0);
+        if (firstTile && s == 1) {
+#pragma unroll
+          for (int w = 3; w < 6; ++w) {
+            mbar_expect(wFull + w, WB);
+            tma_load_2d(sW + w * WB, tmW, wFull + w, w * 128, wRow);
+          }
+        }
       }
 #pragma unroll
       for (int s = 0; s < 3; ++s) {
@@ -6208,9 +6216,10 @@ mixWRes192K(const __grid_constant__ MixWRes192P p) {
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if (tid != 384) return;
+    // (fable/gemini #1052: keep first two X boxes ahead of cold W3..5 on the same issuer thread; 100% byte-identical)
     if (rBase < rLimit) {
 #pragma unroll
-      for (int ch = 0; ch < 6; ++ch) {
+      for (int ch = 0; ch < 3; ++ch) {
         mbar_expect(wFull + ch, WB);
         tma_load_2d(sW + ch * WB, tmW, wFull + ch, ch * 128, wRow);
       }
@@ -6218,6 +6227,7 @@ mixWRes192K(const __grid_constant__ MixWRes192P p) {
     PDL_WAIT(); PDL_TRIGGER();
     // ST_X=2 over 6 K-chunks flips each slot 3 times (ODD) per rTile: track running u across persistent rTiles.
     uint32_t u = 0u;
+    bool firstT = true;
     for (int rTile = rBase; rTile < rLimit; rTile += rW) {
       int rLo, rHi;
       if (isVt && !vtCont) {
@@ -6241,7 +6251,15 @@ mixWRes192K(const __grid_constant__ MixWRes192P p) {
         mbar_expect(xFull + s, XB);
         tma_load_2d(sX + s * XB,           &p.tmX8, xFull + s, ch * 128, rLo);
         tma_load_2d(sX + s * XB + 96 * 128, &p.tmX8, xFull + s, ch * 128, rHi);
+        if (firstT && ch == 1) {
+#pragma unroll
+          for (int w = 3; w < 6; ++w) {
+            mbar_expect(wFull + w, WB);
+            tma_load_2d(sW + w * WB, tmW, wFull + w, w * 128, wRow);
+          }
+        }
       }
+      firstT = false;
     }
     return;
   }

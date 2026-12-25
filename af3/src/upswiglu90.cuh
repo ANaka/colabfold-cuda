@@ -1645,6 +1645,164 @@ upSwigluE8Mix192K(const __grid_constant__ UpMixP p) {
 #endif
 }
 
+// Weight-resident 192 x 192 FP8 ZeroY SwiGLU for Hd 1536, K 768 (fable #1047-Up; the strip form is KITE's and BIO-RAT's, after
+// BIO-RAT's weight-resident QKVG kernels). Block c owns weight strip c % 16: its 192 weight rows x 768 = 144 KiB stay in shared
+// memory for the whole launch, and the block visits the row tiles j, j + per, ... of that strip, where the persistent form
+// below fetches 144 KiB of weights again with every tile (25 % fewer bytes into shared memory at two visits, 37.5 % at four).
+//  - Inputs arrive as 64-row boxes, one ring of two 8 KiB slots a warpgroup, each ring fed by its own thread. A pair's two
+//    slots are released inside its own ping-pong turn and that warpgroup's next pair is two turns away, so two slots are
+//    enough; a ring shared by the three warpgroups would need four 24 KiB stages, which do not fit beside the weights.
+//    6 x 24 KiB + 6 x 8 KiB + barriers = 196,864 B, the persistent form's footprint, so the block still fits beside the
+//    previous kernel's blocks under the PDL edge (with three slots, 221,440 B, it does not: +0.2 % at 600 tokens).
+//  - Three issuing threads in three warps: 8 KiB requests from one thread reach a third of the rate of 24 KiB ones, three
+//    warps side by side the same rate.
+//  - Request order is the point. The TMA queue is per issuing thread and FIFO, and these weights come from DRAM in every call,
+//    so an input box queued behind two weight boxes waits for both. Each issuer asks for one weight chunk before the PDL wait,
+//    then its first two input boxes, and only then its second weight chunk (needed from the fourth chunk on). All six chunks
+//    first cost +0.4 % diffusion at 600 tokens; this order gives -0.2 % at 600 and -0.6 % at 1,200 against the persistent form
+//    (GH200, OB0 8-bit level 2, 5 samples x 200 steps).
+//  - Every slot is used three times a visit; the barrier phases follow from the visit count.
+// Products, their order and the epilogue are those of upSwigluE8ZeroYPersistK<768, true>: same bytes.
+__global__ void __launch_bounds__(512, 1)
+upSwigluE8WResK(const __grid_constant__ PParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BN = 192, BK = 128, NCH = 6, NTL = 4, NS = 2, UPV = NCH / NS;   // 16 strips; UPV: uses of a slot a visit
+  constexpr int BB = BN * BK, XB = 64 * BK;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + NCH * BB;
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(sX + 3 * NS * XB);
+  uint64_t* xfull = wfull + NCH;
+  uint64_t* xempty = xfull + 3 * NS;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int mTiles = p.mTiles;
+  const int sn = (int)blockIdx.x & ((1 << NTL) - 1), sj = (int)blockIdx.x >> NTL, per = (int)gridDim.x >> NTL;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmO), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) { mbar_init(wfull + s, 1); }
+#pragma unroll
+    for (int s = 0; s < 3 * NS; ++s) { mbar_init(xfull + s, 1); mbar_init(xempty + s, 1); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 3) {
+    setmaxnreg_dec<32>();
+    if (lane != 0 || wiw == 3) return;
+    const int w = wiw;   // issuer of warpgroup w's ring and of weight chunks w and w + 3
+    if (sj < mTiles) {
+      mbar_expect(wfull + w, BB);
+      tma_load_2d(sW + w * BB, &p.tmW, wfull + w, w * BK, BN * sn);
+    }
+    PDL_WAIT();
+    if (w == 0) { PDL_TRIGGER(); }
+    uint64_t* xf = xfull + NS * w;
+    uint64_t* xe = xempty + NS * w;
+    uint8_t* xs = sX + NS * w * XB;
+    uint32_t use0 = 0;   // uses of each slot before this visit
+    for (int mi = sj; mi < mTiles; mi += per, use0 += UPV) {
+      const int r0 = BM * mi + 64 * w;   // (a box wholly past the last row is zero-filled by the TMA; its rows are never stored)
+#pragma unroll
+      for (int ch = 0; ch < NCH; ++ch) {
+        const int sl = ch % NS;
+        const uint32_t n = use0 + (uint32_t)(ch / NS);
+        if (ch == 2 && mi == sj) {   // the second weight chunk, behind the first two input boxes
+          mbar_expect(wfull + w + 3, BB);
+          tma_load_2d(sW + (w + 3) * BB, &p.tmW, wfull + w + 3, (w + 3) * BK, BN * sn);
+        }
+        if (n > 0u) { mbar_wait(xe + sl, (n - 1u) & 1u); }
+        mbar_expect(xf + sl, XB);
+        tma_load_2d(xs + sl * XB, &p.tmO, xf + sl, ch * BK, r0);
+      }
+    }
+    return;
+  }
+
+  setmaxnreg_inc<160>();
+  if (sj >= mTiles) return;
+  const uint32_t sX_u = smem_u32(sX) + (uint32_t)(wg * NS * XB), sW_u = smem_u32(sW);
+  uint64_t* xf = xfull + NS * wg;
+  uint64_t* xe = xempty + NS * wg;
+  uint32_t use0 = 0;
+  const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
+  auto sv = [&](float x, float v) -> float { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(x * hs)); const float xc = x * cc; return fmaf(th, xc, xc) * v; };
+  const int myBar = 1 + wg, nxtBar = 1 + (wg == 2 ? 0 : wg + 1);
+  const bool rel = (wiw == 0 && lane == 0);
+  if (wg != 0) pp_bar_sync(myBar, 256);
+  for (int mi = sj; mi < mTiles; mi += per, use0 += UPV) {
+    const bool hasNext = (mi + per) < mTiles;
+    const int m0 = BM * mi, n0 = BN * sn;
+    float acc[96];
+    auto runChunk = [&](auto tag) {
+      constexpr int CH = decltype(tag)::value, SL = CH % NS;
+      mbar_wait(wfull + CH, 0);
+      mbar_wait(xf + SL, (use0 + (uint32_t)(CH / NS)) & 1u);
+      const uint64_t da = desc_sw128(sX_u + (uint32_t)(SL * XB)), db = desc_sw128(sW_u + (uint32_t)(CH * BB));
+      wgmma_fence();
+      if constexpr (CH == 0) { wgmma_ss_n192k32_e4m3<0>(acc, da, db); }
+      else                   { wgmma_ss_n192k32_e4m3<1>(acc, da, db); }
+      wgmma_ss_n192k32_e4m3<1>(acc, da + 2ull, db + 2ull);
+      wgmma_ss_n192k32_e4m3<1>(acc, da + 4ull, db + 4ull);
+      wgmma_ss_n192k32_e4m3<1>(acc, da + 6ull, db + 6ull);
+      wgmma_commit();
+    };
+    // Pair 0 (ch 0, 1)
+    runChunk(std::integral_constant<int, 0>{});
+    runChunk(std::integral_constant<int, 1>{});
+    wgmma_wait1();
+    if (rel) mbar_arrive(xe + 0);
+    pp_bar_arrive(nxtBar, 256);
+    wgmma_wait0();
+    if (rel) mbar_arrive(xe + 1);
+    pp_bar_sync(myBar, 256);
+    // Pair 1 (ch 2, 3)
+    runChunk(std::integral_constant<int, 2>{});
+    runChunk(std::integral_constant<int, 3>{});
+    wgmma_wait1();
+    if (rel) mbar_arrive(xe + 0);
+    pp_bar_arrive(nxtBar, 256);
+    wgmma_wait0();
+    if (rel) mbar_arrive(xe + 1);
+    pp_bar_sync(myBar, 256);
+    // Pair 2 (ch 4, 5), stores under the other warpgroups' products
+    runChunk(std::integral_constant<int, 4>{});
+    runChunk(std::integral_constant<int, 5>{});
+    wgmma_wait1();
+    if (rel) mbar_arrive(xe + 0);
+    if (wg < 2 || hasNext) pp_bar_arrive(nxtBar, 256);
+    wgmma_wait0();
+    if (rel) mbar_arrive(xe + 1);
+    const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8, outN0 = n0 >> 1;
+    auto storeRow = [&](int row, int o) {
+      if (row >= p.T) return;
+      uint8_t* dst = p.out8 + (size_t)row * p.Hd + outN0;
+      uint16_t p0 = pack_e4m3x2(sv(acc[0+o],  acc[4+o]),  sv(acc[0+o+1],  acc[4+o+1]));
+      uint16_t p1 = pack_e4m3x2(sv(acc[8+o],  acc[12+o]), sv(acc[8+o+1],  acc[12+o+1]));
+      uint16_t p2 = pack_e4m3x2(sv(acc[16+o], acc[20+o]), sv(acc[16+o+1], acc[20+o+1]));
+      uint16_t p3 = pack_e4m3x2(sv(acc[24+o], acc[28+o]), sv(acc[24+o+1], acc[28+o+1]));
+      uint16_t q0 = pack_e4m3x2(sv(acc[32+o], acc[36+o]), sv(acc[32+o+1], acc[36+o+1]));
+      uint16_t q1 = pack_e4m3x2(sv(acc[40+o], acc[44+o]), sv(acc[40+o+1], acc[44+o+1]));
+      uint16_t q2 = pack_e4m3x2(sv(acc[48+o], acc[52+o]), sv(acc[48+o+1], acc[52+o+1]));
+      uint16_t q3 = pack_e4m3x2(sv(acc[56+o], acc[60+o]), sv(acc[56+o+1], acc[60+o+1]));
+      *reinterpret_cast<uint4*>(dst + tig * 16) = make_uint4(
+          (uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16),
+          (uint32_t)q0 | ((uint32_t)q1 << 16), (uint32_t)q2 | ((uint32_t)q3 << 16));
+      uint16_t t0 = pack_e4m3x2(sv(acc[64+o], acc[68+o]), sv(acc[64+o+1], acc[68+o+1]));
+      uint16_t t1 = pack_e4m3x2(sv(acc[72+o], acc[76+o]), sv(acc[72+o+1], acc[76+o+1]));
+      uint16_t t2 = pack_e4m3x2(sv(acc[80+o], acc[84+o]), sv(acc[80+o+1], acc[84+o+1]));
+      uint16_t t3 = pack_e4m3x2(sv(acc[88+o], acc[92+o]), sv(acc[88+o+1], acc[92+o+1]));
+      *reinterpret_cast<uint2*>(dst + 64 + tig * 8) = make_uint2(
+          (uint32_t)t0 | ((uint32_t)t1 << 16), (uint32_t)t2 | ((uint32_t)t3 << 16));
+    };
+    storeRow(r0, 0);
+    storeRow(r1, 2);
+    if (hasNext) pp_bar_sync(myBar, 256);
+  }
+#endif
+}
+
 // Persistent 4-stage 192x192 FP8 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 BAR:1 STACK:0, PERM64+32 STG.128+64, MT_INNER).
 template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
@@ -3905,6 +4063,21 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
       if (upPp) {
         static LF_TLS bool attrP768Pp = false;
         if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+        // (fable #1047-Up: the weight-resident form where a block makes no more visits (row tiles of its strip) than the
+        //  persistent form makes rounds: 16 strips x 8 blocks on 132 SMs, 2 visits at 600 tokens x 5, 4 at 1,200. Same bytes.
+        //  Timed on 132 SMs only, so only there. AF3_UP8_WRES=0 off)
+        static const bool wres = !(getenv("AF3_UP8_WRES") && !atoi(getenv("AF3_UP8_WRES")));
+        const int per = sms / 16;
+        if (wres && sms == 132 && Hd == 1536 && p.nTiles == 16 && (p.mTiles + per - 1) / per <= (p.numTiles + sms - 1) / sms) {
+          constexpr int smemW = 6 * 192 * 128 + 6 * 64 * 128 + 256;
+          static_assert(smemW <= smem, "upSwigluE8WResK must not exceed the persistent form's shared memory");
+          makeMap2D128(&p.tmO, x8, T, K, 64, 128);
+          static LF_TLS bool attrWres = false;
+          if (!attrWres) { CK(cudaFuncSetAttribute(upSwigluE8WResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemW)); attrWres = true; }
+          if (pdl8) pdlLaunch(upSwigluE8WResK, dim3((unsigned)(per * 16)), dim3(512), smemW, p);
+          else upSwigluE8WResK<<<(unsigned)(per * 16), 512, smemW, STREAM>>>(p);
+          return;
+        }
         if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<768, true>, dim3((unsigned)sms), dim3(512), smem, p);
         else upSwigluE8ZeroYPersistK<768, true><<<(unsigned)sms, 512, smem, STREAM>>>(p);
       } else {

@@ -1311,11 +1311,15 @@ inline LF_TLS LnhFuse LNH;
 inline LF_TLS std::function<void()> ST_LATE_FN;
 inline LF_TLS int ST_LATE_K = 0;      // (the arm of the fork now held)
 inline int stLateEnv() { static const int v = getenv("AF3_ST_LATE") ? atoi(getenv("AF3_ST_LATE")) : 5; return v; }
-inline int stLateFor(int n) {
-  static const int minN = getenv("AF3_ST_LATE_MINN") ? atoi(getenv("AF3_ST_LATE_MINN")) : 545;
-  static const int maxN = getenv("AF3_ST_LATE_MAXN") ? atoi(getenv("AF3_ST_LATE_MAXN")) : 1 << 30;
-  if (n < minN || n > maxN) return 0;
+inline int stLateFor(int n, bool fp8 = false) {
+  static const bool hasMin = getenv("AF3_ST_LATE_MINN") != nullptr;
+  static const bool hasMax = getenv("AF3_ST_LATE_MAXN") != nullptr;
   static const bool hasEnv = getenv("AF3_ST_LATE") != nullptr;
+  static const int minN = hasMin ? atoi(getenv("AF3_ST_LATE_MINN")) : 545;
+  static const int maxN = hasMax ? atoi(getenv("AF3_ST_LATE_MAXN")) : 1 << 30;
+  // (@Danialgharaie: 8-bit 385..400 arm 6 forks after incoming tin90K; preserves 16-bit and all explicit env overrides)
+  if (!hasEnv && !hasMin && !hasMax && fp8 && n >= 385 && n <= 400) return 6;
+  if (n < minN || n > maxN) return 0;
   if (hasEnv) return stLateEnv();
   return (n >= 577 && n <= 640) ? 2 : 5;   // (@Danialgharaie: QT10 arm 2 forks before row attention; explicit AF3_ST_LATE overrides)
 }
