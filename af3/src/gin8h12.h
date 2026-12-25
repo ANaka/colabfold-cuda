@@ -3,7 +3,7 @@
 // decides when the form applies and prepares its e4m3 weights. --define=LF_GRIDIN8H_SM12=0: none of it compiled.
 #pragma once
 #ifndef LF_GRIDIN8H_SM12
-#define LF_GRIDIN8H_SM12 1
+#define LF_GRIDIN8H_SM12 0
 #endif
 #if LF_GRIDIN8H_SM12
 #include <cstdint>

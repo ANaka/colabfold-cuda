@@ -16,7 +16,7 @@ constexpr float LOG2E = 1.4426950408889634f;
 // the flash kernels can skip them; set from the batch
 inline LF_TLS bool MASK_ALL_ONES = false;
 #ifndef LF_GATE_OUT_SM12
-#define LF_GATE_OUT_SM12 1
+#define LF_GATE_OUT_SM12 0
 #endif
 #if LF_GATE_OUT_SM12
 // GATE_OUT on GeForce Blackwell (sm_120 / sm_121), Hopper's fl90::GATE_OUT contract on these kernels: the caller arms `want`

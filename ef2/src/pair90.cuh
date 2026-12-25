@@ -2623,7 +2623,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90F16K(const __grid_co
 }
 
 #ifndef LF_TRIOUT_DUAL_TRANS16
-#define LF_TRIOUT_DUAL_TRANS16 1
+#define LF_TRIOUT_DUAL_TRANS16 0
 #endif
 inline bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
                               int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {

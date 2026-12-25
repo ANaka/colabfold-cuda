@@ -3653,7 +3653,7 @@ inline LF_TLS bool DT_FORK = false;
 // or a SwiGLU can swallow an Inf - and one is flagged into fl90::pvOvfDev(), so af3.cu runs the group again with f32 sums (PV_HACC_OFF).
 // -DLF_DIFF_BLK16_SM12=0 leaves every projection as it was.
 #ifndef LF_DIFF_BLK16_SM12
-#define LF_DIFF_BLK16_SM12 1
+#define LF_DIFF_BLK16_SM12 0
 #endif
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
 #if LF_DIFF_BLK16_SM12 && defined(LF_FL90) && !defined(LF_EF2_BUILD)

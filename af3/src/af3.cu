@@ -282,7 +282,7 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
 #ifndef LF_KEEP16_SM12
-#define LF_KEEP16_SM12 1
+#define LF_KEEP16_SM12 0
 #endif
 #if LF_KEEP16_SM12
   // (...and on GeForce Blackwell, sm_120 / sm_121: each reader past the trunk then takes the bf16 form a 32 GB 5090

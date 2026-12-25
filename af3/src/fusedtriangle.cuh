@@ -2214,7 +2214,7 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
 // gin8h12host.cuh) - cf-af3's unit alone (LF_AF3_MAIN_TU: what else includes this header links no gin8h12_tu.cu);
 // --define=LF_GRIDIN8H_SM12=0: base bit-exact (its lines numbered as base's again below)
 #ifndef LF_GRIDIN8H_SM12
-#define LF_GRIDIN8H_SM12 1
+#define LF_GRIDIN8H_SM12 0
 #endif
 #if LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU)
 #include "gin8h12host.cuh"

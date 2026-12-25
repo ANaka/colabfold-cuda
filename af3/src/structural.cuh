@@ -262,7 +262,7 @@ __global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, i
   binOut[ij] = bin;
 }
 #ifndef LF_DDE_CONF_P16
-#define LF_DDE_CONF_P16 1
+#define LF_DDE_CONF_P16 0
 #endif
 template <class SrcT, class DstT>
 __global__ void ddePairInitFromK(float* dstPair, const float* srcPair,
