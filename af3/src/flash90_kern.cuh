@@ -237,6 +237,16 @@ FL90_DEVI void mmaOL(float (&l)[4], float (&d)[16], const uint32_t* a, uint64_t 
                  "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaOLH(uint32_t (&l)[2], uint32_t* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n40k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(l[0]), "+r"(l[1])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void fenceH8(uint32_t* d) {
+  asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]));
+}
+FL90_DEVI void fenceH2(uint32_t (&d)[2]) { asm volatile("" : "+r"(d[0]), "+r"(d[1])); }
+FL90_DEVI uint32_t expCarry2Kern(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
 // O[64 x 64, f32] += P[64 x 16 f16, registers] V[16 x 64 f16, N-major] (a 64-wide head: chai-1's)
 FL90_DEVI void mmaO64(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
@@ -378,9 +388,9 @@ FL90_DEVI uint32_t foldB192s(uint32_t x) {
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x02240224u));
   return b;
 }
-// Unscaled-V (vScale=1) folded Schraudolph exp2 bias for D=64 FP16-accum P*V (--approx only):
+// Unscaled-V (vScale=1) folded Schraudolph exp2 bias for FP16-accum P*V at D=64 and D=32 (mixedStream64, shortBias200) (--approx only):
 // 0x017f << 5 = 0x2fe0 = 0.123046875 at d=0; 0x3fe0 = 1.96875 at d=+4.0f lazy threshold (common scale cancels in O/l).
-FL90_DEVI uint32_t foldB64H(uint32_t x) {
+FL90_DEVI uint32_t foldBHacc(uint32_t x) {
   uint32_t b;
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x017f017fu));
   return b;
@@ -1279,12 +1289,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(qEmpty + qsl);
-    constexpr bool HACC64 = (D == 64 && EXP_FMA == 24);
-    float o[HACC64 ? 1 : (D / 2 < 16 ? 16 : D / 2)], l[HACC64 ? 1 : 4];
-    uint32_t oh[HACC64 ? 16 : 1], lh[HACC64 ? 2 : 1];
-    if constexpr (HACC64) {
+    constexpr bool HACCQ = ((D == 64 || D == 32) && EXP_FMA == 24);
+    float o[HACCQ ? 1 : (D / 2 < 16 ? 16 : D / 2)], l[HACCQ ? 1 : 4];
+    uint32_t oh[HACCQ ? D / 4 : 1], lh[HACCQ ? 2 : 1];
+    if constexpr (HACCQ) {
 #pragma unroll
-      for (int i = 0; i < 16; ++i) oh[i] = 0u;
+      for (int i = 0; i < D / 4; ++i) oh[i] = 0u;
       lh[0] = 0u; lh[1] = 0u;
     } else {
 #pragma unroll
@@ -1293,7 +1303,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       for (int i = 0; i < 4; ++i) l[i] = 0.f;
     }
     auto fenceAcc = [&]() {
-      if constexpr (HACC64) { fenceH16(oh); fenceH2(lh); }
+      if constexpr (HACCQ) { if constexpr (D == 64) fenceH16(oh); else fenceH8(oh); fenceH2(lh); }
       else { fenceF(o); fenceF(l); }
     };
     uint32_t bFold = 0u, ovfBad = 0u; (void)bFold; (void)ovfBad;
@@ -1419,10 +1429,10 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) {
-        if constexpr (HACC64) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        if constexpr (HACCQ) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
         else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       }
-      if constexpr (HACC64) {
+      if constexpr (HACCQ) {
         if (t == 0 || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
@@ -1442,7 +1452,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
             const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
             const __half2 c0h = __low2half2(sch), c1h = __high2half2(sch);
 #pragma unroll
-            for (int et = 0; et < 8; ++et) {
+            for (int et = 0; et < D / 8; ++et) {
               oh[2 * et]     = asU32(__hmul2(asH2(oh[2 * et]), c0h));
               oh[2 * et + 1] = asU32(__hmul2(asH2(oh[2 * et + 1]), c1h));
             }
@@ -1450,7 +1460,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
             lh[1] = asU32(__hmul2(asH2(lh[1]), c1h));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB64H(asU32(__hmax2(cNew, kLow)));
+          bFold = foldBHacc(asU32(__hmax2(cNew, kLow)));
           peaks = cNew;
         }
       } else if constexpr (PEAKS) {
@@ -1508,11 +1518,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       auto issueOL = [&](int kk) {
         if constexpr (D == 64) {
           const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + (uint32_t)kk * (128u - (128u << 16)));
-          if constexpr (HACC64) mmaOL64H(lh, oh, S + 4 * kk, vd);
+          if constexpr (HACCQ) mmaOL64H(lh, oh, S + 4 * kk, vd);
           else mmaOL64(l, o, S + 4 * kk, vd);
         } else if constexpr (D == 32) {
           const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
-          mmaOL(l, o, S + 4 * kk, vd);
+          if constexpr (HACCQ) mmaOLH(lh, oh, S + 4 * kk, vd);
+          else mmaOL(l, o, S + 4 * kk, vd);
         } else {
           const uint64_t vd = (3ull << 62) | (16ull << 32) | (start + (uint32_t)kk * (32u - (32u << 16)));
           mmaOL16(l, o, S + 4 * kk, vd);
@@ -1530,7 +1541,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (HACC64) {
+      if constexpr (HACCQ) {
         const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
         fenceAcc();
 #pragma unroll
@@ -1633,15 +1644,15 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     }
     if constexpr (shortQuery) { if (warp != 0) continue; }
     // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
-    const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / (HACC64 ? __low2float(asH2(lh[0])) : l[0]);
-    const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / (HACC64 ? __low2float(asH2(lh[1])) : l[2]);
-    if constexpr (HACC64) {
+    const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / (HACCQ ? __low2float(asH2(lh[0])) : l[0]);
+    const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / (HACCQ ? __low2float(asH2(lh[1])) : l[2]);
+    if constexpr (HACCQ) {
       const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
       if (live && p.pvOvf && ((i0 < n && (ovfBad & 0x00008000u)) || (i1 < n && (ovfBad & 0x80000000u))))
         atomicExch(p.pvOvf, 1u);
       uint32_t m0 = expCarry2Kern(lh[0]), m1 = expCarry2Kern(lh[1]);
 #pragma unroll
-      for (int et = 0; et < 8; ++et) {
+      for (int et = 0; et < D / 8; ++et) {
         m0 |= expCarry2Kern(oh[2 * et]);
         m1 |= expCarry2Kern(oh[2 * et + 1]);
       }
@@ -1650,7 +1661,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if ((bad0 || bad1) && p.pvOvf) atomicExch(p.pvOvf, 1u);
     }
     auto getO = [&](int et, int side) -> float2 {
-      if constexpr (HACC64) return __half22float2(asH2(oh[2 * et + side]));
+      if constexpr (HACCQ) return __half22float2(asH2(oh[2 * et + side]));
       else return make_float2(o[4 * et + 2 * side], o[4 * et + 2 * side + 1]);
     };
     if constexpr (L::ZERO_Y) {
