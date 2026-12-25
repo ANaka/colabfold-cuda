@@ -1,7 +1,7 @@
-// mx8trans12_tu.cu - GeForce Blackwell (sm_120a) MXFP8 fused SwiGLU pair transition (C=128, I%32==0).
+// mx8trans12_tu.cu - GeForce/Spark Blackwell (sm_120a / sm_121a) MXFP8 fused SwiGLU pair transition (C=128, I%32==0).
 // Uses mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0
 // (977.6 TF peak, native FP32 accumulation, 4x the f16.f32 pipe of default-mode fusedTransitionK).
-// Guarded strictly by #if defined(__CUDA_ARCH_FEAT_SM120_ALL) so 7-arch builds (sm_75..121) stay 100% clean.
+// Guarded strictly by #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) so multi-arch builds stay 100% clean.
 #include "mx8trans12.h"
 #if LF_MXFP8_TRANS_SM12
 #include <cuda_bf16.h>
@@ -20,7 +20,7 @@ enum : int {
 static_assert(STG == 12672 && OFF_S2 + 128 == STG && NST * STG == SMEM && SMEM <= 50176, "smem layout");
 static_assert(STG + XW_BYTES + SX_BYTES <= SMEM && WARPS * 16 * YLD * 4 <= 2 * STG, "overlay layout");
 
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
 #define MX8TR12_DEV 1
 static __global__ void __launch_bounds__(32) mx8tr12ProbeK() {}
 #else

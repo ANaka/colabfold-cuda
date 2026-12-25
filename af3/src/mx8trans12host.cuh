@@ -29,9 +29,9 @@ inline const uint8_t* weights(const std::string& key, const half* W1, const half
 }
 
 inline bool run(float* x, size_t rows, int C_in, int I, const std::string& pre) {
-  // Runs on sm_120 (RTX 5090 / RTX PRO 6000) when --fp8 is active (fp8Tensor()), C=128, I%32==0.
+  // Runs on sm_120 / sm_121 (RTX 5090 / RTX PRO 6000 / DGX Spark GB10) when --fp8 is active (fp8Tensor()), C=128, I%32==0.
   // LF_MXFP8_TRANS_SM12==1: both `default` and `--fp8 --approx`; ==2: `--fp8 --approx` only.
-  if (!fp8Tensor() || ccOf() != 120 || C_in != C || I <= 0 || (I % NC) != 0 || rows == 0 || !x || !fitsSmem(SMEM))
+  if (!fp8Tensor() || (ccOf() != 120 && ccOf() != 121) || C_in != C || I <= 0 || (I % NC) != 0 || rows == 0 || !x || !fitsSmem(SMEM))
     return false;
 #if LF_MXFP8_TRANS_SM12 == 2
   if (!lfmath::allowApprox()) return false;
