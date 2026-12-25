@@ -3361,10 +3361,13 @@ void linearStrided(const T* X, size_t ldx, size_t sx, TY* Y, size_t ldy, size_t 
                    int out, const std::string& w, float beta = 0.f) {
   static_assert(!std::is_same_v<T, float>, "the f16 path's");
   const float one = 1.f;
+  const void* Wp;
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) Wp = Wbf(w);
+  else Wp = Wh(w);
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
-  CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wh(w), cudaType<T>(), out, 0,
+  CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wp, cudaType<T>(), out, 0,
                                 X, cudaType<T>(), (long long)ldx, (long long)sx, &beta, Y, cudaType<TY>(), (long long)ldy,
                                 (long long)sy, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
