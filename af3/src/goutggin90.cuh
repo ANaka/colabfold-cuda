@@ -358,13 +358,42 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   const int stride = (int)gridDim.x * L::RW, first = (int)blockIdx.x * L::RW + cw;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
+#ifndef LF_GOUT_RECIP
+#define LF_GOUT_RECIP 1
+#endif
+  const uint32_t tcDiv = (p.tilesRow > 0) ? (uint32_t)p.tilesRow : 1u;
+  const uint32_t tcMul = (LF_GOUT_RECIP && !GO_E8) ? (0xffffffffu / tcDiv) : 0u;
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
     if constexpr (EDGE) {
       if (t < p.bodyTiles) { isEdge = true; ar = t * p.er; b0 = p.tilesRow * 64; return; }
-      const int tb = t - p.bodyTiles;
-      isEdge = false; ar = tb / p.tilesRow; b0 = (tb % p.tilesRow) * 64; return;
+      if constexpr (LF_GOUT_RECIP != 0) {
+        const uint32_t tb = (uint32_t)(t - p.bodyTiles);
+        uint32_t q, r;
+        if constexpr (!GO_E8) {
+          q = __umulhi(tb, tcMul); r = tb - q * tcDiv;
+          if (r >= tcDiv) { ++q; r -= tcDiv; }
+        } else {
+          q = tb / tcDiv; r = tb - q * tcDiv;
+        }
+        isEdge = false; ar = (int)q; b0 = (int)r * 64; return;
+      } else {
+        const int tb = t - p.bodyTiles;
+        isEdge = false; ar = tb / p.tilesRow; b0 = (tb % p.tilesRow) * 64; return;
+      }
     }
-    isEdge = false; ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    if constexpr (LF_GOUT_RECIP != 0) {
+      const uint32_t ut = (uint32_t)t;
+      uint32_t q, r;
+      if constexpr (!GO_E8) {
+        q = __umulhi(ut, tcMul); r = ut - q * tcDiv;
+        if (r >= tcDiv) { ++q; r -= tcDiv; }
+      } else {
+        q = ut / tcDiv; r = ut - q * tcDiv;
+      }
+      isEdge = false; ar = (int)q; b0 = (int)r * 64;
+    } else {
+      isEdge = false; ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    }
   };
   auto tileCoords = [&](int k, int& ar, int& b0, bool& isEdge) {
     tileCoordsById(first + k * stride, ar, b0, isEdge);
