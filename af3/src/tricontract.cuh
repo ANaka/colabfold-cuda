@@ -131,6 +131,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       cublasLtMatmulHeuristicResult_t res[32]; int got = 0, more = 0;
       // (64 x 64: the batch's offers. An error is no offer)
       if (tile && cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+      const int batched = got;
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, tile ? 16 : 8, res + got, &more) != CUBLAS_STATUS_SUCCESS) more = 0;
       got += more;
       for (int i = 0; i < got && !pl.ok; ++i) {
@@ -140,6 +141,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
           CB(cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &t, sizeof(t), &sz));
           CB(cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz));
         }
+        // (an offer made for the batch needs no check, and on an H100 the check finds each one short of 4 bytes of workspace)
+        if (i < batched && res[i].state == CUBLAS_STATUS_SUCCESS && t == tile && splitk <= 1 && res[i].workspaceSize == 0) { pl.algo = res[i].algo; pl.ok = true; break; }
         if (res[i].state == CUBLAS_STATUS_SUCCESS && (!tile || (t == tile && splitk <= 1)) &&
             cublasLtMatmulAlgoCheck(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
             chk.workspaceSize == 0) { pl.algo = res[i].algo; pl.ok = true; }
