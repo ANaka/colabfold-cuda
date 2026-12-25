@@ -11,8 +11,9 @@
 #ifndef LF_FG2R_L2_SM12
 #define LF_FG2R_L2_SM12 1
 #endif
+// (Ada, 512 tokens and up: on with LF_FA2_A16_SM89)
 #ifndef LF_FG2R_L2_SM89
-#define LF_FG2R_L2_SM89 0
+#define LF_FG2R_L2_SM89 1
 #endif
 #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
 #include <cstddef>
