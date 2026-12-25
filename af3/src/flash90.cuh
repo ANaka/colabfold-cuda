@@ -5945,7 +5945,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       // WG wg owns query tile tq=wg across all 4 rows r=0..3, holding biasReg[16] + carry[16] (-75% bias LDSM, bit-exact).
       const int wgU = __shfl_sync(~0u, wg, 0);
       const int bIdx = P8 ? __shfl_sync(~0u, isPair ? (wgU & 1) : wgU, 0) : wgU;
-      const uint32_t outRowQPack = USE_4P ? __shfl_sync(~0u, (uint32_t)((row0 + ((P8 && isPair && wgU >= 2) ? 4 : 0)) << 16) | (uint32_t)(q0 + bIdx * BQ), 0) : 0u;
+      const uint32_t outRowQPack = (P8 || USE_4P) ? __shfl_sync(~0u, (uint32_t)((row0 + ((P8 && isPair && wgU >= 2) ? 4 : 0)) << 16) | (uint32_t)(q0 + bIdx * BQ), 0) : 0u;
       const uint32_t qBsAddr = __shfl_sync(~0u, smBase + O_Q + (uint32_t)(wgU + ((Q6 && wgU < 2) ? 4 * (k & 1) : 0)) * Q_TILE, 0);
       const uint32_t qdBsLo = __shfl_sync(~0u, (uint32_t)desc64(qBsAddr), 0);
       const uint32_t kvOff = P8 ? __shfl_sync(~0u, (isPair && wgU >= 2) ? (uint32_t)(2 * BIAS_B) : (uint32_t)(6 * BIAS_B), 0) : (uint32_t)(4 * BIAS_B);
@@ -6466,8 +6466,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         runStep4(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
         runStep4(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
       }
-      const int outRow0 = USE_4P ? (int)(outRowQPack >> 16) : row0;
-      const int qWg = USE_4P ? (int)(outRowQPack & 0xffffu) : (q0 + wg * BQ);
+      const int outRow0 = (P8 || USE_4P) ? (int)(outRowQPack >> 16) : row0;
+      const int qWg = (P8 || USE_4P) ? (int)(outRowQPack & 0xffffu) : (q0 + wg * BQ);
       auto unpackOvf = [&](int r) -> uint32_t {
         uint32_t m = 0u;
         if (ovfPack & (1u << (2 * r))) m |= 0x00008000u;
