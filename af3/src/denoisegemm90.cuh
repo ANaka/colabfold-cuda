@@ -3617,10 +3617,15 @@ inline bool fp8Exact144() {
 }
 DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
   const int e1w = fp8Exact1wMask();
+#ifndef LF_DG_EXACT1W_132
+#define LF_DG_EXACT1W_132 1
+#endif
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 1024) {
-    if ((e1w & 1) && M > 768 && M <= 1008) launchFp8Ct<112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    if (LF_DG_EXACT1W_132 && sms >= 128 && (e1w & 1) && M > 768 && ((M + 95) / 96) * 12 <= sms) launchFp8Ct<96, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    else if ((e1w & 1) && M > 768 && M <= 1008) launchFp8Ct<112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
     else                                   launchFp8Tile<2, 64, 6, 1>(x8, w8, out, M, 768, 768, alpha);
   } else if (M <= 1368 && wsSmall && fp8Exact114()) {
     launchFp8NoPw<2, 72, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
@@ -3632,7 +3637,8 @@ DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M,
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
     launchFp8NoPw<2, 144, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
   } else {
-    if ((e1w & 2) && M <= 2128) launchFp8NoPw<2, 112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    if (LF_DG_EXACT1W_132 && sms >= 128 && (e1w & 2) && M <= 2112 && ((M + 95) / 96) * 6 <= sms) launchFp8NoPw<2, 96, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+    else if ((e1w & 2) && M <= 2128) launchFp8NoPw<2, 112, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
     else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 768, alpha);
   }
 }
@@ -3645,10 +3651,12 @@ inline bool useFp8Down(int M, int K, int N) {
 DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   static const bool pdlCt8 = true;
   const int e1w = fp8Exact1wMask();
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 768)  launchFp8Ct<96, 9, false>(x8, w8, out, M, 768, 1536, alpha);
   else if (M <= 1024) {
-    if ((e1w & 1) && M <= 1008) launchFp8Ct<112, 9, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    if (LF_DG_EXACT1W_132 && sms >= 128 && (e1w & 1) && ((M + 95) / 96) * 12 <= sms) launchFp8Ct<96, 9, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    else if ((e1w & 1) && M <= 1008) launchFp8Ct<112, 9, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
     else                        launchFp8Ct<128, 8, false>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M <= 1368 && fp8Exact114()) {
     if (pdlCt8) launchFp8Ct<152, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
@@ -3661,7 +3669,8 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {
     launchFp8NoPw<2, 144, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else {
-    if ((e1w & 2) && M <= 2128) launchFp8NoPw<2, 112, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    if (LF_DG_EXACT1W_132 && sms >= 128 && (e1w & 2) && M <= 2112 && ((M + 95) / 96) * 6 <= sms) launchFp8NoPw<2, 96, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    else if ((e1w & 2) && M <= 2128) launchFp8NoPw<2, 112, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
     else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
   }
 }
@@ -5941,20 +5950,34 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int e1w = fp8Exact1wMask();
   if (e1w && N == 768 && (K == 768 || K == 1536)) {
-    if ((e1w & 4) && M > 2736 && M <= 3040) {
-      if (K == 768) launchFp8NoPw<2, 160, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
-      else          launchFp8NoPw<2, 160, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
-      return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
-    }
-    if ((e1w & 8) && M > 3648 && M <= 4032) {
-      if (K == 768) launchFp8NoPw<3, 144, 5, true, 768>(x8, w8, out, M, 768, 768, alpha);
-      else          launchFp8NoPw<3, 144, 5, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
-      return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
-    }
-    if ((e1w & 16) && M > 5472 && M <= 6080) {
-      if (K == 768) launchFp8NoPw<4, 160, 4, true, 768>(x8, w8, out, M, 768, 768, alpha);
-      else          launchFp8NoPw<4, 160, 4, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
-      return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
+    if (LF_DG_EXACT1W_132 && sms >= 128) {
+      if ((e1w & 4) && M > 2816 && M <= 3168 && ((M + 143) / 144) * 6 <= sms) {
+        if (K == 768) launchFp8NoPw<2, 144, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+        else          launchFp8NoPw<2, 144, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+        return; // 6x21 = 126 CTAs (L=600 OUT/DOWN on 132 SMs)
+      }
+      // L=800 (M=4000): m128*4 = 128 <= 132 falls through to ZeroYTile<2, 192, 5> below (128 CTAs, BM=128, zero SMEM epilogue).
+      if ((e1w & 16) && M > 5632 && M <= 6336 && ((M + 143) / 144) * 3 <= sms) {
+        if (K == 768) launchFp8NoPw<4, 144, 4, true, 768>(x8, w8, out, M, 768, 768, alpha);
+        else          launchFp8NoPw<4, 144, 4, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+        return; // 3x42 = 126 CTAs (L=1200 OUT/DOWN on 132 SMs)
+      }
+    } else {
+      if ((e1w & 4) && M > 2736 && M <= 3040) {
+        if (K == 768) launchFp8NoPw<2, 160, 6, true, 768>(x8, w8, out, M, 768, 768, alpha);
+        else          launchFp8NoPw<2, 160, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+        return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
+      }
+      if ((e1w & 8) && M > 3648 && M <= 4032) {
+        if (K == 768) launchFp8NoPw<3, 144, 5, true, 768>(x8, w8, out, M, 768, 768, alpha);
+        else          launchFp8NoPw<3, 144, 5, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+        return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
+      }
+      if ((e1w & 16) && M > 5472 && M <= 6080) {
+        if (K == 768) launchFp8NoPw<4, 160, 4, true, 768>(x8, w8, out, M, 768, 768, alpha);
+        else          launchFp8NoPw<4, 160, 4, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
+        return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
+      }
     }
   }
   static const bool out1w8 = true;
@@ -6091,28 +6114,42 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     if (M > 1536 && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return; }
   }
   if (exact1wMask && alpha == 1.f && N == 768 && (K == 768 || K == 1536)) {
-    if ((exact1wMask & 1) && M > 896 && M <= 1008 && K == 1536) {
-      launchF16Ct<1, 112, 9, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc); return; // 12x9 = 108 CTAs (L=200 DOWN)
-    }
-    if ((exact1wMask & 2) && M > 1920 && M <= 2128) {
-      if (K == 768) launchF16Ct<2, 112, 7, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
-      else          launchF16Ct<2, 112, 7, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
-      return; // 6x18=108 or 6x19=114 CTAs (L=400..425 OUT/DOWN)
-    }
-    if ((exact1wMask & 4) && M > 2736 && M <= 3040) {
-      if (K == 768) launchF16Ct<2, 160, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
-      else          launchF16Ct<2, 160, 6, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
-      return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
-    }
-    if ((exact1wMask & 8) && M > 3648 && M <= 4032) {
-      if (K == 768) launchF16Ct<3, 144, 5, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
-      else          launchF16Ct<3, 144, 5, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
-      return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
-    }
-    if ((exact1wMask & 16) && M > 5472 && M <= 6080) {
-      if (K == 768) launchF16Ct<4, 160, 4, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
-      else          launchF16Ct<4, 160, 4, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
-      return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
+    if (LF_DG_EXACT1W_132 && sms >= 128) {
+      if ((exact1wMask & 4) && M > 2816 && M <= 3168 && ((M + 143) / 144) * 6 <= sms) {
+        if (K == 768) launchF16Ct<2, 144, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+        else          launchF16Ct<2, 144, 6, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+        return; // 6x21 = 126 CTAs (L=600 OUT/DOWN on 132 SMs)
+      }
+      // L=800 (M=4000): m128*4 = 128 <= 132 falls through to ZeroYTile<2, 192, 5> below (128 CTAs, BM=128, zero SMEM epilogue).
+      if ((exact1wMask & 16) && M > 5632 && M <= 6336 && ((M + 143) / 144) * 3 <= sms) {
+        if (K == 768) launchF16Ct<4, 144, 4, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+        else          launchF16Ct<4, 144, 4, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+        return; // 3x42 = 126 CTAs (L=1200 OUT/DOWN on 132 SMs)
+      }
+    } else {
+      if ((exact1wMask & 1) && M > 896 && M <= 1008 && K == 1536) {
+        launchF16Ct<1, 112, 9, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc); return; // 12x9 = 108 CTAs (L=200 DOWN)
+      }
+      if ((exact1wMask & 2) && M > 1920 && M <= 2128) {
+        if (K == 768) launchF16Ct<2, 112, 7, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+        else          launchF16Ct<2, 112, 7, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+        return; // 6x18=108 or 6x19=114 CTAs (L=400..425 OUT/DOWN)
+      }
+      if ((exact1wMask & 4) && M > 2736 && M <= 3040) {
+        if (K == 768) launchF16Ct<2, 160, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+        else          launchF16Ct<2, 160, 6, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+        return; // 6x19 = 114 CTAs exact (L=600 OUT/DOWN)
+      }
+      if ((exact1wMask & 8) && M > 3648 && M <= 4032) {
+        if (K == 768) launchF16Ct<3, 144, 5, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+        else          launchF16Ct<3, 144, 5, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+        return; // 4x28 = 112 CTAs (L=800 OUT/DOWN)
+      }
+      if ((exact1wMask & 16) && M > 5472 && M <= 6080) {
+        if (K == 768) launchF16Ct<4, 160, 4, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, hacc);
+        else          launchF16Ct<4, 160, 4, 1, false, 1536>(x, wKMajor, out, M, 768, 1536, 1.f, hacc);
+        return; // 3x38 = 114 CTAs exact (L=1200 OUT/DOWN)
+      }
     }
   }
   static const bool out1w = true;
