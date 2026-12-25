@@ -36,6 +36,9 @@ for a in "$@"; do
     *) ports+=("$a") ;;
   esac
 done
+# (a port named twice is built once: two builds of one port at a time would share their objects)
+named=(${ports[@]+"${ports[@]}"}); ports=()
+for a in ${named[@]+"${named[@]}"}; do case " ${ports[*]-} " in *" $a "*) ;; *) ports+=("$a") ;; esac; done
 arch_list=()
 if [ -n "$archs" ]; then
   read -r -a arch_list <<< "$archs"
@@ -97,14 +100,33 @@ marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log
 echo $$ > "$marker"; trap 'rm -f "$marker"' EXIT
 : > "$log"
 pids=()
+# every file a port's sources reach through #include "...", followed header by header (a quoted include is resolved
+# beside the file that names it; one that resolves nowhere is a toolkit header and left out), one sorted path a line:
+# the stamps below hash these too, so a header another port's kernel pulls in (af3 including one of ef2/src's, say)
+# rebuilds that port without being named in the lists below by hand
+includes() {
+  local -A seen=(); local todo=() f inc p
+  for f in "$@"; do [ -f "$f" ] && todo+=("$(readlink -f "$f")"); done
+  while [ ${#todo[@]} -gt 0 ]; do
+    f="${todo[-1]}"; unset 'todo[-1]'
+    [ -z "${seen[$f]+x}" ] || continue
+    seen[$f]=1
+    while IFS= read -r inc; do
+      p="$(dirname "$f")/$inc"; [ -f "$p" ] && todo+=("$(readlink -f "$p")")
+    done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$f")
+  done
+  printf '%s\n' "${!seen[@]}" | sort
+}
 # the featurisers: ONE binary (cpp/featurise/featurise.cpp) linked as each tool's name (-ldl: zstd.h dlopens the
 # decompressor, and before glibc 2.34 - the wheel's manylinux_2_28 - dlopen is libdl's, not libc's), rebuilt when any of its
 # sources changed - g++, the host's only compiler need
-fstamp="$(cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+# (and every header those reach outside that folder: cpp/structure.h, rfd4p's cif.h)
+mapfile -t host_files < <(includes "$here"/cpp/featurise/*.cpp)
+fstamp="$(cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp ${host_files[@]+"${host_files[@]}"} | sha256sum | cut -c1-16)"
 fbin="$here/cpp/featurise/featurise"
 if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
   ( g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
-    && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
+    && : > "$fbin.stamp" && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
     || { echo "FAILED the featurisers" >> "$log"; exit 1; } ) &
   pids+=($!)
 fi
@@ -127,7 +149,8 @@ done
 rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
 # The stamp hashes every source the featuriser is made of (globbed, so a new header cannot fall outside it). A stamp
 # says the sources have not moved, not that this binary came from them: after compiling by hand, rm <binary>.stamp.
-rfstamp="$(cat "$here"/cpp/rfd4p/featurise/*.cpp "$here"/cpp/rfd4p/featurise/*.h \
+mapfile -t host_files < <(includes "$here"/cpp/rfd4p/featurise/*.cpp)
+rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "$here"/cpp/rfd4p/featurise/*.cpp "$here"/cpp/rfd4p/featurise/*.h \
   "$here"/cpp/rfd4p/featurise/*.inc \
   "$here"/cpp/rfd4p/src/assign.h "$here"/cpp/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
   "$here"/cpp/rfd4p/src/metrics_tags.h \
@@ -161,23 +184,6 @@ if [ "${ports[*]}" = featurise ]; then
 fi
 if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
-# every file a port's sources reach through #include "...", followed header by header (a quoted include is resolved
-# beside the file that names it; one that resolves nowhere is a toolkit header and left out), one sorted path a line:
-# the stamp below hashes these too, so a header another port's kernel pulls in (af3 including one of ef2/src's, say)
-# rebuilds that port without being named in the lists below by hand
-includes() {
-  local -A seen=(); local todo=() f inc p
-  for f in "$@"; do [ -f "$f" ] && todo+=("$(readlink -f "$f")"); done
-  while [ ${#todo[@]} -gt 0 ]; do
-    f="${todo[-1]}"; unset 'todo[-1]'
-    [ -z "${seen[$f]+x}" ] || continue
-    seen[$f]=1
-    while IFS= read -r inc; do
-      p="$(dirname "$f")/$inc"; [ -f "$p" ] && todo+=("$(readlink -f "$p")")
-    done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "$f")
-  done
-  printf '%s\n' "${!seen[@]}" | sort
-}
 building=(); ready=()
 for port in "${ports[@]}"; do
   case "$port" in featurise) continue ;; af3|af2) fast=--use_fast_math ;; plm|ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
@@ -210,9 +216,11 @@ for port in "${ports[@]}"; do
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
+  # (and the featuriser object the port links, by its stamp)
+  objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done

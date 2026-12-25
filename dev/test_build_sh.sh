@@ -78,6 +78,7 @@ if [ "${1:-}" = "--version" ]; then
   exit 0
 fi
 echo "NVCC_ARGS: $*" >> "$(dirname "$0")/nvcc.log"
+[ ! -e "$(dirname "$0")/slow" ] || sleep 1
 out=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
@@ -127,5 +128,19 @@ build3 --archs=90a && { echo "FAIL: an interrupted build reported success" >&2; 
 rm -f "$SB3/bin/mv"
 build3
 grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log" || { echo "FAIL: an old stamp survived beside a newer binary" >&2; exit 1; }
+
+# 6. A header the featuriser reaches outside its own folder rebuilds the object the ports link; nothing changed rebuilds nothing.
+echo '#include "../structure.h"' > "$SB3/cpp/featurise/reach.h"
+echo '#include "reach.h"' > "$SB3/cpp/featurise/standalone.cpp"; echo "// one" > "$SB3/cpp/structure.h"
+build3; before="$(cat "$SB3/cpp/featurise/standalone.o.stamp")"
+build3; [ "$(cat "$SB3/cpp/featurise/standalone.o.stamp")" = "$before" ] || { echo "FAIL: an unchanged featuriser was rebuilt" >&2; exit 1; }
+echo "// two" > "$SB3/cpp/structure.h"
+build3; [ "$(cat "$SB3/cpp/featurise/standalone.o.stamp")" != "$before" ] || { echo "FAIL: editing cpp/structure.h left the featuriser's object stale" >&2; exit 1; }
+
+# 7. A port named twice is built once (the compiler held for a second, so a second build would start before the first is done).
+touch "$SB3/bin/slow"
+echo "// changed" > "$SB3/af3/src/af3.cu"
+build3 --archs=80 af3
+[ "$(grep -c -- "-c src/af3.cu" "$SB3/bin/nvcc.log")" = 1 ] || { echo "FAIL: a port named twice was not built once" >&2; exit 1; }
 
 echo "PASS test_build_sh"
