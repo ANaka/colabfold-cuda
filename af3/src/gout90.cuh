@@ -3088,9 +3088,20 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 // where 3*w3 == 2*w2 (+0..1): -4/-10/-17/-37/-76 ms SXM 8b, -82 ms at 1400 8b GH200, byte-identical; keeps 200/261/400/522
 // unchanged). AF3_GT3=0 / 1 forces it, AF3_GT3_AB=0 the n32 quarters.
 inline bool gt3Ab() { static const bool on = !(getenv("AF3_GT3_AB") && !atoi(getenv("AF3_GT3_AB"))); return on; }
+// (#915, claude, from Fable's route census) Level 2 on 132 SMs, 8- and 16-bit: the three-warpgroup forms wherever two warpgroups
+// need three waves or more (then three always need fewer). The counts below were written before the narrow last round (gt3Narrow)
+// and left goutTrans90K at 209..384 tokens and in rounding holes above (480, 576), where it lost at every length timed; with one or
+// two waves (96..176 tokens) the three-warpgroup form loses up to 6 % at 16-bit and is mixed at 8-bit. Other SM counts and levels 0 / 1 keep the counts.
+// AF3_GT3_ALWAYS=0: the counts everywhere, =1: level 2 on any card
+inline bool gt3Always(int sms) {
+  static const int env = getenv("AF3_GT3_ALWAYS") ? atoi(getenv("AF3_GT3_ALWAYS")) : -1;
+  return env != 0 && (sms == 132 || env > 0) && lfmath::allowApprox2();
+}
+inline int gt3AlwaysMin(int sms) { return 4 * sms + 1; }   // tiles; two warpgroups take two a block and wave
 inline bool gt3Use(int tiles, int sms, bool edge = false, bool edge16 = false) {
   static const int env = getenv("AF3_GT3") ? atoi(getenv("AF3_GT3")) : -1;
   if (env >= 0) return env != 0;
+  if (gt3Always(sms) && tiles >= gt3AlwaysMin(sms)) return true;
   const int p2 = (tiles + 1) / 2, p3 = (tiles + 2) / 3;
   const int w2 = (p2 + sms - 1) / sms, w3 = (p3 + sms - 1) / sms;
   // (Gemini SXM R10 8a2 400 AF3_GT3=1: -7.9 ms trunk; ChatGPT replay: edge tiles on 132 SMs at 10 w3 <= 7 w2 = exactly 385..406)
@@ -3220,7 +3231,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   };
   static const bool haccOnF16 = !(getenv("AF3_GT_HACC") && !atoi(getenv("AF3_GT_HACC")));
   static const int gt3F16EnvAll = getenv("AF3_GT3_F16") ? atoi(getenv("AF3_GT3_F16")) : -1;
-  const int gt3F16Min = (sms > 114) ? (lfmath::allowApprox2() ? 2400 : 3000) : 4500;
+  const int gt3F16Min = gt3Always(sms) ? gt3AlwaysMin(sms) : (sms > 114) ? (lfmath::allowApprox2() ? 2400 : 3000) : 4500;
   const bool gt3F16ShortEdge = (sms > 114) && (n <= 250) && lfmath::allowApprox2();
   auto fillBase = [&](ParamsT& p, int tRow, int nTiles, bool edgePath = false) {
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
