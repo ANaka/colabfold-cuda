@@ -2,7 +2,7 @@
 // Guarded strictly by #if LF_FG2R_L2_SM12 (empty TU when 0) and device body guarded by sm_120/sm_121 so 7-arch
 // builds (sm_75,80,89,90a,100a,120,121) stay 100% clean.
 #include "fg2rl2.h"
-#if LF_FG2R_L2_SM12
+#if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
@@ -12,10 +12,11 @@
 #endif
 
 namespace fg2rl2 {
-static_assert(SMEM <= 101376 && (size_t)MINB * (SMEM + 1024) <= 101376, "fits sm_120/sm_121 99 KB max dynamic SMEM");
+static_assert(SMEM <= 101376 && (size_t)MINB * (SMEM + 1024) <= 101376, "fits sm_89/sm_12x 99 KB max dynamic SMEM");
 static_assert((size_t)WARPS * RR * 16 * 64 <= SMEM, "epilogue Os fits stages");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if (LF_FG2R_L2_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890) || \
+    (LF_FG2R_L2_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))
 #define FG2RL2_DEV 1
 #else
 #define FG2RL2_DEV 0
@@ -345,11 +346,14 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 #endif
 }
 
-bool ready() {
+bool ready(int cc) {
   cudaFuncAttributes a{}, b{}, c{};
-  if (cudaFuncGetAttributes(&a, flashGrid2RL2Sm12K<half, false>) != cudaSuccess || a.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&b, flashGrid2RL2Sm12K<half, true>) != cudaSuccess || b.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&c, flashGrid2RL2Sm12K<__nv_bfloat16, false>) != cudaSuccess || c.ptxVersion < 120) {
+  const auto okArch = [&](const cudaFuncAttributes& x) {
+    return cc == 89 ? (LF_FG2R_L2_SM89 && x.ptxVersion == 89) : (LF_FG2R_L2_SM12 && x.ptxVersion >= 120);
+  };
+  if (cudaFuncGetAttributes(&a, flashGrid2RL2Sm12K<half, false>) != cudaSuccess || !okArch(a) ||
+      cudaFuncGetAttributes(&b, flashGrid2RL2Sm12K<half, true>) != cudaSuccess || !okArch(b) ||
+      cudaFuncGetAttributes(&c, flashGrid2RL2Sm12K<__nv_bfloat16, false>) != cudaSuccess || !okArch(c)) {
     (void)cudaGetLastError();
     return false;
   }

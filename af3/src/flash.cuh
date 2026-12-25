@@ -11,14 +11,17 @@
 #include "common.cuh"
 #include <cstdint>
 #include "fg2rl2.h"
-#if LF_FG2R_L2_SM12 && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
 template <class OT, bool NOGATE = false>
 inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
                                  int n, int heads, size_t rows, float scale, const float* qBias,
                                  size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
   else {
-    if (ccOf() != 120 || rows == 0 || n <= 0 || heads <= 0 || !bias || !qkvg || !out) return false;
+    const int cc = ccOf();
+    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89)) || rows == 0 || n <= 0 || heads <= 0 || !bias || !qkvg || !out) return false;
+    // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
+    if (cc == 89 && n < 512) return false;
     const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
     if (blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
@@ -27,7 +30,7 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
     static LF_TLS int state = -1;
     if (state < 0) {
       if (capturingNow()) return false;
-      state = fg2rl2::ready() ? 1 : 0;
+      state = fg2rl2::ready(cc) ? 1 : 0;
     }
     if (!state) return false;
     if constexpr (std::is_same_v<OT, half>)
@@ -2915,7 +2918,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     // (AF3's family: the f16-accumulator form where an SM holds four of its blocks, or natively on sm_120/sm_121 - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
       if (flash2RA16()) {
-#if LF_FG2R_L2_SM12 && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         {
           const size_t W = (size_t)heads * D;
           if (flashGrid2RL2Sm12Try<half, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
@@ -3014,7 +3017,7 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
   static_assert(D == 32, "go12's attention is the 32-wide heads'");
   if constexpr (!LF_ACC16) {
     if (flash2RA16()) {
-#if LF_FG2R_L2_SM12 && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
       {
         const size_t W = (size_t)heads * D;
         if (flashGrid2RL2Sm12Try<half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
@@ -3229,7 +3232,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
       if (flash2RA16()) {
-#if LF_FG2R_L2_SM12 && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89) && defined(LF_AF3_MAIN_TU)
         if (flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                             rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
           return true;
