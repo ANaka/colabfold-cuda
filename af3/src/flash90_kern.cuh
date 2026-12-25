@@ -277,8 +277,6 @@ FL90_DEVI void fenceH16(uint32_t* d) {
   asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
                     "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]));
 }
-FL90_DEVI void fenceH2(uint32_t (&d)[2]) { asm volatile("" : "+r"(d[0]), "+r"(d[1])); }
-FL90_DEVI uint32_t expCarry2Kern(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
 // O[64 x 16, f32] += P[64 x 16 f16, registers] V[16 x 16 f16, N-major] (a 16-wide head)
 FL90_DEVI void mmaO16(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
