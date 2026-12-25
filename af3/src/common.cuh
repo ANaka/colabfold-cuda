@@ -2344,6 +2344,9 @@ inline bool fp8TriHopper() {
 // [-0.027, -0.002]; in 16-bit under the same 8-bit trunk it moved by -0.001 [-0.011, +0.009] (two seeds each), for 1.4-2.7%
 // of the fold's time on an H100. Set once a model, before its first fold (af3.cu, beside setAdaMode).
 inline bool DENOISER16 = false;
+// A model FoldBench has passed on an RTX PRO 6000 with the block-scaled FP8 denoiser and outer product (mx8diff12, opmfused12): OpenBind-0,
+// Boltz-2 and RosettaFold3. Set as DENOISER16 is
+inline bool MXFP8_MODEL = false;
 inline bool fp8Denoiser() { return fp8TriHopper() && !DENOISER16; }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
