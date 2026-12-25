@@ -3473,16 +3473,50 @@ encodeBiasCode1K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) 
     }
   }
 }
+// What of the packed 8-bit bias plane's admission (encodeAllBias8) is known before a fold's buffers exist: mode, card, shape
+inline bool diffusionBias8Static(int n) {
+  static const bool tokB8On = !(getenv("AF3_TOK_B8") && !atoi(getenv("AF3_TOK_B8")));
+  return tokB8On && DIFF_HALF && hopperKernels() && fp8TriHopper() && lfmath::allowApprox2() && tk90::tokB8Takes(n, 16);
+}
+// The row pitch, in halves, of the f16 pair-bias planes the token attention reads ([heads][n][pitch], one plane a block).
+// To 288 tokens: rows padded to 32 halves (AF3_DBIAS_SHORT, as before).
+// (fable #930) 289..1,408 tokens on Hopper, 16 heads of 48 channels (AF3, OpenBind-0: the shape whose readers were read and
+// timed; any other shape keeps 8), where the token kernels read this plane: rows padded to 64 halves = 128 B (they were padded
+// to 8 halves = 16 B). The kernels read it in boxes of 64 rows x 64 halves, one 128-B row of the box a plane row;
+// at a pitch of 1,200 B (600 tokens) or 2,000 B (1,000) seven of eight such rows start inside a 128-B line and straddle two,
+// at a multiple of 128 B none does. The plane is read once a block, 4,800 times a fold.
+// The padding columns are written +0 by every producer (pairBiasAll6K, pairmega90, pairBiasSuperK, flatToBias*) and every
+// reader masks keys >= n (chatgpt read all 22 token kernels and the D48 flash route), so no term of any sum changes: the
+// same bytes (six modes, Bench7 and off-grid lengths). H100 SXM (gemini), --approx=2 --no-fp8, diffusion of R0 S5 200 steps,
+// 64 against an explicit 8 in one binary, Latin square, n = 12: 600 -3.2 ms, 1,000 -3.1, 1,200 -3.7, 1,400 -8.8 (10..12 of 12
+// lower), 400 and 800 level, 601 (odd, 608 -> 640) and 640 (unchanged) both level. GH200: 600 -0.6 %, 1,000 -0.4..-0.5 %.
+// NOT where the readers take the packed 8-bit plane (diffusionBias8Static: --approx=2 8-bit at 385..400 and, on a card of
+// 128+ SMs, from 577 tokens): that plane's pitch is a multiple of 64 B already, and the f16 plane is read there only by the encoder. 8-bit
+// timings with the wider f16 plane were mixed (SXM 1,000 -4 ms, the other five lengths level), unexplained, so not taken.
+// Not above 1,408: untimed, and from 1,425 the wider planes cross the scratch pool's 64 MiB slot threshold (chatgpt).
+// The memory planner asks diffusionBiasBytes(), which uses this same pitch (the streamed and the mega producer's planes; a
+// caller-given whole-pair bias sets its own pitch further down, unchanged). 16-bit at the seven benchmark sizes: +4.7 / 14.1 /
+// 17.6 / 18.8 / 17.6 / 14.1 / 8.2 MiB over the 24 planes. AF3_DBIAS_LONG = 8 | 16 | 32 | 64 sets the alignment for every
+// mode at 289..1,408 (8 = the old pitch).
+inline int diffusionBiasStride(int n, int heads, int C) {
+  static const int dbShort = getenv("AF3_DBIAS_SHORT") ? atoi(getenv("AF3_DBIAS_SHORT")) : 32;
+  static const int dbLong = getenv("AF3_DBIAS_LONG") ? atoi(getenv("AF3_DBIAS_LONG")) : 0;      // 0: the rule
+  static const bool hop = hopperKernels();
+  const auto ok = [](int a) { return a == 16 || a == 32 || a == 64; };
+  int a = 8;
+  if (n <= 288) a = ok(dbShort) ? dbShort : 8;
+  else if (hop && n <= 1408 && heads == 16 && C == 768) a = dbLong == 0 ? (diffusionBias8Static(n) ? 8 : 64) : ok(dbLong) ? dbLong : 8;
+  return (n + a - 1) / a * a;
+}
 inline void encodeAllBias8(TransformerCache& tc, int n) {
   tc.bias8.clear(); tc.stride8 = 0;
-  static const bool tokB8On = !(getenv("AF3_TOK_B8") && !atoi(getenv("AF3_TOK_B8")));
   size_t held8 = 0;
   for (auto& [k, v] : SCRATCH) if (!k.compare(0, 6, "dt.b8.")) held8 += v.second;
-  const bool eligible = tokB8On && DIFF_HALF && hopperKernels() && fp8TriHopper() && lfmath::allowApprox2()
+  const bool eligible = diffusionBias8Static(n)
                         && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
                         && sh::DLO < 0 && tc.nblocks == 24 && tc.heads == 16 && !tc.oneBlock && tc.pn16 == nullptr
                         && (int)tc.biasHalf.size() == 24 && tc.biasHalf[0] != nullptr
-                        && (tc.stride & 7) == 0 && tk90::tokB8Takes(n, tc.heads);
+                        && (tc.stride & 7) == 0;
   const int stride8 = (tc.stride + 63) & ~63;
   if (!eligible || stride8 > 1536) {
     if (held8 > 0) releaseScratch({ "dt.b8." });
@@ -3569,9 +3603,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
-  const int dbShort = getenv("AF3_DBIAS_SHORT") ? atoi(getenv("AF3_DBIAS_SHORT")) : 32;
-  const int dbAlign = (dbShort >= 16 && n <= 288 && (dbShort == 16 || dbShort == 32 || dbShort == 64)) ? dbShort : 8;
-  tc.stride = (n + dbAlign - 1) / dbAlign * dbAlign;
+  tc.stride = diffusionBiasStride(n, heads, C);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
   tc.bias8.clear(); tc.stride8 = 0;
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
@@ -5502,12 +5534,13 @@ inline size_t diffusionPrepBytes(size_t pairs) {
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock");
   return pairs * (Cz * 2 + Cp * 4 + perSuper * heads * 2);
 }
-// every block's pair logits held whole (what diff.biasesHeld asks): bf16, `heads` per block, rows padded to 8
+// every block's pair logits held whole (what diff.biasesHeld asks): bf16, `heads` per block, rows at diffusionBiasStride's pitch
 inline size_t diffusionBiasBytes(size_t n) {
   const std::string T = "diffusion.transformer";
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock"), nSB = 0;
   while (hasW(T + ".superBlocks." + std::to_string(nSB) + ".pairLogitsProjection")) ++nSB;
-  return nSB * perSuper * heads * n * ((n + 7) / 8 * 8) * 2;
+  const int pitch = diffusionBiasStride((int)n, (int)heads, (int)M.meta(T + ".channels"));      // (#930: the pitch the planes will have)
+  return nSB * perSuper * heads * n * (size_t)pitch * 2;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
