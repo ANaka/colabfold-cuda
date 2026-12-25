@@ -328,6 +328,65 @@ __global__ void tmInterfaceK(const float* logits, float* out, size_t rows, size_
   for (int k = 0; k < bins; ++k) { const double e = exp((double)l[k] - mx); total += e; w += e * t[k]; }
   out[r] = (float)(w / total);
 }
+// paeK + tmInterfaceK in one pass over the logits (one max and one 64-bin exp per pair), preserving separate
+// double global weights and float interface tables so both outputs stay bit-identical to the separate kernels.
+__global__ void paeInterfaceK(const float* __restrict__ logits, float* __restrict__ pae, float* __restrict__ tm,
+                              float* __restrict__ tmI, size_t P, size_t r0, int T, int bins, double width, double d0,
+                              const int* __restrict__ chainOf, int nc, const float* __restrict__ tables) {
+  __shared__ double shCentre[64], shDenom[64];
+  if (bins <= 64 && threadIdx.x < bins) {
+    int b = threadIdx.x;
+    double centre = width * (b + 0.5), r = centre / d0;
+    shCentre[b] = centre;
+    shDenom[b] = 1.0 / (1.0 + r * r);
+  }
+  __syncthreads();
+  size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (ij >= P) return;
+  const size_t p = r0 + ij;
+  const int ca = chainOf[p / T], cb = chainOf[p % T];
+  const float* itab = (ca >= 0 && cb >= 0) ? tables + ((size_t)ca * nc + cb) * bins : nullptr;
+  const float* lg = logits + ij * bins;
+  if (bins == 64 && ((uintptr_t)lg & 15) == 0 && (!itab || ((uintptr_t)itab & 15) == 0)) {
+    const float4* lg4 = reinterpret_cast<const float4*>(lg);
+    const float4* it4 = reinterpret_cast<const float4*>(itab);
+    float mx = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      float4 q = __ldg(lg4 + k);
+      mx = fmaxf(mx, fmaxf(fmaxf(q.x, q.y), fmaxf(q.z, q.w)));
+    }
+    double tot = 0, mean = 0, t = 0, ti = 0;
+    for (int k = 0; k < 16; ++k) {
+      float4 q = __ldg(lg4 + k);
+      int b0 = k * 4;
+      double w0 = exp((double)q.x - mx); tot += w0; mean += w0 * shCentre[b0 + 0]; t += w0 * shDenom[b0 + 0];
+      double w1 = exp((double)q.y - mx); tot += w1; mean += w1 * shCentre[b0 + 1]; t += w1 * shDenom[b0 + 1];
+      double w2 = exp((double)q.z - mx); tot += w2; mean += w2 * shCentre[b0 + 2]; t += w2 * shDenom[b0 + 2];
+      double w3 = exp((double)q.w - mx); tot += w3; mean += w3 * shCentre[b0 + 3]; t += w3 * shDenom[b0 + 3];
+      if (it4) {
+        float4 tq = __ldg(it4 + k);
+        ti += w0 * tq.x;
+        ti += w1 * tq.y;
+        ti += w2 * tq.z;
+        ti += w3 * tq.w;
+      }
+    }
+    pae[ij] = (float)(mean / tot); tm[ij] = (float)(t / tot);
+    tmI[ij] = it4 ? (float)(ti / tot) : 0.f;
+    return;
+  }
+  float mx = -INFINITY;
+  for (int b = 0; b < bins; ++b) mx = fmaxf(mx, lg[b]);
+  double tot = 0, mean = 0, t = 0, ti = 0;
+  for (int b = 0; b < bins; ++b) {
+    double w = exp((double)lg[b] - mx), centre = width * (b + 0.5), r = centre / d0;
+    tot += w; mean += w * centre; t += w / (1 + r * r);
+    if (itab) ti += w * itab[b];
+  }
+  pae[ij] = (float)(mean / tot); tm[ij] = (float)(t / tot);
+  tmI[ij] = itab ? (float)(ti / tot) : 0.f;
+}
 // the interface term's device inputs for these tokens' chains: the dense chain index of each and the tables
 struct InterfaceTm { ptm::Layout L; int* chainOf = nullptr; float* tables = nullptr; };
 inline InterfaceTm interfaceTm(const std::vector<int>& asym, int bins, double width) {
@@ -378,6 +437,9 @@ inline std::vector<float> pairChainsIptm(const ptm::Layout& L, const double* row
 #endif
 #ifndef LF_EF2_STREAM_PAE
 #define LF_EF2_STREAM_PAE 1        // (build.sh ef2 --define=LF_EF2_STREAM_PAE=0: materialise full [T, T, 64] PAE logits)
+#endif
+#ifndef LF_EF2_FUSE_PAE_TM
+#define LF_EF2_FUSE_PAE_TM 1       // (build.sh ef2 --define=LF_EF2_FUSE_PAE_TM=0: separate paeK + tmInterfaceK)
 #endif
 struct SharedConfPair {
   float* pair = nullptr; bool built = false;
@@ -432,9 +494,13 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   bool paeDone = false;
   auto reducePaeChunk = [&](const float* paeChunk, float* tmChunk, float* tmIChunk, int i0, int b) {
     const size_t p0 = (size_t)i0 * T, n = (size_t)b * T;
-    paeK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, paeD + p0, tmChunk, n, pb, width, d0);
+    if (LF_EF2_FUSE_PAE_TM) {
+      paeInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, paeD + p0, tmChunk, tmIChunk, n, p0, T, pb, width, d0, it.chainOf, nc, it.tables);
+    } else {
+      paeK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, paeD + p0, tmChunk, n, pb, width, d0);
+      tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, tmIChunk, n, p0, T, pb, it.chainOf, nc, it.tables);
+    }
     tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmChunk, Idev("asym_id"), rowsD, T, i0);
-    tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeChunk, tmIChunk, n, p0, T, pb, it.chainOf, nc, it.tables);
     if (dRowsGlobal) tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmChunk, it.chainOf, dRowsGlobal, T, nc, i0);
     tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmIChunk, it.chainOf, dRows, T, nc, i0);
   };
@@ -688,10 +754,14 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     paeD = scratch<float>("cf.paeOut", P);
     float* tmD = scratch<float>("cf.tm", P);
     rowsD = scratch<double>("cf.tmRows", (size_t)2 * T);
-    paeK<<<blocks(P), 256, 0, STREAM>>>(paeL, paeD, tmD, P, pb, width, d0);
-    tmRowsK<<<T, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T);
     float* tmI = scratch<float>("cf.tmInterface", P);
-    tmInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, tmI, P, 0, T, pb, it.chainOf, nc, it.tables);
+    if (LF_EF2_FUSE_PAE_TM) {
+      paeInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, paeD, tmD, tmI, P, 0, T, pb, width, d0, it.chainOf, nc, it.tables);
+    } else {
+      paeK<<<blocks(P), 256, 0, STREAM>>>(paeL, paeD, tmD, P, pb, width, d0);
+      tmInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, tmI, P, 0, T, pb, it.chainOf, nc, it.tables);
+    }
+    tmRowsK<<<T, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T);
     dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
     if (pairScores) {
       tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmD, it.chainOf, dRows, T, nc, 0);

@@ -555,9 +555,13 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
         layerNorm(zc, xn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
         gemm(xn, F("confidence/pae"), paeL, n, C, pb);
       } else gemm(zc, F("confidence/pae"), paeL, n, C, pb);
-      paeK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, n, pb, width, d0);
+      if (LF_EF2_FUSE_PAE_TM) {
+        paeInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, tmI, n, (size_t)i0 * T, T, pb, width, d0, dChainOf, nc, itm.tables);
+      } else {
+        paeK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, n, pb, width, d0);
+        tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, tmI, n, (size_t)i0 * T, T, pb, dChainOf, nc, itm.tables);
+      }
       tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T, i0);
-      tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, tmI, n, (size_t)i0 * T, T, pb, dChainOf, nc, itm.tables);
       if (globalS) tmChainRowsK<<<b, 256, nc * sizeof(double), STREAM>>>(tmD, dChainOf, (double*)globalS->local, T, nc, i0);
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
       CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
