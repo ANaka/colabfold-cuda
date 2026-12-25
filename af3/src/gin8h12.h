@@ -5,7 +5,10 @@
 #ifndef LF_GRIDIN8H_SM12
 #define LF_GRIDIN8H_SM12 1
 #endif
-#if LF_GRIDIN8H_SM12
+#ifndef LF_GRIDIN8H_SM89
+#define LF_GRIDIN8H_SM89 0
+#endif
+#if LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89
 #include <cstdint>
 #include <cstddef>
 #include <cuda_runtime.h>
@@ -15,7 +18,7 @@ constexpr size_t SMEM = 49152;          // two 16 KB weight stages and a warp's 
 constexpr float XN_SCALE_H = 1.f;       // (= f8k::XN_SCALE_H, pairTransition8hK's: the LayerNorm'd rows e4m3 as they are)
 // both forms' code is in the binary for this card (sm_120 / sm_121 SASS, not an older architecture's PTX the driver runs, its
 // body compiled out) and their shared memory raised - asked once, eagerly
-bool ready();
+bool ready(int cc);
 // Wq f16 [128 k][512 n] -> W8 e4m3 [384 n][128 k] (q, k and v, K-contiguous), quarter q at 2^kq[q]
 void quantize(const half* Wq, uint8_t* W8, const int kq[3], cudaStream_t stream);
 // gridInK's contract in AF3's form (128 channels, 512 columns, no gate bias, k and v e4m3 into kv8; vt8: v there instead, transposed - gridInK's VT16, whole grid rows), rows

@@ -23,7 +23,7 @@
 // lie over stage 1 and Ys until every warp holds its fragments. No f16 sum can overflow (gin8h12host.cuh bounds them below
 // 16,384); the test stays.
 #include "gin8h12.h"
-#if LF_GRIDIN8H_SM12
+#if LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cmath>
@@ -31,7 +31,8 @@
 #include "pair16.h"
 
 namespace gin8h12 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if (LF_GRIDIN8H_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) || \
+    (LF_GRIDIN8H_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208)
 #define GIN8H12_DEVICE 1
 __device__ __forceinline__ void cp16(uint32_t dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
@@ -412,10 +413,12 @@ __global__ void gin8hQuantK(const half* __restrict__ Wq, uint8_t* __restrict__ W
 #endif
 }
 
-bool ready() {
-  const auto one = [](auto k) {
+bool ready(int cc) {
+  const auto one = [cc](auto k) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, k) == cudaSuccess && a.ptxVersion >= 120 &&
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    const bool okArch = cc == 89 ? (LF_GRIDIN8H_SM89 && ((__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208) && a.ptxVersion == 89) : (LF_GRIDIN8H_SM12 && a.ptxVersion >= 120);
+    if (okArch &&
         cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess) return true;
     (void)cudaGetLastError();
     return false;
