@@ -9762,7 +9762,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     const bool s16L2Mid = D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8 && approxExpAllowed() && sms >= 132 && n >= 960 && n <= 1280;
     const CUtensorMapL2promotion qL2pGlob = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (s16L2Off ? 0 : (s16L2Mid ? 2 : 3)));
     const CUtensorMapL2promotion bL2pGlob = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv
-        : ((D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8 && n > 1024) ? 0 : (s16L2Mid ? 2 : 3)));
+        : ((D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8) ? (n > 1024 ? 0 : 2) : 3));
     p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 },
                    D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B, qL2pGlob);
     p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
@@ -9917,7 +9917,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           static const int b32L2pEnv = getenv("AF3_BLK32K_L2P") ? atoi(getenv("AF3_BLK32K_L2P")) : 0;
           const bool useRh = useBlk32k ? (b32RhEnv >= 0 ? (b32RhEnv != 0) : blk32kRhAuto(n))
                                        : ((s16RhEnv >= 0) ? (s16RhEnv != 0) : (use4x3_16 || n <= 1280));
-          const int s16L2p = (s16L2pEnv >= 0) ? s16L2pEnv : ((approxExpAllowed() && sms >= 132 && n > 1344) ? 0 : (s16L2Mid ? 2 : (useRh ? 3 : 1)));
+          const int s16L2p = (s16L2pEnv >= 0) ? s16L2pEnv : ((approxExpAllowed() && sms >= 132 && n > 1344) ? 0 : (s16L2Mid ? 2 : (useRh ? 2 : 1)));
           const CUtensorMapL2promotion l2p = l2pEnum(useBlk32k ? b32L2pEnv : s16L2p);
           if (use4x2) p.items = ((qt1 + 1) / 2) * rg4 * heads;
           else if (useQq) p.items = (qt1 / 2) * rg2 * heads;
