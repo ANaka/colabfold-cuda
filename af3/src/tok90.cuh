@@ -459,6 +459,10 @@ FL90_DEVI void tokUpdatePeaks(const __half2& x0, const __half2& x1, __half2& pea
   }
 }
 #endif
+// tiles of the token attention's k, v, gate and bias promoted into L2 128 bytes at a time up to 832 tokens (3: 256)
+#ifndef LF_TOK_L2P
+#define LF_TOK_L2P 2
+#endif
 inline CUtensorMapL2promotion tokL2pEnum(int v) {
   return (v <= 0) ? CU_TENSOR_MAP_L2_PROMOTION_NONE
        : (v == 1) ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B
@@ -476,12 +480,12 @@ inline CUtensorMap tokMap3(CUtensorMapDataType t, const void* ptr, std::array<ui
   return m;
 }
 inline CUtensorMapL2promotion tokKvL2p(int n) {
-  static const int v = -1; // -1=auto (n>832 ? NONE : 256B)
-  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : 3));
+  static const int v = -1; // -1: none past 832 tokens, else LF_TOK_L2P
+  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : LF_TOK_L2P));
 }
 inline CUtensorMapL2promotion tokBL2p(int n) {
-  static const int v = -1; // -1=auto (n>832 ? NONE : 256B)
-  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : 3));
+  static const int v = -1; // -1: none past 832 tokens, else LF_TOK_L2P
+  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : LF_TOK_L2P));
 }
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
