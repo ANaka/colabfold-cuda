@@ -2716,8 +2716,9 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 // 2.04 / 14.65 ms; 2 warps two tiles 3 rows 2.24 / 14.20, 4 warps 2 rows 2.18 / 15.74, 8 warps 2.33 / 19.44, 6 rows
 // 7.62 / 67.6 - every geometry byte-identical. Kept)
 // flash8's block as two warps of two tiles: 1 on Ada, 2 on GeForce Blackwell, 3 both, 0 neither (the bytes are the same).
-// (An L40S keeps two of two: four of one is -0.4 to +0.3% at 400 and 600 tokens, +0.7 to +1.9% from 800.) An RTX 4500 Ada's 60 SMs want four warps of one tile at 800 tokens (trunk -2.8%) and not at 1,200
-// (+0.7%), so Ada cards of up to 70 SMs take that below 1,000 (QWEN3).
+// (An L40S keeps two of two: four of one is -0.4 to +0.3% at 400 and 600 tokens, +0.7 to +1.9% from 800.) An RTX 4500 Ada's 60 SMs want four warps
+// of one tile at 800 and 1,000 tokens (trunk -2.8 and -2.0%) and not at 1,200 (+0.7%), so Ada cards of up to 70 SMs take that below
+// 1,024, where the form without SPEC ends (QWEN3; the cutoff KITE's).
 // With --approx on one GPU Ada runs flash8hSm12K instead, itself two warps of two tiles, and this is not asked (MAIZE)
 #ifndef LF_FLASH8_2X2
 #define LF_FLASH8_2X2 1
@@ -2819,7 +2820,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
   };
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  if ((LF_FLASH8_2X2 & 1 && ccOf() == 89 && (sms > 70 || n >= 1000)) || (LF_FLASH8_2X2 & 2 && (ccOf() == 120 || ccOf() == 121))) go(std::integral_constant<int, 2>{});
+  if ((LF_FLASH8_2X2 & 1 && ccOf() == 89 && (sms > 70 || n >= 1024)) || (LF_FLASH8_2X2 & 2 && (ccOf() == 120 || ccOf() == 121))) go(std::integral_constant<int, 2>{});
   else go(std::integral_constant<int, 4>{});
 }
 #include "flash90.cuh"
