@@ -2537,13 +2537,55 @@ addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, siz
   v.x += o.x; v.y += o.y; v.z += o.z; v.w += o.w;
   pairSt4<PT>(pair, idx4 * 4, v);
 }
+#ifndef LF_VEC_GATE_BIAS
+#define LF_VEC_GATE_BIAS 1
+#endif
 template <class T>
-__global__ void addGateBiasK(T* qkvg, const float* bias, size_t rows, int Wd) {
+__global__ void addGateBiasK(T* __restrict__ qkvg, const float* __restrict__ bias, size_t rows, int Wd) {
+#if LF_VEC_GATE_BIAS
+  if constexpr (std::is_same_v<T, half> || std::is_same_v<T, float>) {
+    if ((Wd & 3) == 0 && (((uintptr_t)qkvg | (uintptr_t)bias) & 15) == 0) {
+      const unsigned w4 = (unsigned)(Wd >> 2);
+      const size_t n4 = rows * (size_t)w4;
+      const size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+      if (t4 >= n4) return;
+      const size_t r = (n4 <= UINT32_MAX) ? (size_t)((unsigned)t4 / w4) : (t4 / w4);
+      const int c = (int)(t4 - r * (size_t)w4) << 2;
+      const float4 b = __ldg(reinterpret_cast<const float4*>(bias + c));
+      T* gp = qkvg + r * ((size_t)Wd * 4) + (size_t)Wd * 3 + c;
+      if constexpr (std::is_same_v<T, half>) {
+        uint2 v = *reinterpret_cast<const uint2*>(gp);
+        half2* h = reinterpret_cast<half2*>(&v);
+        float2 a0 = __half22float2(h[0]), a1 = __half22float2(h[1]);
+        h[0] = __floats2half2_rn(a0.x + b.x, a0.y + b.y);
+        h[1] = __floats2half2_rn(a1.x + b.z, a1.y + b.w);
+        *reinterpret_cast<uint2*>(gp) = v;
+      } else {
+        float4 v = *reinterpret_cast<const float4*>(gp);
+        v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
+        *reinterpret_cast<float4*>(gp) = v;
+      }
+      return;
+    }
+  }
+#endif
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * Wd) return;
-  size_t r = t / Wd; int c = (int)(t % Wd);
-  T& g = qkvg[r * 4 * Wd + 3 * Wd + c];
+  if (t >= rows * (size_t)Wd) return;
+  size_t r = t / (size_t)Wd; int c = (int)(t % (size_t)Wd);
+  T& g = qkvg[r * ((size_t)Wd * 4) + (size_t)Wd * 3 + c];
   g = fromF<T>(toF(g) + bias[c]);
+}
+template <class T>
+inline void launchAddGateBias(T* qkvg, const float* bias, size_t rows, int Wd) {
+  if (!rows || Wd <= 0) return;
+#if LF_VEC_GATE_BIAS
+  const bool vec = (std::is_same_v<T, half> || std::is_same_v<T, float>) &&
+                   (Wd & 3) == 0 && (((uintptr_t)qkvg | (uintptr_t)bias) & 15) == 0;
+  const size_t n = vec ? (rows * (size_t)(Wd >> 2)) : (rows * (size_t)Wd);
+#else
+  const size_t n = rows * (size_t)Wd;
+#endif
+  addGateBiasK<T><<<blocks(n), 256, 0, STREAM>>>(qkvg, bias, rows, Wd);
 }
 
 // The unfused grid attention's LayerNorm and its pair-bias projection in one pass: the pair normed as
@@ -3360,7 +3402,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (first) layBias();
             return 0; });
       } else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
-      if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
+      if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
     }
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
