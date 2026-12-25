@@ -78,6 +78,14 @@ Compare `cf-af3-dispatch` in the control and trial directories. Inspect the JSON
 confirm your input actually uses the rebuilt kernels. Add `--gold` to both builds if GNU gold
 is available. A successful link checks the build only. Compare outputs and warm timings separately.
 
+Use a private object cache with a fixed toolchain and system headers.
+When `CPATH`, `CPLUS_INCLUDE_PATH` or `C_INCLUDE_PATH` is set, cache hits also
+run `nvcc -M` to check for headers newly present earlier in the search path.
+This costs a preprocessing pass. Per-unit compile times exclude cache lookups.
+For changes to the toolkit or include tree
+that can affect preprocessing without changing the set of dependency paths, start
+with an empty object cache or omit `--object-cache`.
+
 For other launchers, see `warp-quick.py --help` and preview the selection with `--list`.
 In the `tin` dispatcher, `--focus` adds to the set selected by body edits. To isolate one
 existing specialization in a diagnostic build, combine `--new-only` with its exact `--focus`

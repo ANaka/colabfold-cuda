@@ -129,6 +129,47 @@ def check_token_epilogues():
     print("Token epilogue checks passed")
 
 
+def check_header_order(tmp):
+    """A new higher-priority header leaves the previous dependency byte-identical."""
+    quick = here / "warp-quick.py"
+    if not quick.is_file():
+        return
+    import os
+    from unittest.mock import patch
+
+    q = runpy.run_path(str(quick))
+    a, b = tmp / "include-first", tmp / "include-second"
+    a.mkdir()
+    b.mkdir()
+    src = tmp / "sample.cu"
+    src.write_text('#include <tile_value.h>\nextern "C" __global__ void tile(int *p) { *p = value; }\n')
+    early, late = a / "tile_value.h", b / "tile_value.h"
+
+    def check(hit):
+        bank = q["ObjectBank"](tmp / "objects")
+        try:
+            _, used = bank.compile(tc, src, tmp / "sample.o", tmp / "sample.log", ("-Xptxas=-v",))
+        finally:
+            bank.close()
+        if used != hit:
+            raise RuntimeError(f"Expected cache hit={hit} with first header present={early.exists()}")
+
+    with patch.dict(os.environ, CPATH=os.pathsep.join((str(a), str(b)))):
+        tc = q["Toolchain"].detect()
+        late.write_text("constexpr int value = 1;\n")
+        check(False)
+        check(True)
+        late.write_text("constexpr int value = 2;\n")
+        check(False)
+        check(True)
+        early.write_text("constexpr int value = 3;\n")
+        check(False)
+        check(True)
+        early.unlink()
+        check(False)
+        check(True)
+
+
 def check_registration_tail(base, tmp):
     """Truncate a private copy around a device-global kernel and compare the assignments."""
     v = runpy.run_path(str(script))
@@ -186,6 +227,7 @@ def test():
     check_quick_helpers()
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
+        check_header_order(tmp.resolve())
         src = tmp / "input"
         p = src / "af3/src"
         for name in ("af3/src", "cpp/featurise", "ef2/src", "af2/src", "plm"):
