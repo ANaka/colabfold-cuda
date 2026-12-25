@@ -3065,12 +3065,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool wide8 = std::is_same_v<T, half> && !gFused && !i8In && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
                      !FLASH_QHI && wideE8Attn(n, C);
   // (wide8: k and v in e4m3 and v again transposed, and the output projection's own rows)
-  const bool directOut = std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES &&
-                         !flashRegStaged() && !FLASH_QHI && (D == 32 || (D == 64 && n >= 16) || (D == 16 && n >= 32));
+  const size_t minDirectRows = (std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES)
+    ? flashGrid2RDirectMinRows(n, heads, D) : SIZE_MAX;
+  const bool directOut = (size_t)n >= minDirectRows;
   const bool needAct = (streamNorm && !gFused && !i8In) || (tr && !streamNorm && !normTransposed && !gFused && !i8In);
-  const size_t perRow = (LF_GRID_DIRECT && directOut)
-    ? (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0))
-    : (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
+  const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
+  const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
+  const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
+  // (a tail chunk below minDirectRows falls back from flashGrid2RDirect to grid.out16 while the prior chunk's larger
+  // qkvg/gathered buffers stay in scratch; reserve that worst-case tail out16 buffer up front)
+  const size_t tailOutReserve = (LF_GRID_DIRECT && directOut && minDirectRows > 1)
+    ? (minDirectRows - 1) * (size_t)n * C * sizeof(T) : 0;
   // (the joined pair of attentions writes both halves of one gathered tensor, so it wants every row in one chunk: under the
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
@@ -3089,8 +3094,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (when streamNorm is set, stay chunked so grid.qkvg/o fit beside the pair)
   if (i8In && !streamNorm) maxR = n;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
+  const size_t baseSpare = spareKept(cardBytes(), 16);
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
-  else R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+  else {
+    R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve)));
+    // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
+    if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
+      const size_t perRowFb = perRowDirect + (size_t)n * C * sizeof(T);
+      R = std::min<size_t>(R, std::max<size_t>(1, leverRows("grid.rows", perRowFb, maxR, baseSpare)));
+    }
+  }
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
