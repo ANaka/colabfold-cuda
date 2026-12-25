@@ -3029,6 +3029,7 @@ inline int tgQkv8Env() {
   static const int v = getenv("AF3_TG_QKV8") ? atoi(getenv("AF3_TG_QKV8")) : 1;
   return v;
 }
+inline bool tgEdge3Env() { static const bool v = !(getenv("AF3_TG_EDGE3") && !atoi(getenv("AF3_TG_EDGE3"))); return v; }
 inline int tgQkv8_3wgEnv() {
   static const int v = getenv("AF3_TG_QKV8_3WG") ? atoi(getenv("AF3_TG_QKV8_3WG")) : 1;
   return v;
@@ -3306,6 +3307,19 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
     };
     if (p.qPk ? goNE16(std::true_type{}) : goNE16(std::false_type{})) return;
   }
+  // (claude #938, AF3_TG_NE3=1 opt-in, default 0: whole-tile lengths without the packed K / V^T boxes, 384 and below,
+  // take the half accumulators and the third warpgroup of the other level-2 forms; held off by default pending accuracy gate)
+  if constexpr (K8 && Q8 && LM == 3 && E8) {
+    static const bool ne3 = (getenv("AF3_TG_NE3") && atoi(getenv("AF3_TG_NE3")));
+    if (ne3 && tgH == 1 && p.L <= 512) {
+      using L3 = LayTG_<3, true>;
+      static LF_TLS bool attrN3 = false;
+      if (!attrN3) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 3>), (size_t)L3::SMEM, "tout90::toutGin90KNE_H3"); attrN3 = true; }
+      const unsigned g3 = (unsigned)std::min((p.tiles + 2) / 3, sms);
+      trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, false, true, 3>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
+      return;
+    }
+  }
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE"); attr = true; }
   trunkPdlLaunch<1>(toutGin90K<K8, Q8, LM, E8, true>, dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
@@ -3516,7 +3530,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const int qkv8Env = tgQkv8Env();
   bool qkv8On = false;
   if (wQkvFold && wBFold && e8 && lm == 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && tgH > 0 && (!ne || spOkG) &&
-      ((qkv8Env == 1 && lfmath::allowApprox2() && L >= 512) || qkv8Env >= 2)) {
+      ((qkv8Env == 1 && lfmath::allowApprox2() && L >= fl90::qkv8MinL()) || qkv8Env >= 2)) {
     const QkvS8W qs8 = qkvS8Weight(wQkvFold, wBFold);
     if (qs8.wQkv && qs8.wB && qs8.dSc) {
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qs8.wQkv, { (uint64_t)C, 384, 1 },
@@ -3565,6 +3579,13 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
         if (!attrE8Q2) { smemAttrNamed((toutGin90K<true, true, 3, true, false, 3, false, true, 2, 0>), (size_t)L2Q::SMEM, "tout90::toutGin90K8_H2Q8"); attrE8Q2 = true; }
         trunkPdlLaunch<1>((toutGin90K<true, true, 3, true, false, 3, false, true, 2, 0>), dim3(grid), dim3(L2Q::NTHR), (size_t)L2Q::SMEM, p);
       }
+    } else if (e8 && lm == 3 && tgH == 1 && L <= 512 && tgEdge3Env()) {
+      // (claude #938: the edge-tile form with a third warpgroup, same arithmetic. AF3_TG_EDGE3=0: two)
+      using L3 = LayTG_<3, true>;
+      static LF_TLS bool attrE8H3 = false;
+      if (!attrE8H3) { smemAttrNamed((toutGin90K<true, true, 3, true, false, 0, false, true, 3>), (size_t)L3::SMEM, "tout90::toutGin90K8_H3"); attrE8H3 = true; }
+      const unsigned g3 = (unsigned)std::min((p.tiles + 2) / 3, sms);
+      trunkPdlLaunch<1>((toutGin90K<true, true, 3, true, false, 0, false, true, 3>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
     } else if (e8 && lm == 3 && tgH > 0) {
       static LF_TLS bool attrE8H2 = false;
       if (!attrE8H2) { smemAttrNamed((toutGin90K<true, true, 3, true, false, 0, false, true, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90K8_H2"); attrE8H2 = true; }

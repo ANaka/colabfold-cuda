@@ -42,10 +42,13 @@ namespace tc8 {
 // (fable) tc5a::map3 with the L2 promotion given: 0 none, 1 64 B, 2 128 B, else 256 B (tc5a::map3's own)
 inline CUtensorMap map3p(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
                          std::array<uint32_t, 3> box, CUtensorMapSwizzle sw, int l2p) {
-  if (l2p < 0 || l2p >= 3) return tc5a::map3(t, p, dims, strides, box, sw);
+  // (l2p: 0 none | 1 64 B | 2 128 B | 3 256 B, each asked for by name; negative = tc5a::map3's own setting. 3 used to fall
+  // through to tc5a::map3, which meant 256 B until #932 made that 128 B: 2 and 3 were then the same maps)
+  if (l2p < 0) return tc5a::map3(t, p, dims, strides, box, sw);
   CUtensorMap m;
   const cuuint32_t es[3] = { 1, 1, 1 };
-  const CUtensorMapL2promotion pro = l2p == 0 ? CU_TENSOR_MAP_L2_PROMOTION_NONE : l2p == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+  const CUtensorMapL2promotion pro = l2p == 0 ? CU_TENSOR_MAP_L2_PROMOTION_NONE : l2p == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B
+                                   : l2p == 2 ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
   CUresult r = tc5a::encoder()(&m, t, 3, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
                                sw, pro, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (r != CUDA_SUCCESS) { fprintf(stderr, "tc8 map3p: cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
@@ -622,7 +625,8 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
   const std::array<uint64_t, 2> str = { (uint64_t)np, (uint64_t)cs };
   // (fable) contractK's five tensor maps without L2 promotion (tc5a::map3 asks for 256 B): the same bytes, trunk -0.28 ms at 200
   // tokens 8-bit --approx (8 of 10 rounds), -0.32 ms plain (6 of 6) on a GH200; on an H100 SXM the same switch on these planes
-  // was -0.40 ms of kernel time. contract544NK's maps, where it measured flat, stay at 256 B. AF3_TC8_L2P=3: 256 B here too.
+  // was -0.40 ms of kernel time. contract544NK's maps, where it measured flat, stay with tc5a::map3 (256 B then, 128 B since
+  // #932). AF3_TC8_L2P = 1 | 2 | 3: 64 | 128 | 256 B here (128 B at 200 on the SXM, 12-25: level, -0.08 +- 0.10 ms).
   static const int l2p = getenv("AF3_TC8_L2P") ? atoi(getenv("AF3_TC8_L2P")) : 0;
   pr.ma = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2p);
   pr.ma2 = map3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, str, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, l2p);
@@ -854,7 +858,14 @@ inline bool contract400_1ctaLaunch(int np, size_t cs, int C, float alpha, const 
   if (warmOnly) return true;
   const int rows = (L > 320 && L < np) ? L : np;
   const int pdc = std::min(400, (rows + 15) / 16 * 16);
-  static const int l2p = getenv("AF3_TC8_400_L2P") ? atoi(getenv("AF3_TC8_400_L2P")) : 0;
+  // (fable #939) The L2 promotion of this kernel's maps (128-B and 32-B boxes): 128 B, where it was none. The kernel serves
+  // up to 400 live rows, np up to 416; one block owns one channel and reads that channel's two operand planes from end to
+  // end. A promotion setting is a cache-fill granularity and cannot change a result: the same bytes.
+  // H100 SXM (gemini), 400 tokens 8-bit level 2 on C269 + #933, trunk of R10 S1, six balanced orders against the mean of unset
+  // and a dead arm: -0.93 +- 0.20 ms and -1.23 +- 0.19 ms (-0.26 / -0.35 %, 6 of 6 each) in the two arms that both asked for
+  // 128 B on that build (=2, and =3 through tc5a::map3 after #932). 256 B by name (=3 from here on) is untimed.
+  // AF3_TC8_400_L2P = 0 none (before) | 1 64 B | 2 128 B | 3 256 B.
+  static const int l2p = getenv("AF3_TC8_400_L2P") ? atoi(getenv("AF3_TC8_400_L2P")) : 2;
   const std::array<uint64_t, 3> dimsAB = { (uint64_t)np, (uint64_t)rows, (uint64_t)C };
   const std::array<uint64_t, 2> strAB  = { (uint64_t)np, (uint64_t)cs };
   Params400_1 pr{};

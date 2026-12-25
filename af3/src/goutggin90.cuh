@@ -2169,7 +2169,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const int ggQkv8Env = getenv("AF3_GG_QKV8") ? atoi(getenv("AF3_GG_QKV8")) : 1;
   auto armGgQkv8 = [&](ParamsGG& p) -> bool {
     if (!wqFoldPtr || !wbFoldPtr) return false;
-    if (!((ggQkv8Env == 1 && lfmath::allowApprox2() && n >= 512) || ggQkv8Env >= 2)) return false;
+    if (!((ggQkv8Env == 1 && lfmath::allowApprox2() && n >= fl90::qkv8MinL()) || ggQkv8Env >= 2)) return false;
     const GgQkvS8W qs8 = ggQkvS8Pack(wqFoldPtr, wbFoldPtr);
     if (!qs8.wQkv || !qs8.wB || !qs8.dSc) return false;
     p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qs8.wQkv, { (uint64_t)C, 384, 1 },
@@ -2559,6 +2559,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
   const unsigned grid3 = (unsigned)std::min((p.tiles + LayGG_<3>::RW - 1) / LayGG_<3>::RW, sms);
   static const int gg3WgEnv = getenv("AF3_GG_3WG") ? atoi(getenv("AF3_GG_3WG")) : 1;
+  static const int gg3MinL = getenv("AF3_GG_3WG_MINL") ? atoi(getenv("AF3_GG_3WG_MINL")) : 193;
   static const bool ggK136Env = !(getenv("AF3_GG_K136") && !atoi(getenv("AF3_GG_K136")));
   const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   static const bool ggHaccEnv = !(getenv("AF3_GG_HACC") && !atoi(getenv("AF3_GG_HACC")));
@@ -2576,7 +2577,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
         }
         fl90::GATE_OUT.out8 = false;
       }
-      if (goE8 && ggK136 && ggHacc && (gg3WgEnv >= 2 || (gg3WgEnv == 1 && n >= 512))) {
+      if (goE8 && ggK136 && ggHacc && (gg3WgEnv >= 2 || (gg3WgEnv == 1 && n >= gg3MinL))) {      // (claude #938: 512 before, same bytes)
         if (armGgQkv8(p)) {
           static LF_TLS bool attrQ = false;
           if (!attrQ) { smemAttrNamed((goutgGin90K<true, true, ParamsGG, true, true, false, true, true, 3, true, true>), (size_t)LayGG_<3>::K136_SMEM, "gout90::goutgGin90K<1,1,S,F,E8,K136,3WG,Q8,H>"); attrQ = true; }

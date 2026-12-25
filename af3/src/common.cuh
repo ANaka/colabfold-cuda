@@ -375,6 +375,8 @@ inline bool kv8pEnv() { static const bool v = !(getenv("AF3_KV8P") && !atoi(gete
 // n >= 256); kv8pRoom stops loudly otherwise.
 inline bool kv8pPadEnv() { static const bool v = !(getenv("AF3_KV8P_PAD") && !atoi(getenv("AF3_KV8P_PAD"))); return v; }
 inline int kv8pPadMax() { static const int v = getenv("AF3_KV8P_PAD_MAX") ? atoi(getenv("AF3_KV8P_PAD_MAX")) : 1408; return v; }
+// (claude #935: from here the two fused q | k | v projections take the int8 weights of #692; 512 before)
+inline int qkv8MinL() { static const int v = getenv("AF3_QKV8_MINL") ? atoi(getenv("AF3_QKV8_MINL")) : 385; return v; }
 inline int kv8pRows(int n) { return (n + 3) & ~3; }
 inline bool kv8pOn(int n) {
   static const bool noPer = !getenv("AF3_FL_PER");

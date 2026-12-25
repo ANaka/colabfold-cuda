@@ -8677,7 +8677,7 @@ inline bool flQ8Slots2(int n, int lastKeys) {
   (void)lastKeys;
   static const int env = getenv("AF3_FL8_QS2") ? atoi(getenv("AF3_FL8_QS2")) : -1;
   const int qt1 = (n + BQ - 1) / BQ;
-  return env >= 0 ? env != 0 : (n >= 577 && n <= 1408 && (qt1 != 16 || qPackedOn(n) || n == 984 || n == 992));   // (Danial Gharaie: 984/992 -7.6/-9.0 ms)
+  return env >= 0 ? env != 0 : (((n >= 577 && n <= 1408) || (n >= 385 && n <= 448)) && (qt1 != 16 || qPackedOn(n) || n == 984 || n == 992));   // (Danial Gharaie: 984/992; claude: 385..448 -0.84ms 6/6 SXM, 11/12 GH200)
 }
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
@@ -9760,7 +9760,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     static const int flBL2pEnv = getenv("AF3_FL_B_L2P") ? atoi(getenv("AF3_FL_B_L2P")) : -1;
     const bool s16L2Off = D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8 && approxExpAllowed() && sms >= 132 && n > 1344;
     const bool s16L2Mid = D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8 && approxExpAllowed() && sms >= 132 && n >= 960 && n <= 1280;
-    const CUtensorMapL2promotion qL2pGlob = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (s16L2Off ? 0 : (s16L2Mid ? 2 : 3)));
+    const bool s16Q6L2Mid = D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8 && approxExpAllowed() && sms >= 132 && n >= 385 && n <= 400;
+    const CUtensorMapL2promotion qL2pGlob = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (s16L2Off ? 0 : ((s16L2Mid || s16Q6L2Mid) ? 2 : 3)));
     const CUtensorMapL2promotion bL2pGlob = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv
         : ((D == 32 && std::is_same_v<OT, half> && GATE_OUT.in && !GATE_OUT.k8) ? (n > 1024 ? 0 : 2) : 3));
     p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 },
@@ -9945,7 +9946,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 streamRows16 4D K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
             }
             const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;
-            const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (useRh ? 3 : 0));
+            const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv
+                : (useRh ? ((approxExpAllowed() && sms >= 132 && n >= 577 && n <= 1280) ? 2 : 3) : 0));
             p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                             dims, strides, {32, 64, rr4},
                             use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
