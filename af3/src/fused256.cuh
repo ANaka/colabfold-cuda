@@ -343,7 +343,18 @@ size_t transitionUpChunkRows(size_t smem, size_t budgetRows) {
 // ab0, ab1: the input kernel's a/b steps [ab0, ab1) alone (triIn256K; -1 all of them)
 // stride: the output kernel's product planes' length where it is not `size` (a chunk of a rectangle's rows, its product
 // handed from the chunk's first row: sharded.cuh's gate made a chunk at a time)
+// sm_120/sm_121 (GeForce Blackwell): triangleOutK<VST>'s LIVE form reads only a wide triangle's contracted planes (K, its
+// rest idle - liveunits.cuh), the rest filled with zeros by cp.async from no read where zeroPlanes wrote them and the tile
+// read them back: the tile's bytes the same, so byte-identical. --define=LF_TRIOUT_LIVE_SM12=0 restores baseline.
+#ifndef LF_TRIOUT_LIVE_SM12
+#define LF_TRIOUT_LIVE_SM12 1
+#endif
+#if LF_TRIOUT_LIVE_SM12
+// K (the output kernel's LIVE form alone): the product's planes [0, K) read, [K, C) taken as zeros
+struct RectMap { int i0 = 0, J = 0, j0 = 0; size_t size = 0; bool T = false; int ab0 = 0, ab1 = -1; size_t stride = 0; int K = -1; };
+#else
 struct RectMap { int i0 = 0, J = 0, j0 = 0; size_t size = 0; bool T = false; int ab0 = 0, ab1 = -1; size_t stride = 0; };
+#endif
 // prod: channel-major [C][Lp][Lp] f32 (the padded contraction's output); t2: the gating linear's raw
 // output, [Lp * Lp][C] f16 (triInK's); pair: [L * L][C] f32. A block is 16 WARPS pairs: the product
 // tile is staged channel-major (stride R + 1: the per-row reductions read a column, conflict-free), the
@@ -395,7 +406,11 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
           int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
+#if LF_TRIOUT_LIVE_SM12
+          class T2 = half, bool VST = false, bool LIVE = false>
+#else
           class T2 = half, bool VST = false>
+#endif
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4) ? 2 : 1)
 #else
@@ -417,6 +432,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   // (VST: nothing staged behind the stages, which then fit the tile's own bytes at 32 columns as well)
   constexpr size_t PS = VST ? (size_t)C * LDP * sizeof(TT) : triangleOutSmem<C, WARPS, TT, NC, TP>() - (VEC ? 2 * (size_t)R * 4 + 2 * (size_t)C * 4 : 0);
   static_assert(!VST || (VEC && 2 * STAGE <= PS), "VST: the stages inside the tile");
+#if LF_TRIOUT_LIVE_SM12
+  static_assert(!LIVE || VEC, "LIVE: the idle planes zero-filled by the 16-byte loads");
+#endif
   extern __shared__ __align__(16) unsigned char smem[];
   TT* Ps = (TT*)smem;                                         // [C][LDP], then the weight stages
   float* stat = VEC ? (float*)(smem + PS) : nullptr;          // [R] mean, [R] 1/sd (VEC; !VEC keeps them in registers per warp)
@@ -446,7 +464,12 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     for (int t0_ = 0; t0_ < C * (R / 8); t0_ += NTH) {
       int t = t0_ + (int)threadIdx.x, c = t / (R / 8), r = (t % (R / 8)) * 8;
       size_t row = row0 + r;
+#if LF_TRIOUT_LIVE_SM12
+      // (LIVE: a plane past rm.K - never written, its zeroPlanes skipped - zero-filled from no read, as a padding row is)
+      cpAsync16(Ps + c * LDP + r, prod + (size_t)c * stride + (row < plane ? row : 0), row < plane && (!LIVE || c < rm.K));
+#else
       cpAsync16(Ps + c * LDP + r, prod + (size_t)c * stride + (row < plane ? row : 0), row < plane);
+#endif
     }
     cpCommit(); cpWait<0>();
   } else {
@@ -1383,6 +1406,32 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   if constexpr ((C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !ob && Wout && toutw90::run<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, K)) return;
   // (K: the planes contracted, the rest idle - liveunits.cuh. The forms below read all C)
+#if LF_TRIOUT_LIVE_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES
+  // (...but on GeForce Blackwell the VST form below, LIVE, reads only the K and takes the rest as zeros: those planes neither
+  // zeroed here nor read back, (C - K) x 4 bytes a padded pair. Taken here, ahead of the zeroing, as the forms between - to8,
+  // an Ampere card's - never run on this card; a rectangle, K == C (every 128-channel triangle) or no K: as before)
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448) && WARPS == 4 && (NCO == 16 || NCO == 32) &&
+                std::is_same_v<TP, __nv_bfloat16> && (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
+    if (K >= 0 && K < C && !rm.J && PAIR16 && !ob && !wtIn && Wout && (ccOf() == 120 || ccOf() == 121)) {
+      constexpr int MB12 = C <= 320 ? 2 : 1;
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, true>;
+      constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      static LF_TLS const int ptx = [] {
+        cudaFuncAttributes a{};
+        CK(cudaFuncGetAttributes(&a, kern));
+        if (a.ptxVersion >= 80) smemAttrNamed(kern, bytes, "triangleOutK<VST, LIVE>");
+        return a.ptxVersion;
+      }();
+      if (ptx >= 80) {
+        constexpr int R = 16 * WARPS;
+        RectMap live = rm; live.K = K;
+        kern<<<(unsigned)(((size_t)Lp * Lp + R - 1) / R), 128, bytes, STREAM>>>(
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, live);
+        return;
+      }
+    }
+  }
+#endif
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), (size_t)Lp * Lp, K, C);
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
