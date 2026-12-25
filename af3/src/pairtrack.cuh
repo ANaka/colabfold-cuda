@@ -2588,6 +2588,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = true;
         if (fl90::GATE_OUT.want && (q8on || fl90::q16PreWant(n, heads, D, false))) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
+#if LF_GATE_OUT_SM12
+        // (GeForce Blackwell, the same contract on mma.sync - flash.cuh's go12: gridInK writes q, k and v alone, flash8,
+        // flash8hSm12K or flashGrid2R leave O ungated, gridOutGK makes the gate. The pair its LayerNorm reads must be the one
+        // gridOutGK adds into: no RESIDUAL_INTO)
+        go12::GATE_OUT12 = go12::GateOut12{};
+        if (go12::on() && PAIR16 && D == 32 && (MASK_ALL_ONES || !mask) && !RESIDUAL_INTO && !mg::splitting(pair) && !fusedGin &&
+            fitsSmem(go12::gridOutGSmem())) {
+          go12::GATE_OUT12.want = true;
+          go12::GATE_OUT12.Wq = Wh(qkvg);
+          go12::GATE_OUT12.gamma = W(pre + ".actNormScale"); go12::GATE_OUT12.beta = W(pre + ".actNormOffset");
+          go12::GATE_OUT12.qb = gateBias;
+        }
+#endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
@@ -2645,6 +2658,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
         if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "grid attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
         fl90::GATE_OUT = fl90::GateOut{};
+#if LF_GATE_OUT_SM12
+        if (go12::GATE_OUT12.in && (!go12::GATE_OUT12.att || !go12::GATE_OUT12.out)) {
+          fprintf(stderr, "grid attention: gridInK wrote no gate and %s\n", go12::GATE_OUT12.att ? "gridOutGK did not make it" : "the attention read one");
+          lfExit(1);
+        }
+        go12::GATE_OUT12 = go12::GateOut12{};
+#endif
       }
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });

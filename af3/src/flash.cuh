@@ -15,6 +15,27 @@ constexpr float LOG2E = 1.4426950408889634f;
 // every token real (the batch's sequence mask all ones), so attention masks are all ones too and
 // the flash kernels can skip them; set from the batch
 inline LF_TLS bool MASK_ALL_ONES = false;
+#ifndef LF_GATE_OUT_SM12
+#define LF_GATE_OUT_SM12 1
+#endif
+#if LF_GATE_OUT_SM12
+// GATE_OUT on GeForce Blackwell (sm_120 / sm_121), Hopper's fl90::GATE_OUT contract on these kernels: the caller arms `want`
+// for a chunk (gridAttention, pairtrack.cuh); gridInK then writes no gate quarter and says so (`in`, leaving what the gate is
+// made of); flash8, flash8hSm12K or flashGrid2R then read no gate and leave O ungated (`att`); and gridOutGK
+// (fusedtriangle.cuh) makes the gate from the pair rows it already reads for the residual and applies it ahead of the output
+// product (`out`). A kernel without the form leaves its flag down, and the caller checks the chain is whole.
+// -DLF_GATE_OUT_SM12=0: none of it compiled
+namespace go12 {
+struct GateOut12 {
+  bool want = false, in = false, att = false, out = false;
+  const half* Wq = nullptr;                                     // the fused q/k/v/gate weight [C][4C], the gate's columns from 3C
+  const float* gamma = nullptr; const float* beta = nullptr;    // the attention's input LayerNorm
+  const float* qb = nullptr;                                    // the gate's bias (gatingQueryBias), or none
+};
+inline LF_TLS GateOut12 GATE_OUT12;
+inline bool on() { return ccOf() == 120 || ccOf() == 121; }
+}
+#endif
 
 // Turing (sm_75, a T4) has no m16n8k16 and no cp.async: there the MMA is two m16n8k8 over the same
 // fragments (a0 a1 / b0 the first eight k, a2 a3 / b1 the second - the accumulation order the k16
@@ -1057,7 +1078,13 @@ static_assert(fa2LaunchMinBlocks<32, 2, 32, 2, 2, false, true>() == 3, "sm_12x B
 static_assert(fa2LaunchMinBlocks<8, 2, 64, 2, 2, false, true>() == 4, "sm_12x AF2 D=8 BK=64 keeps 4");
 static_assert(fa2LaunchMinBlocks<32, 2, 64, 2, 2, false, true>() == 3, "sm_12x AF2 D=32 BK=64 keeps 3");
 #endif
+#if LF_GATE_OUT_SM12
+// (NOGATE: go12's form - the gate quarter neither read nor applied, O / l written ungated)
+template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16,
+          bool NOGATE = false>
+#else
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
+#endif
 __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, BK, MT, RR, ONE, A16>()) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
@@ -1483,6 +1510,32 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
       __syncthreads();
     }
   }
+#if LF_GATE_OUT_SM12
+  static_assert(!NOGATE || !GATE_SM, "NOGATE: no gate rows copied into the stages");
+  if constexpr (NOGATE) {
+    if constexpr (!ONE) { __syncthreads(); }     // (as below without the gate's loads: every warp past the last tile before its stage takes the output)
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+#pragma unroll
+      for (int et = 0; et < D / 8; ++et) {
+        int e = et * 8 + tig * 2;
+        float o0, o1, o2, o3;
+        if constexpr (ACC16) {
+          const float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
+          o0 = f0.x; o1 = f0.y; o2 = f1.x; o3 = f1.y;
+        } else { o0 = o[mt][et][0]; o1 = o[mt][et][1]; o2 = o[mt][et][2]; o3 = o[mt][et][3]; }
+        half* Ys = (half*)smem + (size_t)(threadIdx.x >> 5) * (16 * MT) * (D + 8);
+        auto cv = [](float x, float y) {
+          if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
+        };
+        using OT2 = decltype(cv(0.f, 0.f));
+        *reinterpret_cast<OT2*>(Ys + (mt * 16 + g) * (D + 8) + e) = cv(o0 * inv0, o1 * inv0);
+        *reinterpret_cast<OT2*>(Ys + (mt * 16 + g + 8) * (D + 8) + e) = cv(o2 * inv1, o3 * inv1);
+      }
+    }
+  } else {
+#endif
   if constexpr (GATE_SM) { cpWait<0>(); __syncthreads(); }
   half2 ga[MT][D / 8], gb[MT][D / 8];
 #pragma unroll
@@ -1530,6 +1583,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
           cv(o2 * inv1 * sigm(b2.x), o3 * inv1 * sigm(b2.y));
     }
   }
+#if LF_GATE_OUT_SM12
+  }
+#endif
   // the warp's 16 MT rows of this head, 2 D bytes each, as 16-byte stores (D / 8 lanes a row) rather than
   // 4 bytes in each of 8 rows; every warp is past the loop's last barrier, so the stages are free
   static_assert((size_t)WARPS * RR * 16 * MT * (D + 8) * 2 <= 2 * STAGE, "the output staging fits in the stages");
@@ -1755,7 +1811,11 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
   *reinterpret_cast<uint2*>(V8 + p * W + c) = make_uint2(e4m3x2(v.x) | e4m3x2(v.y) << 16, e4m3x2(v.z) | e4m3x2(v.w) << 16);
 #endif
 }
+#if LF_GATE_OUT_SM12
+template <int WARPS, int BK, int MT, int RR, bool SPEC = false, bool NOGATE = false>     // (NOGATE: go12's, O / l ungated)
+#else
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
+#endif
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
     int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw) {
@@ -1936,6 +1996,15 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
+#if LF_GATE_OUT_SM12
+      if constexpr (NOGATE) {
+        if (live && i0 < n)
+          *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) = __floats2half2_rn(o[mt][et][0] / l0, o[mt][et][1] / l0);
+        if (live && i1 < n)
+          *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) = __floats2half2_rn(o[mt][et][2] / l1, o[mt][et][3] / l1);
+        continue;
+      }
+#endif
       if (live && i0 < n) {
         float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
         *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
@@ -1958,7 +2027,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #define LF_FLASH8H_SM12 1
 #endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
+#if LF_GATE_OUT_SM12
+template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool NOGATE = false>     // (NOGATE: go12's, O / l ungated)
+#else
 template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2>
+#endif
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* __restrict__ qkvg,
     const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int NK, int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw,
@@ -2203,8 +2276,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
              ((v.y & 0x7C00u) == 0x7C00u) | ((v.y & 0x7C000000u) == 0x7C000000u) |
              ((v.z & 0x7C00u) == 0x7C00u) | ((v.z & 0x7C000000u) == 0x7C000000u) |
              ((v.w & 0x7C00u) == 0x7C00u) | ((v.w & 0x7C000000u) == 0x7C000000u);
+#if LF_GATE_OUT_SM12
+      if constexpr (!NOGATE) {
+#endif
       const uint4 gt = *reinterpret_cast<const uint4*>(qkvg + ((row * n + q) * (size_t)(4 * W)) + 3 * W + h * 32 + c * 8);
       v.x = gate(v.x, gt.x); v.y = gate(v.y, gt.y); v.z = gate(v.z, gt.z); v.w = gate(v.w, gt.w);
+#if LF_GATE_OUT_SM12
+      } else { (void)gate; }
+#endif
       *reinterpret_cast<uint4*>(out + ((row * n + q) * (size_t)W) + h * 32 + c * 8) = v;
     }
   }
@@ -2272,6 +2351,21 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   static LF_TLS bool attr = false;
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
+#if LF_GATE_OUT_SM12
+  if (go12::GATE_OUT12.in) {             // (go12: no gate quarter was written - the same kernel, ungated)
+    if (spec > 0 || (spec < 0 && n >= 1024)) {
+      static LF_TLS bool attrGS = false;
+      if (!attrGS) { smemAttr((flash8<WARPS, BK, MT, RR, true, true>), bytes); attrGS = true; }
+      flash8<WARPS, BK, MT, RR, true, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+    } else {
+      static LF_TLS bool attrG = false;
+      if (!attrG) { smemAttr((flash8<WARPS, BK, MT, RR, false, true>), bytes); attrG = true; }
+      flash8<WARPS, BK, MT, RR, false, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+    }
+    go12::GATE_OUT12.att = true;
+    return;
+  }
+#endif
   if (spec > 0 || (spec < 0 && n >= 1024)) {
     static LF_TLS bool attrS = false;
     if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
@@ -2304,6 +2398,9 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   if (!attr12) {
     if (capturingNow()) return false;
     smemAttr((flash8hSm12K<W12, MT12, RR12>), B12);
+#if LF_GATE_OUT_SM12
+    smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true>), B12);     // (go12's ungated form, beside it: the same footprint)
+#endif
     attr12 = true;
   }
   if (!ovf12) {
@@ -2314,6 +2411,14 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   fl90::PV_HACC_USED = true;
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
+#if LF_GATE_OUT_SM12
+  if (go12::GATE_OUT12.in) {            // (go12: no gate quarter was written - the same kernel, ungated)
+    flash8hSm12K<W12, MT12, RR12, 2, true><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
+        qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
+    go12::GATE_OUT12.att = true;
+    return true;
+  }
+#endif
   flash8hSm12K<W12, MT12, RR12><<<g12, 32 * W12 * RR12, B12, STREAM>>>(
       qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw12, ovf12);
   return true;
@@ -2398,6 +2503,43 @@ void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float
   if (flashRegStaged()) flashGridHalfRun<D, WARPS, BK, true>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
   else flashGridHalfRun<D, WARPS, BK, false>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
 }
+#if LF_GATE_OUT_SM12
+// go12's 32-wide grid attention, ungated (flashGrid2R's NOGATE): flashGrid2RRun's launch, on the kernel flashGridHalfRun's
+// unmasked 32-wide branch picks
+template <int BK, bool SPEC, bool A16>
+void flashGrid2RNoGateRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
+                          const float* qBias) {
+  constexpr int D = 32, WARPS = 2, MT = 2, RR = 2, BQ = 16 * MT * WARPS;
+  const size_t W = (size_t)heads * D;
+  const size_t rowStride = (size_t)n * 4 * W, posStride = 4 * W, outRowStride = (size_t)n * W, outPosStride = W;
+  const int bytes = std::max(2 * (int)fa2Stage<D, WARPS, BK, MT, RR>(), WARPS * RR * 16 * MT * (D + 8) * 2);
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, false, false, half, SPEC, A16, true>), bytes); attr = true; }
+  const size_t per = 65535 / heads * RR;     // (rows a launch: grid.y stops at 65,535)
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * heads));
+    flashGrid2R<D, WARPS, BK, MT, RR, false, false, half, SPEC, A16, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
+      qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
+      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+  }
+}
+template <int D>
+void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
+                       const float* qBias) {
+  static_assert(D == 32, "go12's attention is the 32-wide heads'");
+  if constexpr (!LF_ACC16) {
+    if (flash2RA16()) {
+      if constexpr (LF_FA2_A16_SM12 == 2) {
+        if (ccOf() == 120 || ccOf() == 121) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+      }
+      flashGrid2RNoGateRun<48, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
+    }
+  }
+  if (flash2RWideKeysFor(n)) flashGrid2RNoGateRun<64, true, (bool)LF_ACC16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+  else flashGrid2RNoGateRun<48, true, (bool)LF_ACC16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+}
+#endif
 // sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM, 2x FP16-accum TC): lower flashGrid2R<48,4,48> crossover
 // from 1280 to 640 for multi-sample diffusion (rows > 1), avoiding the +821 ms L=1000->1200 flashGridHalf cliff.
 // Default-precision kernel already used for n >= 1280; --define=LF_TOK2R_SM12=0 restores baseline.
@@ -2407,6 +2549,16 @@ void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
+#if LF_GATE_OUT_SM12
+  if constexpr (D == 32) {
+    if (go12::GATE_OUT12.in) {      // (go12: no gate quarter was written - the unmasked whole-row form, ungated; r0 and tr unread)
+      if (mask || FLASH_QHI || flashRegStaged()) { fprintf(stderr, "flashGrid: go12's ungated attention takes the unmasked, whole 32-wide form only\n"); lfExit(1); }
+      flashGrid2RNoGate<D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+      go12::GATE_OUT12.att = true;
+      return;
+    }
+  }
+#endif
   // 4 warps (64 queries) a block across both the token transformer and the pair track's grid attention:
   // at D = 48, BK = 48 with __launch_bounds__(128, 4), 4 warps beat 8 warps at every size measured
   // (256 tokens: 10.6 vs 13.5 us; 384: 13.4 vs 16.9 us; 256x5: 19.5 vs 26.6 us; 1024: 55.4 vs 78.4 us).
