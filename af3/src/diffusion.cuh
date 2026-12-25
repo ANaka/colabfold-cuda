@@ -3959,7 +3959,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool qkvEarly = false;
-    const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && !kqNorm && !rope && !qkv8 &&
+#ifndef LF_TOK_V512_KQNORM
+#define LF_TOK_V512_KQNORM 1
+#endif
+    const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && (LF_TOK_V512_KQNORM || !kqNorm) && !rope && !qkv8 &&
                             MASK_ALL_ONES && (tc.stride % 8 == 0) && tk90::use(n, NS) && tk90::wantV512(n, heads, D, NS);
     // (off: token attention's e4m3 V^T, --fp8 --approx at five samples. Its kernels hold a row's peak at -2048, under which
     //  Boltz-2's first step sums no weight at all, so every fold ran twice; at -8192 none does, and pLDDT is still 0.9-2.4 below
