@@ -115,11 +115,16 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
                           double R[3][3], double t[3]) {
   double ca[3] = {0, 0, 0}, cb[3] = {0, 0, 0}, sw = 0;
   const size_t n = w.size();
-  for (size_t i = 0; i < n; ++i) { sw += w[i]; for (int c = 0; c < 3; ++c) { ca[c] += w[i] * a[i * 3 + c]; cb[c] += w[i] * b[i * 3 + c]; } }
+  for (size_t i = 0; i < n; ++i) {
+    if (!(w[i] > 0)) continue;
+    sw += w[i]; for (int c = 0; c < 3; ++c) { ca[c] += w[i] * a[i * 3 + c]; cb[c] += w[i] * b[i * 3 + c]; }
+  }
   for (int c = 0; c < 3; ++c) { ca[c] /= sw + EPS; cb[c] /= sw + EPS; }
   double S[3][3] = {{0}};
-  for (size_t i = 0; i < n; ++i)
+  for (size_t i = 0; i < n; ++i) {
+    if (!(w[i] > 0)) continue;
     for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) S[p][q] += w[i] * (a[i * 3 + p] - ca[p]) * (b[i * 3 + q] - cb[q]);
+  }
   const double N[4][4] = {{S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]},
                           {S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]},
                           {S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
@@ -351,18 +356,18 @@ inline void frames(const Layout& L, const std::vector<double>& x, const std::vec
   for (int t = 0; t < L.n; ++t) {
     std::array<int, 3> fr = L.frame[t];
     if (L.atomized[t]) {
-      // the start atom's two nearest same-chain atoms (the start itself the nearest, at distance sqrt(3 eps))
+      // the start atom's two nearest other same-chain atoms
       const int s = L.start[t];
       if (s < 0 || !(am[s] > 0)) continue;
       std::vector<std::pair<double, int>> d;
       for (size_t i = 0; i < L.atoms(); ++i) {
-        if (!L.exists[i] || !(am[i] > 0) || L.asym[i / L.dense] != L.asym[t]) continue;
+        if ((int)i == s || !L.exists[i] || !(am[i] > 0) || L.asym[i / L.dense] != L.asym[t]) continue;
         double s2 = 0; for (int p = 0; p < 3; ++p) { double e = x[s * 3 + p] - x[i * 3 + p]; s2 += EPS + e * e; }
         d.push_back({std::sqrt(s2), (int)i});
       }
-      if (d.size() < 3) continue;
-      std::partial_sort(d.begin(), d.begin() + 3, d.end());
-      fr = {d[1].second, s, d[2].second};
+      if (d.size() < 2) continue;
+      std::partial_sort(d.begin(), d.begin() + 2, d.end());
+      fr = {d[0].second, s, d[1].second};
     }
     if (fr[0] < 0 || fr[1] < 0 || fr[2] < 0) continue;
     if (!(am[fr[0]] > 0 && am[fr[1]] > 0 && am[fr[2]] > 0)) continue;
@@ -370,6 +375,7 @@ inline void frames(const Layout& L, const std::vector<double>& x, const std::vec
       double u[3], v[3], uv = 0, uu = EPS, vv = EPS;
       for (int p = 0; p < 3; ++p) { u[p] = x[fr[0] * 3 + p] - x[fr[1] * 3 + p]; v[p] = x[fr[2] * 3 + p] - x[fr[1] * 3 + p]; }
       for (int p = 0; p < 3; ++p) { uv += u[p] * v[p]; uu += u[p] * u[p]; vv += v[p] * v[p]; }
+      if (uu - EPS <= 1e-16 || vv - EPS <= 1e-16) continue;
       const double c = uv / (std::sqrt(uu) * std::sqrt(vv));
       if (!(c < cmax && c > cmin)) continue;
     }
