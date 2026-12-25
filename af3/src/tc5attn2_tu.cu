@@ -362,9 +362,9 @@ flashTc64F16R1K(const __grid_constant__ CUtensorMap mapB, const __grid_constant_
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (rmax > mx + LAZYH) {
-          const float nm = __half2float(__float2half_rn(rmax));
-          alpha = mx == -INFINITY ? 1.f : ex2f(mx - nm);
+        if (j == 0 || rmax > mx + LAZYH) {
+          const float nm = rmax;
+          alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm;
           lsum *= alpha;
         }
@@ -667,9 +667,9 @@ flashTc64F8R3K(const __grid_constant__ CUtensorMap mapB, const __grid_constant__
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (rmax > mx + LAZY8) {
-          const float nm = __half2float(__float2half_rn(rmax));
-          alpha = mx == -INFINITY ? 1.f : ex2f(mx - nm);
+        if (j == 0 || rmax > mx + LAZY8) {
+          const float nm = rmax;
+          alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm;
           lsum *= alpha;
         }
@@ -925,9 +925,9 @@ flashTcH48F16R1K(const __grid_constant__ CUtensorMap mapB, const __grid_constant
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (rmax > mx + LAZYH) {
-          const float nm = __half2float(__float2half_rn(rmax));
-          alpha = mx == -INFINITY ? 1.f : ex2f(mx - nm);
+        if (j == 0 || rmax > mx + LAZYH) {
+          const float nm = rmax;
+          alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm;
           lsum *= alpha;
         }
@@ -1162,9 +1162,9 @@ flashTc16D16R3K(const __grid_constant__ CUtensorMap mapB, const __grid_constant_
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (rmax > mx + LAZYH) {
-          const float nm = __half2float(__float2half_rn(rmax));
-          alpha = mx == -INFINITY ? 1.f : ex2f(mx - nm);
+        if (j == 0 || rmax > mx + LAZYH) {
+          const float nm = rmax;
+          alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm;
           lsum *= alpha;
         }
@@ -1395,9 +1395,9 @@ flashTc32F16R3K(const __grid_constant__ CUtensorMap mapB, const __grid_constant_
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (rmax > mx + LAZYH) {
-          const float nm = __half2float(__float2half_rn(rmax));
-          alpha = mx == -INFINITY ? 1.f : ex2f(mx - nm);
+        if (j == 0 || rmax > mx + LAZYH) {
+          const float nm = rmax;
+          alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm;
           lsum *= alpha;
         }
