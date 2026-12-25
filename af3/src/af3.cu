@@ -177,6 +177,7 @@ static int foldMain(int argc, char** argv) {
                             // queue can outlast any timeout
   double memoryGB = 0;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
+  bool fastAffinity = false;
   std::string affinityChain; // --affinity=<chain>: boltz2's affinity head for that ligand, after a second pass (Boltz's)
   // one precision path; --f32 is the float32 reference the oracles hold to 1e-6, for the gates (processSettings:
   // --fast is retired; --exact is --f32's old name)
@@ -215,6 +216,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
+    else if (!strcmp(argv[i], "--fast-affinity")) fastAffinity = true;
     else if (!strncmp(argv[i], "--affinity=", 11)) affinityChain = argv[i] + 11;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
@@ -229,6 +231,11 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+  if (fastAffinity && !serveDir.empty()) {
+    fprintf(stderr, "--fast-affinity: a job's flag, not the server's: give it to each job (cf-af3 --server=<dir> --affinity=<chain> --fast-affinity)\n");
+    return 1;
+  }
+  if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
   if (!affinityChain.empty()) {
     // Boltz-2's affinity: genuine Boltz-2 runs a second inference over its first prediction's best structure, cropped
     // around the ligand (cpp/featurise/boltz_affinity.h) - featurised again from the flags the input's featurisation
@@ -1719,12 +1726,12 @@ static int foldMain(int argc, char** argv) {
     inputs = {first, again}; outs = {firstOut, "/dev/null"};
     recycles = 5; steps = 200; samples = 3; seedsArg.clear(); affinityPass = true;
     framesDir.clear(); saveEmbeddings = saveDistogram = false;     // (the pass streams and saves nothing)
-    // ...in float32, whatever the fold's precision: the head reads the trunk's pair, and the fast trunk's (bf16 pair,
+    // ...in float32 by default: the head reads the trunk's pair, and the fast trunk's (bf16 pair,
     // f16 products) moved it ~5% from genuine Boltz-2's where the float32 trunk's is ~1% - streptavidin-biotin over six
     // conformer draws, log10 IC50 -0.50..-0.63 float32 against -0.27..+0.70 fast; genuine -0.51..-0.59 over six draws,
     // and its own bf16 and float32 agree (the pass is 256 tokens at most: a few seconds)
-    fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
-    printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples\n", recycles, steps, samples);
+    if (!fastAffinity) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
+    printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples (%s)\n", recycles, steps, samples, fast ? "fast" : "float32");
     const int seg2 = (int)M.segs.size();
     const int code = runInput(1);
     CK(cudaDeviceSynchronize());
@@ -1780,7 +1787,7 @@ static int foldMain(int argc, char** argv) {
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
-      framesDir.clear(); affinityChain.clear();
+      framesDir.clear(); affinityChain.clear(); fastAffinity = false;
       bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
@@ -1799,13 +1806,14 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
+        else if (f == "--fast-affinity") fastAffinity = true;
         else if (!f.compare(0, 11, "--affinity=")) affinityChain = f.substr(11);
         else if (f == "--fold") {}
         else if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order, --affinity); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, --affinity, --fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
@@ -1815,6 +1823,7 @@ static int foldMain(int argc, char** argv) {
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
       seedGiven = jobSeed || seedGiven0; seedNow = jobSeed ? seed : seedArg;
+      if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
