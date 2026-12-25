@@ -1838,15 +1838,16 @@ struct TokenPairRows {
   }
 };
 inline TokenPairRows wholeTokenPair(const float* tp) { TokenPairRows t; t.p[0] = tp; t.world = tp ? 1 : 0; return t; }
+template <bool PER_AXIS>
 __global__ void atomPairK(const float* __restrict__ row, const float* __restrict__ col,
                           const float* __restrict__ qPos, const float* __restrict__ kPos,
                           const float* __restrict__ qUid, const float* __restrict__ kUid, const float* __restrict__ kMask,
                           const float* __restrict__ Woff, const float* __restrict__ Wdist, const float* __restrict__ Wvalid,
                           TokenPairRows trunkPair, const int* __restrict__ tqIdx, const float* __restrict__ tqMask,
                           const int* __restrict__ tkIdx, const float* __restrict__ tkMask,
-                          float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded,
-                          bool perAxis = false) {
-  // (perAxis: helixfold3's inverse distances, 1/(1 + d^2) per axis through a (3, Cp) projection - PER_AXIS_INV_SQ_DIST)
+                          float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded) {
+  // (PER_AXIS: helixfold3's inverse distances, 1/(1 + d^2) per axis through a (3, Cp) projection - PER_AXIS_INV_SQ_DIST.
+  //  A kernel of its own: the two sharing one regrouped every model's sum, which moved its last digit)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((Cp & 3) == 0) {
     size_t cp4 = (size_t)(Cp >> 2), total4 = (size_t)subsets * queries * keys * cp4;
@@ -1862,17 +1863,21 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
       float sq = d0 * d0 + d1 * d1 + d2 * d2, denom = 1.f + sq;
       float4 wo0 = *(const float4*)(Woff + c), wo1 = *(const float4*)(Woff + Cp + c), wo2 = *(const float4*)(Woff + 2 * Cp + c);
       float4 wd = *(const float4*)(Wdist + c), wv = *(const float4*)(Wvalid + c);
-      float4 dist = make_float4(wd.x / denom, wd.y / denom, wd.z / denom, wd.w / denom);
-      if (perAxis) {
+      if constexpr (PER_AXIS) {
         float4 w1 = *(const float4*)(Wdist + Cp + c), w2 = *(const float4*)(Wdist + 2 * Cp + c);
         float a0 = 1.f / (1.f + d0 * d0), a1 = 1.f / (1.f + d1 * d1), a2 = 1.f / (1.f + d2 * d2);
-        dist = make_float4((a0 * wd.x + a1 * w1.x) + a2 * w2.x, (a0 * wd.y + a1 * w1.y) + a2 * w2.y,
+        float4 dist = make_float4((a0 * wd.x + a1 * w1.x) + a2 * w2.x, (a0 * wd.y + a1 * w1.y) + a2 * w2.y,
                            (a0 * wd.z + a1 * w1.z) + a2 * w2.z, (a0 * wd.w + a1 * w1.w) + a2 * w2.w);
+        v.x += ((d0 * wo0.x + d1 * wo1.x + d2 * wo2.x) + dist.x) + wv.x;
+        v.y += ((d0 * wo0.y + d1 * wo1.y + d2 * wo2.y) + dist.y) + wv.y;
+        v.z += ((d0 * wo0.z + d1 * wo1.z + d2 * wo2.z) + dist.z) + wv.z;
+        v.w += ((d0 * wo0.w + d1 * wo1.w + d2 * wo2.w) + dist.w) + wv.w;
+      } else {
+        v.x += ((d0 * wo0.x + d1 * wo1.x + d2 * wo2.x) + wd.x / denom) + wv.x;
+        v.y += ((d0 * wo0.y + d1 * wo1.y + d2 * wo2.y) + wd.y / denom) + wv.y;
+        v.z += ((d0 * wo0.z + d1 * wo1.z + d2 * wo2.z) + wd.z / denom) + wv.z;
+        v.w += ((d0 * wo0.w + d1 * wo1.w + d2 * wo2.w) + wd.w / denom) + wv.w;
       }
-      v.x += ((d0 * wo0.x + d1 * wo1.x + d2 * wo2.x) + dist.x) + wv.x;
-      v.y += ((d0 * wo0.y + d1 * wo1.y + d2 * wo2.y) + dist.y) + wv.y;
-      v.z += ((d0 * wo0.z + d1 * wo1.z + d2 * wo2.z) + dist.z) + wv.z;
-      v.w += ((d0 * wo0.w + d1 * wo1.w + d2 * wo2.w) + dist.w) + wv.w;
     }
     if (trunkPair.world && tqMask[qi] != 0 && tkMask[ki] != 0) {
       float4 tp = *(const float4*)(trunkPair.at(tqIdx[qi], tkIdx[ki], tokens, Cp) + c);
@@ -1891,8 +1896,9 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
   float d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
   float sq = d0 * d0 + d1 * d1 + d2 * d2;
   float off = d0 * Woff[c] + d1 * Woff[Cp + c] + d2 * Woff[2 * Cp + c];
-  if (valid) v += (off + (perAxis ? (Wdist[c] / (1.f + d0 * d0) + Wdist[Cp + c] / (1.f + d1 * d1)) + Wdist[2 * Cp + c] / (1.f + d2 * d2)
-                                  : Wdist[c] / (1.f + sq))) + Wvalid[c];
+  if constexpr (PER_AXIS) {
+    if (valid) v += (off + ((Wdist[c] / (1.f + d0 * d0) + Wdist[Cp + c] / (1.f + d1 * d1)) + Wdist[2 * Cp + c] / (1.f + d2 * d2))) + Wvalid[c];
+  } else if (valid) v += (off + Wdist[c] / (1.f + sq)) + Wvalid[c];
   if (trunkPair.world && tqMask[qi] != 0 && tkMask[ki] != 0) v += trunkPair.at(tqIdx[qi], tkIdx[ki], tokens, Cp)[c];
   pair[t] = v;
 }
@@ -2569,12 +2575,16 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
     chaiAtomPairK<<<blocks((Cp & 3) == 0 ? (pairRows * (Cp >> 2)) : (pairRows * Cp)), 256, 0, STREAM>>>(row, col, qPos, kPos, qUid, kUid, W(E + ".embedAtomPairFeat"),
       W(E + ".embedAtomPairFeatBias"), tp, tq.idx, tq.mask, tk.idx, tk.mask, o.pair, sh.subsets, sh.queries, sh.keys, Cp,
       sh.tokens);
-  else
-    atomPairK<<<blocks((Cp & 3) == 0 ? (pairRows * (Cp >> 2)) : (pairRows * Cp)), 256, 0, STREAM>>>(row, col, qPos, kPos, qUid, kUid, o.kMask,
-      W(E + ".embedPairOffsets"), W(E + ".embedPairDistances"), W(E + ".embedPairOffsetsValid"),
-      ENC_TP_ROWS.world ? ENC_TP_ROWS : wholeTokenPair(tp),
-      tq.idx, tq.mask, tk.idx, tk.mask, o.pair, sh.subsets, sh.queries, sh.keys, Cp, sh.tokens,
-      M.flag("trunk.dialect.maskPaddedKeys"), lenW(E + ".embedPairDistances") == (size_t)3 * Cp);
+  else {
+    auto atomPair = [&](auto kernel) {
+      kernel<<<blocks((Cp & 3) == 0 ? (pairRows * (Cp >> 2)) : (pairRows * Cp)), 256, 0, STREAM>>>(row, col, qPos, kPos, qUid, kUid, o.kMask,
+        W(E + ".embedPairOffsets"), W(E + ".embedPairDistances"), W(E + ".embedPairOffsetsValid"),
+        ENC_TP_ROWS.world ? ENC_TP_ROWS : wholeTokenPair(tp),
+        tq.idx, tq.mask, tk.idx, tk.mask, o.pair, sh.subsets, sh.queries, sh.keys, Cp, sh.tokens,
+        M.flag("trunk.dialect.maskPaddedKeys"));
+    };
+    if (lenW(E + ".embedPairDistances") == (size_t)3 * Cp) atomPair(&atomPairK<true>); else atomPair(&atomPairK<false>);
+  }
   float* h1 = scratch<float>("enc.h1", pairRows * Cp); float* h2 = scratch<float>("enc.h2", pairRows * Cp);
   if (chai) {                 // chai's pair MLP: two layers, no relu on its input
     linear<float, float>(o.pair, h2, pairRows, Cp, Cp, E + ".pairMlp1");
