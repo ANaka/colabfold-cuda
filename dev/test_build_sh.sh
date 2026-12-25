@@ -284,6 +284,17 @@ for o in "$SB4"/cf-af3*.o; do
   [ -f "$o.stamp" ] || { echo "FAIL: --incremental built $o with no $o.stamp, so nothing can be reused" >&2; exit 1; }
 done
 
+# Absolute and relative invocations of the same script must share object stamps.
+for script in ./build.sh build.sh "$SB4/build.sh"; do
+  : > "$SB4/bin/nvcc.log"
+  ( cd "$SB4" && PATH="$SB4/bin:/usr/bin:/bin" bash "$script" --archs=80 --incremental af3 >/dev/null )
+  want4 "same script invoked as $script" 0 0 0
+  [ "$(grep -c ' -M ' "$SB4/bin/nvcc.log")" = 3 ] || { echo "FAIL: skipped dependency checks" >&2; exit 1; }
+done
+printf '\n# edited\n' >> "$SB4/build.sh"
+run4 --incremental
+want4 "edited build script" 1 1 1
+
 printf '// only one, edited\n' > "$SB4/af3/src/only_one.cuh"
 run4 --incremental                      || { echo "FAIL: incremental rebuild failed" >&2; exit 1; }
 want4 "edit to a header only tu_one includes" 0 1 0
