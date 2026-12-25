@@ -56,6 +56,31 @@ are assigned to objects and checks the device-global scan reports. The last comm
 compiles the host launcher and checks its dependencies against the matching split.
 Omit `--dispatcher tt16` to check every launcher. The source must still match the split.
 
+For a fresh build on another machine, copy just the pin names from a
+checked build of the same revision. The exporter reads the old stub again
+to include recovered names missing from its assignments.
+
+```sh
+base="$work/base"
+python3 -B "$tools/warp-pins.py" "$base" --stage final &&
+python3 -B "$tools/warp-pins.py" "$base" --stub "$base/.sp/stub.c" --include-existing > "$work/pins.txt"
+```
+
+If both commands succeed, copy `$work/pins.txt` and add `--pin-hints /path/to/pins.txt`
+to the new build. The builder keeps only currently assignable template names,
+builds all objects from source and scans every side. A missing hint can
+cause a retry. An unnecessary active hint can change the final layout.
+Use this option on its own, without `--previous`, `--replay` or `--discover-pins`.
+
+For a first build where most side parts will need to move templates to main,
+try `--discover-pins`. It compiles temporary device images for the side parts
+with `nvcc --cubin` to find initial pins without compiling disposable host code.
+It then compiles all objects with the usual flags, scans every side again and
+retries if needed. Only the ordinary objects can be linked. Discovery reports
+are in `.sp/discovery/`. The temporary cubins are removed after scanning.
+Skip this option if few parts need a retry or the split can finish in one pass.
+It cannot be combined with `--previous` or `--replay`.
+
 Keep `--parts` fixed for comparisons. It controls which templates compile together.
 Reduce `--jobs` on shared machines. For tighter memory limits, try `--nvcc-threads 1 --split-compile 1`.
 To test the builder on small CUDA fixtures, run `python3 -B "$tools/verify-split.py"`.
@@ -78,6 +103,14 @@ Compare `cf-af3-dispatch` in the control and trial directories. Inspect the JSON
 confirm your input actually uses the rebuilt kernels. Add `--gold` to both builds if GNU gold
 is available. A successful link checks the build only. Compare outputs and warm timings separately.
 
+Use a private object cache with a fixed toolchain and system headers.
+When `CPATH`, `CPLUS_INCLUDE_PATH` or `C_INCLUDE_PATH` is set, cache hits also
+run `nvcc -M` to check for headers newly present earlier in the search path.
+This costs a preprocessing pass. Per-unit compile times exclude cache lookups.
+For changes to the toolkit or include tree
+that can affect preprocessing without changing the set of dependency paths, start
+with an empty object cache or omit `--object-cache`.
+
 For other launchers, see `warp-quick.py --help` and preview the selection with `--list`.
 In the `tin` dispatcher, `--focus` adds to the set selected by body edits. To isolate one
 existing specialization in a diagnostic build, combine `--new-only` with its exact `--focus`
@@ -88,6 +121,12 @@ For broader edits, make a complete new split in a fresh slot. With only `af3/src
 and the same host and toolchain, add `--previous "$work/base"` to reuse the checked layout
 information. The device-global scan still runs. Start fresh after changing shared dependencies,
 the submodule or toolchain. Validate any candidate with a complete build.
+
+On sm_90a the split builder keeps template kernels that directly reference
+constant banks 3 or 4 in the main module. This includes reads of initialized
+tables even when the host never updates them. The scan does not follow calls
+to out-of-line device functions. Rebuild to check an older slot for bank 3
+accesses. Replay only checks the reports saved by its original builder.
 
 ## Credits
 

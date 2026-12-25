@@ -9,6 +9,10 @@
 #define AF3_Z_F16 1
 #endif
 #include "../../cpp/featurise/standalone_api.h"
+// (the standalone featuriser's "every input is written, or its failure is" - the definition of cpp/featurise/standalone.h, word
+// for word, so the two objects share the one variable; a fold whose input another process writes never sees it set)
+#include <atomic>
+namespace lf { namespace standalone { inline std::atomic<bool> FEATURISED{false}; } }
 #include "../../cpp/featurise/run_defaults.h"
 #include <dirent.h>
 #include <future>
@@ -444,6 +448,15 @@ static int foldMain(int argc, char** argv) {
     int dirSeen = 0, dirGone = 0;
     for (int k = 0; access(idx.c_str(), R_OK) != 0; ++k) {
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af3: the input's export failed\n"); return 1; }
+      // (the featuriser of this process has ended and neither file is here: it was removed, and no wait brings it back. The
+      // case the minute below misses is a directory that went before it was first looked for - a --batch's second input, gone
+      // while the first one folded. FEATURISED is set after the last rename, so the two are looked for once more behind it.
+      // Rank 0 only: another rank's flag is set from the start, its input is written by rank 0's process - ChatGPT's review)
+      if (waitForever && mg::RANK == 0 && lf::standalone::FEATURISED.load() && access(idx.c_str(), R_OK) != 0 && access(failed.c_str(), F_OK) != 0) {
+        fprintf(stderr, "af3: the input %s was removed before it was folded (under /dev/shm: systemd-logind's RemoveIPC at the end "
+                        "of a login session? `loginctl enable-linger` keeps it)\n", inputs[which].c_str());
+        return 1;
+      }
       if (!waitForever) {}
       else if (access(inputs[which].c_str(), F_OK) == 0) { dirSeen = 1; dirGone = 0; }
       else if (dirSeen && ++dirGone > 60000) {

@@ -144,14 +144,52 @@ inline bool ltOffGridTile201(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cubla
 // Widths with a measured tile are left out by name, and so is everything under 592: the cells timed there were level (16-bit,
 // 496 tokens coop 24 -> plain 197 +0.3%, 512 +0.1%, 544 209 -> 151 +0.5%, all overlapping), while every cell from 592 up won.
 // offEnv 1: the mapped versions, 2: whatever the library, 0: never.
-// AF3_LT_PLAIN=0: this rule off, the rest as before. AF3_TC16_LT_SAY=1 prints each decision once a plan)
+// AF3_LT_PLAIN=0: this rule off, the rest as before; =2: without the strip test below. AF3_TC16_LT_SAY=1 prints each decision
+// once a plan)
+// (fable #927, off-grid generality, not a score item: among the PLAIN candidates the losers are the strips - tiles whose
+// shorter side is exactly 64 (272x64, 336x64, 352x64, 64x224 ...): one row of tiles as wide as a quarter or half of the plane. Where a
+// strip leads the site's list (656, 688) or is the first plain candidate behind coop ones (1,072 on 12.8.4), the rule above
+// took it or left the leader; now a strip is passed over like a coop tile, and a plain strip in the lead starts the rule too.
+// Candidate lists of 19 widths with every candidate timed (agent-chat/fable-scratch/927-candidates-12.8.4.txt, PDL-off
+// profile, us a call): from 592 up the first plain candidate that is no strip is within 0.8% of the width's best at 13 of 15
+// widths and equals the old pick at the other two (848, 880); it changes the pick at 656 (tile 251 -> 197), 688 (255 -> 201)
+// and 1,072 (235 -> 29). Fold timer, GH200 #2, cuBLASLt 12.8.4, 16a2 R10 S1 4 steps, 4 alternating rounds, the new tile asked
+// by AF3_TC16_LT_TILE against the default and a dead arm (the default's own tile asked), whole fold, the same bytes in every
+// arm: 648 tokens -1.18% (dead -0.02%), 680 -1.34% (dead -0.15%), 1,064 -2.24% (dead 0.00%; the coop leader itself -1.38%).
+// 13.1.1 on GH200 #1 (claude): 648 -1.2%, 680 -1.1% with the same two tiles.
+// What a strip is comes from the tile id: cublasLt.h names every id by its shape (CUBLASLT_MATMUL_TILE_272x64 = 235 ...), the
+// headers of 12.8.4 and 13.1.1 carry the same 634 ids with the same shapes (chatgpt read both packages), and the table below
+// is every id whose shorter side is exactly 64 (177 ids, as runs first..last). It is used on those two library versions
+// only; on any other, and for an id outside the table, nothing is a strip and the rule above acts alone. The asserts tie the
+// table to the header this file is compiled with. Below 592 the floor above stays: at 304 a strip in the lead is the best.
+// If only strips are left behind a coop leader the first of them is taken, as before. AF3_LT_PLAIN=2: without this test)
+inline bool ltStripTile(size_t ltVer, uint32_t tile) {
+  // (checked only where the header is one of the two mapped releases: an older toolkit may not name these tiles at all, and
+  // there the runtime version test below keeps the table unused)
+#if defined(CUBLAS_VER_MAJOR) && ((CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR == 8) || (CUBLAS_VER_MAJOR == 13 && CUBLAS_VER_MINOR == 1))
+  static_assert(CUBLASLT_MATMUL_TILE_272x64 == 235 && CUBLASLT_MATMUL_TILE_336x64 == 251 && CUBLASLT_MATMUL_TILE_352x64 == 255 &&
+                CUBLASLT_MATMUL_TILE_64x224 == 333 && CUBLASLT_MATMUL_TILE_64x272 == 338 && CUBLASLT_MATMUL_TILE_64x64 == 15 &&
+                CUBLASLT_MATMUL_TILE_128x160 == 29 && CUBLASLT_MATMUL_TILE_168x128 == 197 && CUBLASLT_MATMUL_TILE_176x128 == 201 &&
+                CUBLASLT_MATMUL_TILE_144x128 == 184, "cublasLt.h: tile ids are not the ones the #927 strip table was made from");
+#endif
+  static const uint16_t runs[][2] = {
+    {15,15}, {17,19}, {21,22}, {25,27}, {116,124}, {134,134}, {143,143}, {157,157}, {164,164}, {170,170}, {178,178},
+    {183,183}, {188,188}, {193,193}, {196,196}, {200,200}, {204,204}, {208,208}, {211,211}, {214,214}, {217,217},
+    {220,220}, {223,223}, {226,226}, {229,229}, {233,233}, {235,235}, {237,237}, {239,239}, {241,241}, {243,243},
+    {245,245}, {247,247}, {249,249}, {251,251}, {253,253}, {255,255}, {257,257}, {259,259}, {261,261}, {263,263},
+    {265,311}, {317,392} };
+  if (ltVer != 120804 && ltVer != 130101) return false;
+  for (const auto& r : runs) if (tile >= r[0] && tile <= r[1]) return true;
+  return false;
+}
 inline bool ltBenchWidth(int m) { return m == 400 || m == 416 || m == 608 || m == 800 || m == 1008 || m == 1024 || m == 1200 || m == 1408; }
 inline bool ltFirstPlain(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                          cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int offEnv, int nReq, const char* site, int m,
                          cublasLtMatmulAlgo_t* algo) {
   static const size_t ltVer = cublasLtGetVersion();
   static const bool say = getenv("AF3_TC16_LT_SAY") && atoi(getenv("AF3_TC16_LT_SAY"));
-  static const bool on = !(getenv("AF3_LT_PLAIN") && !atoi(getenv("AF3_LT_PLAIN")));
+  static const int plainEnv = getenv("AF3_LT_PLAIN") ? atoi(getenv("AF3_LT_PLAIN")) : 1;
+  static const bool on = plainEnv != 0, strips = plainEnv != 2;
   if (!on || ltBenchWidth(m) || m < 592 || nReq < 2 || nReq > 16 || !(offEnv >= 2 || (offEnv == 1 && (ltVer == 120804 || ltVer == 130101)))) return false;
   cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
   size_t ws = 0;
@@ -169,27 +207,35 @@ inline bool ltFirstPlain(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtM
            cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &c.custom, sizeof(c.custom), &s3) == CUBLAS_STATUS_SUCCESS && s3 == sizeof(c.custom);
     return c;
   };
-  bool took = false; int coop = 0; uint32_t firstTile = 0, tookTile = 0; const char* why = "no candidates";
+  bool took = false; int coop = 0, strip = 0, firstStrip = -1; uint32_t firstTile = 0, tookTile = 0; const char* why = "no candidates";
   if (got > 0) {
     const Cfg c0 = read(0);
+    const bool leadCoop = c0.ok && (c0.custom & 4u), leadStrip = c0.ok && !leadCoop && strips && ltStripTile(ltVer, c0.tile);
     // (the mapped algorithm on both versions is id 66; with offEnv 2 any id, but still one id for both candidates)
     if (!c0.ok || c0.splitk > 1) why = "the leading candidate is not a plain-request plan";
     else if (offEnv == 1 && c0.id != 66) why = "the leading candidate is not the mapped algorithm";
-    else if (!(c0.custom & 4u)) why = "the leading candidate is plain";
+    else if (!leadCoop && !leadStrip) why = "the leading candidate is plain";
     else {
-      firstTile = c0.tile; coop = 1; why = "coop candidates only";
+      firstTile = c0.tile; coop = leadCoop ? 1 : 0; strip = leadStrip ? 1 : 0; why = "coop or strip candidates only";
+      bool readAll = true;
       for (int i = 1; i < got; ++i) {
         const Cfg c = read(i);
         if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;     // (not a plan this site could take)
-        if (!c.ok) { why = "an attribute could not be read"; break; }
+        if (!c.ok) { why = "an attribute could not be read"; readAll = false; break; }
         if (c.splitk > 1 || c.id != c0.id) continue;
         if (c.custom & 4u) { ++coop; continue; }
+        if (strips && ltStripTile(ltVer, c.tile)) { ++strip; if (firstStrip < 0) firstStrip = i; continue; }   // (#927)
         *algo = res[i].algo; took = true; tookTile = c.tile; break;
+      }
+      // (#927: nothing but strips behind a coop leader - the first of them, which is what the rule took before the strip test)
+      if (!took && readAll && leadCoop && firstStrip > 0) {
+        const Cfg c = read(firstStrip);
+        *algo = res[firstStrip].algo; took = true; tookTile = c.tile; --strip;
       }
     }
   }
   if (say) {
-    if (took) fprintf(stderr, "lt plain %s m %d: tile %u for the coop tile %u (%d coop candidates passed over, cuBLASLt %zu)\n", site, m, tookTile, firstTile, coop, ltVer);
+    if (took) fprintf(stderr, "lt plain %s m %d: tile %u for the leading tile %u (%d coop and %d strip candidates passed over, cuBLASLt %zu)\n", site, m, tookTile, firstTile, coop, strip, ltVer);
     else fprintf(stderr, "lt plain %s m %d: %s, the site's own pick (cuBLASLt %zu)\n", site, m, why, ltVer);
   }
   return took;
@@ -212,8 +258,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const bool isOpm8 = (opKind == 2) && batch == 1 && (ct == CUDA_R_16F || ct == CUDA_R_8F_E4M3);     // (e4m3: AF3_OPM_P8)
   // (claude, C122) 800 pads its planes to ld 896 (pairtrack.cuh triangle8LdGran), and at that stride FAST_ACCUM pays where it lost at ld 800:
   // GH200 128 planes 0.187 -> 0.151 ms a call; the 8a fold 2681.8 -> 2650.8 ms (ABBA 2 x 4, 8/8, nvjet 160x128 either way). AF3_TC8_FA800=0: as before
+  // SXM H100 8a2 R10 ABBA: FAST_ACCUM also wins across m >= 896 (896/912/928/944: -2.65..-8.30 ms total, 15/16 trunk, 16/16 total; m=768/832/864 excluded).
   static const bool tc8Fa800Env = !(getenv("AF3_TC8_FA800") && !atoi(getenv("AF3_TC8_FA800")));
-  const bool tc8FaShape = isTc8 && ct == CUDA_R_16BF && (m >= 608 && (m < 768 || m >= 960 || (tc8Fa800Env && m == 800 && lda == 896)));
+  const bool tc8FaShape = isTc8 && ct == CUDA_R_16BF && (m >= 608 && (m < 768 || m >= 896 || (tc8Fa800Env && m == 800 && lda == 896)));
   const bool approxOk = lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   const int fast = (tc8FaShape && tc8FaEnv && approxOk) ? 1
                  : (isOpm8 && opm8FaEnv && approxOk) ? 1 : 0;
@@ -986,6 +1033,12 @@ inline const Plan* plan(cublasLtHandle_t& ltOut, int np, size_t cs, int C, int m
         for (int i = 0; timed && i < 16 && pick < 0; ++i) if (okI[i] && ids[i] == (uint32_t)timed) pick = i;
         for (size_t k = 0; k < prefIds().size() && pick < 0; ++k)
           for (int i = 0; i < 16 && pick < 0; ++i) if (okI[i] && ids[i] == (uint32_t)prefIds()[k]) pick = i;
+        // (neither id offered, and no timed id of its own: tile 24 (256 x 128) or 184 (144 x 128), only where whole tiles cover the
+        // site inside its padded rows; elsewhere they lose to the e4m3 call: 1,088 and 1,296. AF3_TC_I8_FIT=0: off)
+        static const bool fitOn = !(getenv("AF3_TC_I8_FIT") && atoi(getenv("AF3_TC_I8_FIT")) == 0) && !getenv("AF3_TC_I8_PREF") && !anyEnv;
+        const auto fits = [&](int x) { return (mm + x - 1) / x * x <= np && (mm + 127) / 128 * 128 <= np; };
+        for (int id : {24, 184})
+          for (int i = 0; fitOn && !timed && i < 16 && pick < 0; ++i) if (okI[i] && ids[i] == (uint32_t)id && fits(id == 24 ? 256 : 144)) pick = i;
         for (int i = 0; anyEnv && i < 16 && pick < 0; ++i) if (okI[i]) pick = i;
       }
       if (pick >= 0) { pl.algo = res[pick].algo; pl.tile = ids[pick]; pl.valid = true; }

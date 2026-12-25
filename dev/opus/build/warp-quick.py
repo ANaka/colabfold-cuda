@@ -4191,6 +4191,29 @@ class ObjectBank:
             with self.lock:
                 self.uncached += 1
             return call(cmd, report), False
+        dep = src.with_suffix(".d")
+
+        def included():
+            make = dep.read_text().replace("\\\n", " ")
+            target, body = make.split(":", 1)
+            inputs = set(shlex.split(body))
+            require(target.strip() == "qb-unit" and str(src) in inputs, "Unexpected CUDA dependency format")
+            inputs.remove(str(src))
+            require(
+                0 < len(inputs) <= 3000 and all(Path(f).is_absolute() for f in inputs),
+                "Unexpected header list",
+            )
+            return sorted(inputs)
+
+        def same_headers(deps):
+            # Earlier search directories can gain files without changing any recorded header.
+            if not any(k in os.environ for k in ("CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH")):
+                return True
+            probe = [tc.nvcc, *tc.flags, *extras, str(src), "-M", "-MF", str(dep), "-MT", "qb-unit"]
+            dep.unlink(missing_ok=True)
+            result = sp.run(probe, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            return result.returncode == 0 and included() == sorted(deps)
+
         key = digest(encode(["warp-object-1", tc.identity, digest(code), src.name, extras]))
         p = self.root / ("qb-" + key)
         meta = p.with_suffix(".json")
@@ -4213,7 +4236,11 @@ class ObjectBank:
                     and obj.stat().st_size <= 32 * 1024 * 1024
                 ):
                     raw = obj.read_bytes()
-                    if raw.startswith(b"\x7fELF") and digest(raw) == record["object_sha256"]:
+                    if (
+                        raw.startswith(b"\x7fELF")
+                        and digest(raw) == record["object_sha256"]
+                        and same_headers(deps)
+                    ):
                         replace(out, raw)
                         replace(report, msg)
                         with self.lock:
@@ -4221,19 +4248,10 @@ class ObjectBank:
                         return 0.0, True
             except (OSError, ValueError, TypeError, KeyError):
                 pass
-        dep = src.with_suffix(".d")
+        dep.unlink(missing_ok=True)
         dt = call(cmd + ["-MD", "-MF", str(dep), "-MT", "qb-unit"], report)
         try:
-            make = dep.read_text().replace("\\\n", " ")
-            target, body = make.split(":", 1)
-            inputs = set(shlex.split(body))
-            require(target.strip() == "qb-unit" and str(src) in inputs, "Unexpected CUDA dependency format")
-            inputs.remove(str(src))
-            require(
-                0 < len(inputs) <= 3000 and all(Path(f).is_absolute() for f in inputs),
-                "Unexpected header list",
-            )
-            deps = self.dependencies(sorted(inputs))
+            deps = self.dependencies(included())
             msg = report.read_text(errors="replace")
             raw = out.read_bytes()
             value = encode(

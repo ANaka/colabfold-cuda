@@ -2854,7 +2854,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     const int smC = tri90::smCount();
                     const int gRowsC16 = (int)(((size_t)5 * period + 15) & ~(size_t)15);
                     const bool gaaBcast8 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv >= 0 ? (gaaBcastEnv != 0)
-                        : (period >= 384 && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
+                        : (period >= (smC == 132 ? 352 : 384) && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
                     static const int gaaShCond8Env = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : -1;
                     const bool gaaShCond8 = DT_ACT_F16 && gaaR72 && (gaaShCond8Env >= 0 ? (gaaShCond8Env > 0)
                         : (period > 5 * smC && period <= 8 * smC));
@@ -2978,10 +2978,10 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                   const bool gaaA2 = gaaA2Env && lfmath::allowApprox2();
                   if (DT_ACT_F16 && !(v8 && gaaA2)) { fprintf(stderr, "DT_ACT_F16 requires W32K V8 FAST_A2 (f16)\n"); lfExit(1); }
                   static const int gaaBcastEnv16 = getenv("AF3_GAA_BCAST") ? atoi(getenv("AF3_GAA_BCAST")) : -1;
-                  const bool gaaBcast16 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv16 >= 0 ? (gaaBcastEnv16 != 0)
-                      : (period >= 360 && period <= 5 * tri90::smCount()));
-                  static const int gaaShCond16Env = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : -1;
                   const int smC16 = tri90::smCount();
+                  const bool gaaBcast16 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv16 >= 0 ? (gaaBcastEnv16 != 0)
+                      : (period >= (smC16 == 132 ? 352 : 360) && period <= 5 * smC16));
+                  static const int gaaShCond16Env = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : -1;
                   const bool w8lt5 = ((period + 8 * smC16 - 1) / (8 * smC16)) < ((period + 5 * smC16 - 1) / (5 * smC16));
                   const bool gaaShCond16 = DT_ACT_F16 && gaaR72 && !(v8 && ADALN_X8 && pdl8) &&
                       (gaaShCond16Env >= 0 ? (gaaShCond16Env > 0) : (w8lt5 && period <= 1408));

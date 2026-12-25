@@ -129,6 +129,47 @@ def check_token_epilogues():
     print("Token epilogue checks passed")
 
 
+def check_header_order(tmp):
+    """A new higher-priority header leaves the previous dependency byte-identical."""
+    quick = here / "warp-quick.py"
+    if not quick.is_file():
+        return
+    import os
+    from unittest.mock import patch
+
+    q = runpy.run_path(str(quick))
+    a, b = tmp / "include-first", tmp / "include-second"
+    a.mkdir()
+    b.mkdir()
+    src = tmp / "sample.cu"
+    src.write_text('#include <tile_value.h>\nextern "C" __global__ void tile(int *p) { *p = value; }\n')
+    early, late = a / "tile_value.h", b / "tile_value.h"
+
+    def check(hit):
+        bank = q["ObjectBank"](tmp / "objects")
+        try:
+            _, used = bank.compile(tc, src, tmp / "sample.o", tmp / "sample.log", ("-Xptxas=-v",))
+        finally:
+            bank.close()
+        if used != hit:
+            raise RuntimeError(f"Expected cache hit={hit} with first header present={early.exists()}")
+
+    with patch.dict(os.environ, CPATH=os.pathsep.join((str(a), str(b)))):
+        tc = q["Toolchain"].detect()
+        late.write_text("constexpr int value = 1;\n")
+        check(False)
+        check(True)
+        late.write_text("constexpr int value = 2;\n")
+        check(False)
+        check(True)
+        early.write_text("constexpr int value = 3;\n")
+        check(False)
+        check(True)
+        early.unlink()
+        check(False)
+        check(True)
+
+
 def check_registration_tail(base, tmp):
     """Truncate a private copy around a device-global kernel and compare the assignments."""
     v = runpy.run_path(str(script))
@@ -186,6 +227,7 @@ def test():
     check_quick_helpers()
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
+        check_header_order(tmp.resolve())
         src = tmp / "input"
         p = src / "af3/src"
         for name in ("af3/src", "cpp/featurise", "ef2/src", "af2/src", "plm"):
@@ -259,6 +301,50 @@ void launch(Param a) {
                 raise RuntimeError("Expected 12 CUDA functions")
             return result
 
+        discovery = tmp / "discovery"
+        out = call(*opts, "--slot", discovery, "--jobs", "2", "--discover-pins")
+        print(out)
+        reports = discovery / ".sp/discovery"
+        if out.count("Probed part") != 2 or out.count("Compiled part") != 3 or "Repeating with" in out:
+            raise RuntimeError("Expected two device probes and one complete object pass")
+        if {p.name for p in reports.glob("*.csv")} != {"p1.csv", "p2.csv"}:
+            raise RuntimeError("Missing or unexpected discovery timings")
+        for pinfile in (reports / "pins", discovery / ".sp-pin"):
+            if pinfile.read_bytes() != (same / ".sp-pin").read_bytes():
+                raise RuntimeError("Discovery missed a pin")
+        if any(reports.glob("*.cubin")) or instructions(discovery) != instructions(same):
+            raise RuntimeError("Unexpected intermediate images or different linked instructions")
+        print(call("--replay", discovery))
+        invalid = tmp / "bad-discovery"
+        call(*opts, "--slot", invalid, "--discover-pins", "--previous", base, expected=False)
+        call("--replay", discovery, "--discover-pins", expected=False)
+        if invalid.exists():
+            raise RuntimeError("Discovery accepted with a previous assignment")
+
+        hints = tmp / "pins.txt"
+        exported = sp.check_output(
+            [sys.executable, "-B", str(here / "warp-pins.py"), base, "--stub", base / ".sp/stub.c", "--include-existing"]
+        )
+        hints.write_bytes(exported + b"_Z6absentv\n")
+        seeded = tmp / "hints"
+        out = call(*opts, "--slot", seeded, "--pin-hints", hints)
+        if out.count("Compiled part") != 3 or "Probed part" in out:
+            raise RuntimeError("Expected one complete object pass from text hints")
+        if (seeded / ".sp-pin").read_bytes() != (same / ".sp-pin").read_bytes():
+            raise RuntimeError("Stale hints survived the current assignment")
+        if instructions(seeded) != instructions(same):
+            raise RuntimeError("Different linked instructions with hints")
+        print(call("--replay", seeded))
+        hints.write_bytes(b"")
+        empty = tmp / "empty-hints"
+        out = call(*opts, "--slot", empty, "--pin-hints", hints)
+        if "Repeating with" not in out or instructions(empty) != instructions(same):
+            raise RuntimeError("Failed to recover a missing hint")
+        hints.write_text("invalid hint\n")
+        call(*opts, "--slot", invalid, "--pin-hints", hints, expected=False)
+        if invalid.exists():
+            raise RuntimeError("Bad hints reached staging")
+
         candidate = instructions(same)
         if candidate != instructions(new) or candidate == instructions(base):
             raise RuntimeError("Edited code did not match across the two build methods")
@@ -320,6 +406,25 @@ void launch(Param a) {
             print(call("--replay", control))
             if (control / ".sp/pass1.p0.csv").exists() or instructions(extra) != instructions(control):
                 raise RuntimeError("Retry and fresh compilation disagree")
+
+        # Same template names, now reading host-updated constants on both sides.
+        constants = code.replace("__device__ int counter;", """__device__ int counter;
+__constant__ int scale, table[64];
+void update(int s, const int* t) {
+    cudaMemcpyToSymbol(scale, &s, sizeof(s));
+    cudaMemcpyToSymbol(table, t, sizeof(table));
+}""").replace("a.p[threadIdx.x]=C;", """int v = C;
+    if constexpr(C==8) v += scale;
+    if constexpr(C==10) v += table[threadIdx.x & 63];
+    a.p[threadIdx.x] = v;""")
+        (p / "af3.cu").write_text(constants)
+        for label, args in [("cold", opts), ("warm", fast)]:
+            slot = tmp / ("constants-" + label)
+            print(call(*args, "--slot", slot, "--jobs", "2"))
+            print(call("--replay", slot))
+            main = (slot / ".sp/part0.syms").read_text()
+            if set(re.findall(r"demoILi(\d+)E", main)) != {"3", "8", "10"}:
+                raise RuntimeError(f"Unexpected {label} constant ownership: {main}")
 
         (p / "af3.cu").write_text("this input should fail compilation\n" + code)
         invalid = tmp / "invalid"
