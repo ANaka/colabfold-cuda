@@ -667,7 +667,8 @@ inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = 
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
-inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
+inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr,
+                       bool skipTrunk = false) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
   t.C = (int)M.meta("trunk.embedder.pairChannels");
@@ -703,7 +704,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // drawn however shallow the alignment, so its buffers are sized for every row. A --max-msa below 1,024 caps the count
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
   if (t.native) { if (M.meta("batch.numMsa") >= 1024) t.S = t.P; t.drawn = t.P > 1; }
-  t.slot = t.slot && t.drawn && !t.native;
+  t.slot = !skipTrunk && t.slot && t.drawn && !t.native;
   t.Smax = t.S;
   if (t.slot) {
     lf::MsaPoolView pool;
@@ -767,6 +768,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     t.single = dalloc((size_t)t.n * t.Cs);
     t.inPlaceRecycle = true; t.prevPair = nullptr; t.prevSingle = dalloc((size_t)t.n * t.Cs);
     CK(cudaMemsetAsync(t.pair, 0, slab, STREAM));
+  } else if (skipTrunk) {
+  t.pair = pairAlloc(); t.single = dalloc((size_t)t.n * t.Cs);
+  t.inPlaceRecycle = true; t.prevPair = nullptr; t.prevSingle = nullptr;
   } else {
   t.pair = pairAlloc(); t.single = dalloc((size_t)t.n * t.Cs);
   trunkMsa(t);
@@ -779,7 +783,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.prevSingle = dalloc((size_t)t.n * t.Cs);
   CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, (t.inPlaceRecycle ? pairs * t.C : prevElems) * e, STREAM));
   }
-  CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
+  if (t.prevSingle) CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
   if (targetFeatDev) {
     t.targetFeat = dalloc((size_t)t.n * t.F);
     CK(cudaMemcpyAsync(t.targetFeat, targetFeatDev, (size_t)t.n * t.F * 4, cudaMemcpyDeviceToDevice, STREAM));
@@ -789,6 +793,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.seqMask = const_cast<float*>(Fdev("batch.seqMask"));
   t.pairMask = dalloc(pairs);
   outerMaskK<<<blocks(pairs), 256, 0, STREAM>>>(t.seqMask, t.pairMask, t.n);
+  if (skipTrunk) return t;
   // The trunk's own S rows, widened from the pool (batch.msaPacked, msa_draw.h) - the first S here, and a pass's own
   // draw from drawMsa where the rows are drawn. The pool never goes to the device: 16384 rows of a large fold would
   // be 1.6 GB beside its pair.

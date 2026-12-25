@@ -792,6 +792,93 @@ inline void writeNpy(const std::string& path, const std::vector<float>& data, co
   fwrite(data.data(), sizeof(float), data.size(), f);
   closeNpy(f, path);
 }
+// Stream a C-order float32 .npy file directly into device memory in fixed 16 MiB chunks so peak host RAM stays O(1).
+inline bool readNpyToDevice(const std::string& path, float* dst, const std::vector<size_t>& expectedShape,
+                            cudaStream_t stream = STREAM) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) { fprintf(stderr, "cannot open %s\n", path.c_str()); return false; }
+  unsigned char magic[8];
+  if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "\x93NUMPY", 6) != 0) {
+    fprintf(stderr, "%s: not a .npy file\n", path.c_str()); fclose(f); return false;
+  }
+  uint32_t headerLen = 0;
+  if (magic[6] == 1) {
+    uint16_t h16 = 0;
+    if (fread(&h16, 2, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); fclose(f); return false; }
+    headerLen = h16;
+  } else if (magic[6] == 2 || magic[6] == 3) {
+    if (fread(&headerLen, 4, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); fclose(f); return false; }
+  } else {
+    fprintf(stderr, "%s: unsupported .npy version %u.%u\n", path.c_str(), (unsigned)magic[6], (unsigned)magic[7]);
+    fclose(f); return false;
+  }
+  std::string hdr(headerLen, '\0');
+  if (fread(hdr.data(), 1, headerLen, f) != headerLen) {
+    fprintf(stderr, "%s: truncated header\n", path.c_str()); fclose(f); return false;
+  }
+  const bool f32 = hdr.find("'<f4'") != std::string::npos || hdr.find("\"<f4\"") != std::string::npos ||
+                   hdr.find("'=f4'") != std::string::npos || hdr.find("\"=f4\"") != std::string::npos ||
+                   hdr.find("'|f4'") != std::string::npos || hdr.find("\"|f4\"") != std::string::npos;
+  if (!f32) {
+    fprintf(stderr, "%s: expected float32 (<f4) .npy, got header: %s\n", path.c_str(), hdr.c_str());
+    fclose(f); return false;
+  }
+  if (hdr.find("'fortran_order': False") == std::string::npos && hdr.find("\"fortran_order\": False") == std::string::npos) {
+    fprintf(stderr, "%s: expected C-order (fortran_order: False) .npy\n", path.c_str()); fclose(f); return false;
+  }
+  size_t sp = hdr.find("'shape'");
+  if (sp == std::string::npos) sp = hdr.find("\"shape\"");
+  size_t lp = sp == std::string::npos ? std::string::npos : hdr.find('(', sp);
+  size_t rp = lp == std::string::npos ? std::string::npos : hdr.find(')', lp);
+  if (lp == std::string::npos || rp == std::string::npos) {
+    fprintf(stderr, "%s: cannot parse shape from header\n", path.c_str()); fclose(f); return false;
+  }
+  std::vector<size_t> got;
+  std::string body = hdr.substr(lp + 1, rp - lp - 1);
+  for (size_t pos = 0; pos < body.size(); ) {
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == ',' || body[pos] == '\t')) ++pos;
+    if (pos >= body.size()) break;
+    char* end = nullptr;
+    unsigned long long d = strtoull(body.c_str() + pos, &end, 10);
+    if (end == body.c_str() + pos) { fprintf(stderr, "%s: invalid shape tuple\n", path.c_str()); fclose(f); return false; }
+    got.push_back((size_t)d);
+    pos = (size_t)(end - body.c_str());
+  }
+  if (got != expectedShape) {
+    auto fmt = [](const std::vector<size_t>& v) {
+      std::string r = "(";
+      for (size_t i = 0; i < v.size(); ++i) r += (i ? ", " : "") + std::to_string(v[i]);
+      return r + ")";
+    };
+    fprintf(stderr, "%s: shape mismatch, got %s expected %s\n", path.c_str(), fmt(got).c_str(), fmt(expectedShape).c_str());
+    fclose(f); return false;
+  }
+  size_t total = 1;
+  for (size_t d : expectedShape) {
+    if (d && total > SIZE_MAX / d) { fprintf(stderr, "%s: shape overflow\n", path.c_str()); fclose(f); return false; }
+    total *= d;
+  }
+  constexpr size_t kChunk = 4u << 20;  // 4M floats = 16 MiB
+  std::vector<float> buf(std::min(total, kChunk));
+  size_t offset = 0;
+  while (offset < total) {
+    size_t want = std::min(buf.size(), total - offset);
+    size_t gotN = fread(buf.data(), sizeof(float), want, f);
+    if (gotN != want) {
+      fprintf(stderr, "%s: truncated data (read %zu of %zu floats)\n", path.c_str(), offset + gotN, total);
+      fclose(f); return false;
+    }
+    CK(cudaMemcpyAsync(dst + offset, buf.data(), want * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    offset += want;
+  }
+  if (fgetc(f) != EOF) {
+    fprintf(stderr, "%s: unexpected trailing bytes after %zu floats\n", path.c_str(), total);
+    fclose(f); return false;
+  }
+  fclose(f);
+  return true;
+}
 // ---------------------------------------------------------------- af3-any-model's published blobs
 // sokrypton/af3-any-model on Hugging Face publishes each model as ONE zstd-compressed stream of haiku records
 // (alphafold3/model/params.py encode_record: <5i> scope, name, dtype, shape lengths and the payload's bytes,

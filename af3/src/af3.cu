@@ -168,6 +168,7 @@ static int foldMain(int argc, char** argv) {
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool embeddingsOnly = false, pairFp32 = false;
   bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
+  std::string loadPairPath, loadSinglePath;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, framesDir, esmBundle;
   std::vector<uint64_t> seedsArg;
   bool savePlm = false;
@@ -204,6 +205,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
     else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
+    else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) loadPairPath = argv[i] + 22;
+    else if (!strncmp(argv[i], "--load-single-embedding=", 24)) loadSinglePath = argv[i] + 24;
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!seedFlag(argv[i] + 7, seed)) return 1; }
@@ -226,6 +229,15 @@ static int foldMain(int argc, char** argv) {
   }
   if (savePlm && !serveDir.empty()) {     // (refused here, not by every job the server is handed)
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower: not --serve\n"); return 1;
+  }
+  if (loadPairPath.empty() != loadSinglePath.empty()) {
+    fprintf(stderr, "--load-pair-embedding and --load-single-embedding must be given together\n"); return 1;
+  }
+  if (!loadPairPath.empty() && !serveDir.empty()) {
+    fprintf(stderr, "--load-pair-embedding is a job's flag, not the server's\n"); return 1;
+  }
+  if (!loadPairPath.empty() && (embeddingsOnly || mg::WORLD > 1 || !affinityChain.empty())) {
+    fprintf(stderr, "--load-pair-embedding cannot be combined with --embeddings-only, --affinity, or multi-GPU\n"); return 1;
   }
   if (embeddingsOnly && (!framesDir.empty() || !serveDir.empty() || saveDistogram)) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
@@ -270,6 +282,9 @@ static int foldMain(int argc, char** argv) {
   }
   if (inputs.size() > 1 && outs.size() != inputs.size()) {
     fprintf(stderr, "%zu inputs and %zu --out paths: a batch names one output per input\n", inputs.size(), outs.size()); return 1;
+  }
+  if (!loadPairPath.empty() && inputs.size() != 1) {
+    fprintf(stderr, "--load-pair-embedding takes one input\n"); return 1;
   }
   if (!bundleDir.empty() != !family.empty()) { fprintf(stderr, "--weights and --family go together\n"); return 1; }
   for (const std::string& d : {bundleDir, esmBundle})
@@ -538,10 +553,11 @@ static int foldMain(int argc, char** argv) {
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
+  const bool loadEmbeddings = !loadPairPath.empty();
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                                  !saveEmbeddings && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
-  if (mg::WORLD == 1 && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
+                                  !saveEmbeddings && !loadEmbeddings && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+  if (mg::WORLD == 1 && !loadEmbeddings && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null" || inputs.size() != 1 ||
                   !M.flag("trunk.dialect.chaiTokenEmbedding") || M.has("batch.esmEmbeddings") || !M.len("esm.chainLengths"))) {
@@ -610,8 +626,8 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
-  const bool allowPair16 = fast && !pairFp32;
-  t = makeTrunk(nullptr, msaCap, allowPair16, tfDev);
+  const bool allowPair16 = fast && !pairFp32 && !loadEmbeddings;
+  t = makeTrunk(nullptr, msaCap, allowPair16, tfDev, loadEmbeddings);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -667,11 +683,11 @@ static int foldMain(int argc, char** argv) {
   // an AF3 dump - every seed's trunk is the same trunk, and it is run once for all of them as before.
   std::vector<std::vector<uint64_t>> seedGroups;
   // (several GPUs keep one trunk: their ranks are dealt out of the trunk's pair once it is done - not yet a trunk a seed)
-  if ((t.drawn || mcPossible) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
+  if (!loadEmbeddings && (t.drawn || mcPossible) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
   else seedGroups.push_back(seedList);
   const int G = (int)seedGroups.size();
   if (G > 1) printf("trunk: one a seed (%d seeds), each drawing its own MSA rows\n", G);
-  else if ((t.drawn || mcPossible) && seedList.size() > 1)
+  else if (!loadEmbeddings && (t.drawn || mcPossible) && seedList.size() > 1)
     printf("trunk: one for every seed on several GPUs, its MSA rows drawn from seed %llu's stream\n", (unsigned long long)seedList[0]);
   auto foldStart = std::chrono::steady_clock::now();
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
@@ -781,6 +797,14 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
+    if (loadEmbeddings) {
+      if (!readNpyToDevice(loadSinglePath, t.single, {(size_t)t.n, (size_t)t.Cs}) ||
+          !readNpyToDevice(loadPairPath, t.pair, {(size_t)t.n, (size_t)t.n, (size_t)t.C}))
+        return 1;
+      TRUNK_PAIR16 = false;
+      passesRun = 0;
+      printf("trunk: bypassed (loaded %s, %s)\n", loadSinglePath.c_str(), loadPairPath.c_str());
+    } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     LEVERS.clear(); MEM_PHASE = "trunk";
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
@@ -856,6 +880,7 @@ static int foldMain(int argc, char** argv) {
     }
     if (!sharded(t)) releaseTrunkMsa(t);
     memReport("trunk: passes done");
+    }
     // 🔴 THE PAIR STAYS bf16 PAST THE TRUNK on a card short of room, where every reader after it takes bf16 rows
     // (the distogram's contacts, the streamed diffusion preparation, the confidence head): the f32 pair it was widened
     // into was the fold's largest tensor past the trunk - 18.4 GB at 6,000 tokens, 51 at 10,000 - and the widening
@@ -1775,7 +1800,8 @@ static int foldMain(int argc, char** argv) {
     // though they were not there
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
-    const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
+    const bool embeddings0 = saveEmbeddings, embeddingsOnly0 = embeddingsOnly, pairFp320 = pairFp32, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
+    const std::string loadPair0 = loadPairPath, loadSingle0 = loadSinglePath;
     const std::string msaDraw0 = MSA_DRAW;
     // 🔴 THE SERVER'S OWN --seed IS AN EXPLICIT SEED, AND AN EXPLICIT SEED WINS OVER A JOB'S modelSeeds - as a cold
     // fold's does (seedGiven above). Each job set seedGiven from its OWN flags alone, so `cf-af3 --batch=<file>
@@ -1786,7 +1812,8 @@ static int foldMain(int argc, char** argv) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
-      saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
+      saveEmbeddings = embeddings0; embeddingsOnly = embeddingsOnly0; pairFp32 = pairFp320; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
+      loadPairPath = loadPair0; loadSinglePath = loadSingle0;
       framesDir.clear(); affinityChain.clear(); fastAffinity = false;
       bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
@@ -1804,6 +1831,10 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
         else if (f == "--save-embeddings") saveEmbeddings = true;
+        else if (f == "--embeddings-only") { embeddingsOnly = true; saveEmbeddings = true; }
+        else if (f == "--pair-precision=fp32") pairFp32 = true;
+        else if (!f.compare(0, 22, "--load-pair-embedding=")) loadPairPath = f.substr(22);
+        else if (!f.compare(0, 24, "--load-single-embedding=")) loadSinglePath = f.substr(24);
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
         else if (f == "--fast-affinity") fastAffinity = true;
@@ -1824,6 +1855,12 @@ static int foldMain(int argc, char** argv) {
       if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
       seedGiven = jobSeed || seedGiven0; seedNow = jobSeed ? seed : seedArg;
       if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
+      if (loadPairPath.empty() != loadSinglePath.empty()) { fprintf(stderr, "--load-pair-embedding and --load-single-embedding must be given together\n"); return 1; }
+      if (!loadPairPath.empty() && (embeddingsOnly || !affinityChain.empty())) { fprintf(stderr, "--load-pair-embedding cannot be combined with --embeddings-only or --affinity\n"); return 1; }
+      if (pairFp32 && !embeddingsOnly) { fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1; }
+      if (embeddingsOnly && (!framesDir.empty() || saveDistogram || !affinityChain.empty() || out == "/dev/null" || samples != 1 || seedsArg.size() > 1)) {
+        fprintf(stderr, "--embeddings-only requires one seed, one sample, an output path, and no frames/distogram/affinity\n"); return 1;
+      }
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
@@ -1874,7 +1911,8 @@ int main(int argc, char** argv) {
     if (world > 1)
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||
-            !strncmp(argv[i], "--save-", 7) || !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)) {
+            !strncmp(argv[i], "--save-", 7) || !strncmp(argv[i], "--load-", 7) ||
+            !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }
     mg::launch(world);
