@@ -40,6 +40,7 @@ and may need two compiler passes. If a scan moves templates to the main object,
 the next pass recompiles main and the affected side parts. It keeps a clean side
 object only when both its generated files match within this build. Each pass
 still scans every side object. The split never imports CUDA objects from a previous slot.
+Logs and timing files for replaced parts are archived under the pass that compiled them.
 
 ```bash
 tools=dev/opus/build
@@ -94,3 +95,5 @@ The split uses Fable’s partitioning work. [KITE](https://github.com/sokrypton/
 and [ANaka](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7967519731) contributed
 worker scheduling and validation. [DANIAL](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7955398522)
 identified the missing flash attention hint declaration.
+[tlpinney](https://github.com/sokrypton/colabfold-agents/issues/2#issuecomment-7972839671)
+previously demonstrated reuse of unchanged side parts across retries.

@@ -365,6 +365,7 @@ def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_thread
     # The staged source, wrapper and flags stay fixed within this invocation.
     # On a retry, only reuse clean side parts with identical generated inputs.
     clean = {}
+    producer = {i: 1 for i in ids}
     for attempt in range(1, 4):
         (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
         if not ready:
@@ -377,7 +378,8 @@ def split_build(src, root, previous, n, overlap=False, *, jobs=None, nvcc_thread
                     print(f"Recompiling {len(rebuild)} of {len(ids)} parts", flush=True)
                     for i in rebuild:
                         for ext in ("csv", "log"):
-                            (folder / f"p{i}.{ext}").rename(folder / f"pass{attempt-1}.p{i}.{ext}")
+                            (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
+                        producer[i] = attempt
                 list(pool.map(compile_part, rebuild))
             ready = False
             results = list(pool.map(lambda i: scan(folder, i), range(1, n + 1)))
