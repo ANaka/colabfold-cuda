@@ -3001,6 +3001,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= 240;
 #endif
         uint8_t* vt8 = vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
+        // GeForce Blackwell, v not written transposed (--no-fp8): gridInK at 16 warps and 16-column stages, 256 rows a block, from 3.5
+        // waves of such blocks (#136: fewer lose to a thin last wave at 221, 256 and 300 tokens on 170 SMs). The same bytes
+#ifndef LF_GRID_IN_WIDE
+#define LF_GRID_IN_WIDE 1
+#endif
+        const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
@@ -3038,21 +3044,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                                  heads, stride, tr && swapBias, kv8, vt8, r0 * n, r0 * n + prs))) {
             if (vtTc5) { vtDone = false; vt8 = nullptr; }
             gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                      false, vt8, r0 * n, r0 * n + prs);
+                      wideIn(pairs), vt8, r0 * n, r0 * n + prs);
           }
         } else {
           if (!(vtTc5 && tc5fp8::gridInTc1Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
                                                  gateBias, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr,
                                                  0, 0, false, kv8, vt8, 0, SIZE_MAX))) {
             if (vtTc5) { vtDone = false; vt8 = nullptr; }
-            gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, false, vt8);
+            gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8);
           }
         }
 #else
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                    false, vt8, r0 * n, r0 * n + prs);
-        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, false, vt8);
+                    wideIn(pairs), vt8, r0 * n, r0 * n + prs);
+        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8);
 #endif
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
