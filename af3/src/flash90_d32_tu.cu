@@ -23,8 +23,6 @@ thread_local unsigned* gPvOvf = nullptr;
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
   fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 static inline void lfExit(int c) { exit(c); }
-static inline bool hopperKernels() { return true; }
-static inline int h90Min() { return 64; }
 static inline bool pdlOn() { return gPdl3; }
 static inline bool approxOn() { return gApprox; }
 static inline unsigned* d32PvOvf() { return gPvOvf; }
