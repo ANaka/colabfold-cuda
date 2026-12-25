@@ -1917,11 +1917,30 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
     default: gridInAt<GI_WARPS, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
   }
 }
+// GeForce Blackwell, --fp8 --approx: AF3's projection with q, k and v on e4m3 MMAs with f16 sums, the gate on HMMA.F16 and the
+// bias on f32 sums, two 8-warp blocks an SM where gridInK seats one (gridIn8hSm12K, gin8h12_tu.cu; its host half
+// gin8h12host.cuh) - cf-af3's unit alone (LF_AF3_MAIN_TU: what else includes this header links no gin8h12_tu.cu);
+// --define=LF_GRIDIN8H_SM12=0: base bit-exact (its lines numbered as base's again below)
+#ifndef LF_GRIDIN8H_SM12
+#define LF_GRIDIN8H_SM12 1
+#endif
+#if LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU)
+#include "gin8h12host.cuh"
+#endif
+#if !(LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU))
+#line 1919
+#endif
 template <int C = 128>
 inline void gridIn128(const float* pair, const std::string& pre, const std::string& wq, half* out, int n, size_t q0,
                       size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr, int heads = 0,
                       int stride = 0, bool swap = false, uint8_t* kv8 = nullptr, const float* qb = nullptr,
                       bool wide = false, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
+#if LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU)
+  if (gin8h12::run<C>(pair, pre, wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, wide, vt8, wlo, whi)) return;
+#endif
+#if !(LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU))
+#line 1924
+#endif
   gridInRaw<C>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(wq), qb ? qb - 3 * C : nullptr, out, n, q0, rows, tr, Wb, bias,
                heads, stride, swap, kv8, wide, vt8, wlo, whi);
 }
