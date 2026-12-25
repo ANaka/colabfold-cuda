@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Two views of kernel intervals from an nsys trace.
+"""Inspect kernel intervals from an nsys trace.
 
   nsys profile -o /tmp/p --force-overwrite true --trace=cuda --cuda-graph-trace=node <cmd>
   nsys export --type sqlite -o /tmp/p.sqlite --force-overwrite true /tmp/p.nsys-rep
   dev/opus/prof.py /tmp/p.sqlite [N]             # top N kernels of the estimated last fold
   dev/opus/prof.py /tmp/p.sqlite --seq tok90K 30 # start, end and newly covered time (+us)
+  dev/opus/prof.py /tmp/p.sqlite --joint A B     # coverage of two exact short names
   dev/opus/prof.py /tmp/p.sqlite --window-ns START END  # use known trace timestamps instead
 
 The last fold is estimated from the largest gap in recorded kernel coverage (latest
@@ -14,6 +15,11 @@ even those before the displayed sequence. --seq selects the middle match in the
 trace or the specified window. Use one GPU and process. All streams are pooled
 in start order (longest first on ties). This excludes idle gaps and cannot
 establish a critical path or predict the savings from removing a kernel.
+
+--joint uses the same fold or window as the top table. A and B follow argument
+order. Each value counts a nanosecond at most once, even with simultaneous
+launches of the same name. All grid shapes sharing the short name are pooled.
+Overlap in a trace does not imply simultaneous residency on one SM.
 """
 import argparse
 import collections
@@ -34,7 +40,9 @@ def coverage(rows):
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("trace", type=Path)
 parser.add_argument("top", type=int, nargs="?", default=30)
-parser.add_argument("--seq", nargs="+", metavar="NAME", help="show a sequence around NAME (optional count after NAME)")
+view = parser.add_mutually_exclusive_group()
+view.add_argument("--seq", nargs="+", metavar="NAME", help="show a sequence around NAME (optional count after NAME)")
+view.add_argument("--joint", nargs=2, metavar=("A", "B"), help="report overlap and union of A and B in ns")
 parser.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
                     help="clip intervals to [START, END) in trace nanoseconds and skip gap selection")
 args = parser.parse_args()
@@ -88,5 +96,20 @@ agg = collections.Counter(); cnt = collections.Counter()
 for a, b, nm, *_ in fold: agg[nm] += (b - a) / 1e6; cnt[nm] += 1
 span = max(r[1] for r in fold) - fold[0][0]
 print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, span / 1e6, sum(agg.values()), reason))
+if args.joint:
+    a, b = args.joint
+    if a == b:
+        parser.error("expected two distinct kernel names")
+    for name in (a, b):
+        if name not in cnt:
+            sys.exit("no kernel named " + name + " in " + label)
+
+    def covered(*names):
+        selected = [r for r in fold if r[2] in names]
+        return sum(added for _, _, added in coverage(selected))
+
+    left, right, both = covered(a), covered(b), covered(a, b)
+    print(f"joint ns: A={left} B={right} overlap={left + right - both} union={both}")
+    sys.exit()
 for nm, v in agg.most_common(args.top):
     print("%8.1f ms %7d  %8.2f us  %s" % (v, cnt[nm], v * 1e3 / cnt[nm], nm[:80]))
