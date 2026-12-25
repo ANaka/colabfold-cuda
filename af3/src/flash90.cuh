@@ -1477,6 +1477,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #ifndef LF_KEEPKV_TAIL
 #define LF_KEEPKV_TAIL 1
 #endif
+#ifndef LF_Q6FOLD_TMA4
+#define LF_Q6FOLD_TMA4 1
+#endif
             if (LF_KEEPKV_TAIL && n >= 385 && n <= 400) {
               const CUtensorMap mTBias = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
                   { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
@@ -1484,6 +1487,22 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
               const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
                   dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+              if (LF_Q6FOLD_TMA4) {
+                // WARP 39a8d5b0 #943: 4D TMA maps for flash90K_q6Fold K+V (16 KB in 1 tma4) and Q (8 KB in 2 tma4s)
+                // stored in unused 16-bit Params slots p.mq8 (K+V) and p.mg (Q); p.bHint=1 signals validity.
+                const cuuint32_t boxK4[] = { 32u, (cuuint32_t)BK, 2u, 2u };
+                const cuuint32_t boxQ4[] = { 32u, (cuuint32_t)BQ, 1u, 2u };
+                const cuuint32_t step4[] = { 1u, 1u, 1u, 1u };
+                const CUresult rK = tc5a::encoder()(&p.mq8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                    const_cast<half*>(qkvg + at * rowS), shape, pitch, boxK4, step4,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                    CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                const CUresult rQ = tc5a::encoder()(&p.mg, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                    const_cast<half*>(qkvg + at * rowS), shape, pitch, boxQ4, step4,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                    CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                if (rK == CUDA_SUCCESS && rQ == CUDA_SUCCESS) p.bHint = 1;
+              }
               launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, STREAM, usePdl3);
             } else {
               launchKeepKVHaccTU(p, sms, false, last, STREAM, usePdl3);
