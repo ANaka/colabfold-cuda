@@ -48,7 +48,51 @@ inline double oneChannelFrom() {
 #ifndef LF_TC_SM12_TILES
 #define LF_TC_SM12_TILES 1
 #endif
-inline int bf16Tile(int m, int n, int k) {
+// ...and an H100 or H200 of 132 SMs, more than 128 channels: cuBLAS's own pick for the 16-bit product is 6 to 37% behind the best offer at
+// most sizes, and the rows' stride matters as much as the tile. M x M x M at 256 channels, us a call, cuBLAS on rows of M rounded to 16 /
+// the best offer on rows rounded to 64: 400 121 / 99, 648 458 / 291, 800 591 / 461, 1,000 964 / 770, 1,200 1,555 / 1,342, 1,400 2,357 /
+// 2,053; every M from 200 to 1,408 in 8s, the median of four rounds in both orders, 12.5% less on average. The pair's tile grid runs
+// flat only over planes with no padding, though (triin90.cuh's Grid), which is worth more than the stride below about 900 tokens: `pad`
+// says which. {tile on rows of 64, tile on rows of M, pad}, M = 200, 208 ... 1,408; tile 0: cuBLAS's pick.
+// --define=LF_TRI16_LD=0: off; 2: pad wherever a plane is not already flat on rows of 64 (a control)
+#ifndef LF_TRI16_LD
+#define LF_TRI16_LD 1
+#endif
+struct Tri16At { short padded, flat; bool pad; };
+inline const Tri16At* tri16At(int m) {
+  static const Tri16At T[] = {
+      {330,211,0}, {331,412,0}, {332,217,0}, {220,333,0}, {223,223,0}, {226,20,0}, {20,229,0}, {15,15,0}, {323,178,0}, {323,235,0}, {239,184,0}, {239,151,0},
+      {325,188,0}, {325,243,0}, {0,0,1}, {0,0,0}, {251,0,0}, {0,166,0}, {0,0,0}, {0,0,0}, {33,259,0}, {0,0,0}, {0,0,0}, {209,209,0},
+      {330,211,0}, {330,333,0}, {331,217,0}, {331,333,0}, {333,184,0}, {333,333,0}, {333,0,1}, {334,334,0}, {0,224,0}, {28,0,0}, {0,23,0}, {0,195,0},
+      {417,417,0}, {20,23,0}, {21,24,0}, {20,20,0}, {459,145,0}, {460,467,0}, {166,0,1}, {151,151,0}, {166,184,1}, {166,151,0}, {151,0,1}, {209,209,0},
+      {407,423,0}, {29,29,0}, {407,423,0}, {30,29,0}, {29,197,1}, {30,29,0}, {29,0,1}, {29,29,0}, {197,197,0}, {197,197,0}, {197,197,0}, {197,197,0},
+      {201,201,1}, {0,201,0}, {201,201,1}, {184,184,0}, {184,495,0}, {406,0,0}, {459,24,0}, {20,151,0}, {189,24,0}, {20,32,0}, {407,24,1}, {20,20,0},
+      {29,29,1}, {30,0,0}, {29,197,1}, {30,30,0}, {197,197,1}, {197,419,0}, {197,197,1}, {197,197,0}, {406,406,1}, {184,421,0}, {184,356,1}, {184,184,0},
+      {29,414,1}, {201,414,1}, {189,414,1}, {29,29,0}, {29,32,0}, {458,458,0}, {29,194,0}, {458,458,0}, {151,0,1}, {458,458,1}, {151,0,1}, {29,29,0},
+      {197,24,0}, {184,500,0}, {197,230,0}, {197,197,0}, {184,23,1}, {184,23,1}, {201,0,1}, {20,20,0}, {201,0,0}, {201,470,0}, {201,201,1}, {201,201,0},
+      {32,32,1}, {0,0,1}, {413,32,1}, {29,29,0}, {166,139,1}, {166,460,0}, {166,0,1}, {29,0,0}, {32,154,0}, {184,0,1}, {32,154,1}, {184,184,0},
+      {201,0,0}, {197,0,0}, {0,0,1}, {201,201,0}, {201,0,1}, {201,0,1}, {201,0,1}, {201,201,0}, {409,417,0}, {409,201,0}, {0,0,0}, {0,0,0},
+      {0,0,0}, {30,0,1}, {0,0,1}, {29,29,0}, {166,460,1}, {166,0,1}, {166,460,1}, {458,458,0}, {166,460,1}, {460,0,1}, {460,458,1}, {201,201,0},
+      {415,415,1}, {409,409,0}, {201,0,1}, {201,201,1}, {409,0,1}, {409,416,1}, {201,416,1}, {201,201,0},
+  };
+  static_assert(sizeof(T) / sizeof(T[0]) == (1408 - 200) / 8 + 1);
+  static const bool on = LF_TRI16_LD && ccOf() == 90 && gemm16Sms() >= 128;
+  return on && m >= 200 && m <= 1408 && m % 8 == 0 ? &T[(m - 200) / 8] : nullptr;
+}
+// The row stride of a 256-channel 16-bit product's planes for n tokens (np: the stride without this rule)
+inline int tri16Ld(int n, int np) {
+  const int m = (n + 7) / 8 * 8;
+  const Tri16At* t = tri16At(m);
+  if (!t) return np;
+  return n == m && !(LF_TRI16_LD == 2 ? n % 64 != 0 : t->pad) ? n : (n + 63) / 64 * 64;
+}
+inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0) {
+  if (m == n && n == k && batch > 128) {
+    if (const Tri16At* t = tri16At(m)) {
+      const int tile = ld == (m + 63) / 64 * 64 ? t->padded : ld == m ? t->flat : 0;
+      if (tile) return tile;
+    }
+  }
   if (!LF_TC_SM12_TILES || m != n || n != k || m < 152 || m > 1408 || ccOf() != 120 || gemm16Sms() >= 150) return 0;
   return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
 }
@@ -56,7 +100,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
                       const __nv_bfloat16* A, int lda, long long sA, const __nv_bfloat16* B, int ldb, long long sB,
                       __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
   const float zero = 0.f;
-  const int tile = bf16Tile(m, nn, k);
+  const int tile = bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
@@ -399,6 +443,11 @@ inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a,
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;
+  if (bf16Tile(np, np, np, np, C) && tri16At(np)) {
+    if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C);
+    else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C);
+    return;
+  }
   const bool window = np >= 200 && np <= 352;
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };

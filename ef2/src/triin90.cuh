@@ -1296,9 +1296,10 @@ inline bool use(int L) {
 }
 // A 16-column right edge can share one tile across eight short rows.
 // Take it whenever packing the last 1..16 columns saves at least one wave on the card.
-inline bool narrowBf16(int n, int np, int sms = 114) {
-  if (!(np > n && (np & 63) == 16 && n > 192 && (n & 63) > 0 && (n & 63) <= 16)) return false;
-  const int fullTiles = ((np + 1) / 2) * ((np + 63) / 64);
+// (rows: the plane rows written, np unless the caller reads fewer)
+inline bool narrowBf16(int n, int np, int sms = 114, int rows = 0) {
+  if (!(np > n && ((np & 63) == 16 || (np & 63) == 0) && n > 192 && (n & 63) > 0 && (n & 63) <= 16)) return false;
+  const int fullTiles = (((rows ? rows : np) + 1) / 2) * ((np + 63) / 64);
   const int edgeTiles = ((n + 7) / 8 * 4) * (n / 64) + (n + 7) / 8;
   return (edgeTiles + sms - 1) / sms < (fullTiles + sms - 1) / sms;
 }
@@ -1345,7 +1346,7 @@ inline void zeroPlaneOnce(void* ab, int n, int np, int ld = 0) {
   if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np, pld)).second)
     CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
 }
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f) {
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0) {
   if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   half* wp = getTriInW16(Tn);
@@ -1389,6 +1390,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   if (t2) p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mask = mask; p.mt = transpose; p.gamma = TRI90_F(Tn + "leftNormInputScale"); p.beta = TRI90_F(Tn + "leftNormInputOffset");
   p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
+  // (rows: a 16-bit product over the first `rows` rows and columns of its planes reads no further, so those tiles are not run)
+  if (rows && !f8 && gd.nc == (uint64_t)n) p.num_tiles = (int)std::min<uint64_t>((rows + BI - 1) / BI, (gd.pr + BI - 1) / BI) * p.tiles_j;
   // (the FP8 planes' padding ROWS are not tiles: a job's first call zeroes the planes, and no call then runs the tiles whose
   // rows are all past n - it is whole waves of tiles over the SMs that cost, and at 261 residues those 25 tiles of 680 are
   // the sixth wave. EF2_TRI_ROWS=0 runs them as before)
@@ -1401,8 +1404,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   // H100 PCIe: a 16-column right edge saves a wave at 193–207 and 257–268; everywhere else
   // on BF16 ungated unmasked pairs we still use the 3-slot 128-col wide kernel with body-only tiles.
   static const bool wideBf16 = true;
-  if (!f8 && z16 && !mask && !t2 && ((sms >= 114 && narrowBf16(n, np, sms)) || wideBf16)) {
-    const bool useEdge = (sms >= 114 && narrowBf16(n, np, sms));
+  if (!f8 && z16 && !mask && !t2 && ((sms >= 114 && narrowBf16(n, np, sms, rows)) || wideBf16)) {
+    const bool useEdge = (sms >= 114 && narrowBf16(n, np, sms, rows));
     InEdgeParams e{};
     static_cast<Params&>(e) = p;
     if (useEdge) {

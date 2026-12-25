@@ -379,7 +379,8 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
   // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
-    if (C == tri90::CZ && tri90::use(L) && !fp8Tensor()) { Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp; }
+    // (...and to 64 or not at all where the product is the faster for it: tricontract.cuh, tri16Ld)
+    if (C == tri90::CZ && tri90::use(L) && !fp8Tensor()) { Lp = PAIR16 ? tri16Ld(L, (L + 15) / 16 * 16) : (L + 15) / 16 * 16; plane = (size_t)Lp * Lp; }
   }
   // (the Hopper path on a bf16 pair computes the output gate in its output kernel: no t2)
   const bool hopGated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && C == tri90::CZ && tri90::use(L) && PAIR16 && !fp8Tensor();
@@ -445,7 +446,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // (a bf16 pair: the gate in the output kernel, no t2 - and on padded planes the incoming direction read transposed, so both directions
       //  contract in cuBLAS's faster form: 3,000 tokens at 1,410 MHz 2,406 -> 2,367 ms of incoming contractions)
       transposed = PAIR16 && Lp != L && !outgoing;
-      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, PAIR16 ? nullptr : t2, L, Lp, transposed);
+      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, PAIR16 ? nullptr : t2, L, Lp, transposed, false, 0, 16.f, PAIR16 ? (L + 7) / 8 * 8 : 0);
       done = true;
     }
   }

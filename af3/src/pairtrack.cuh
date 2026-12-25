@@ -1561,13 +1561,14 @@ inline bool hopperTriangle16(int n) {
 inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
                             bool outgoing, float alpha, float* residual, float* output = nullptr) {
   constexpr int C = tri90::CZ;
+  np = tri16Ld(n, np);
   const size_t plane = (size_t)np * np;
   const int K = live::planes(pre, C);
   auto* a = scratch<__nv_bfloat16>("tri.abf", 2 * plane * C);
   auto* b = a + plane * C;
   auto* prod = scratch<__nv_bfloat16>("tri.pbf", plane * C);
   const bool transpose = !outgoing && np != n;
-  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose);
+  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose, false, 0, 16.f, (n + 7) / 8 * 8);
   if (np == n) {
     triContractBf16(outgoing, np, plane, K, alpha, a, b, prod);
   } else {
@@ -1604,6 +1605,7 @@ inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
                                 const std::string& preOut, const std::string& preIn, float alpha, float* output,
                                 const std::string& preTrans = "") {
   constexpr int C = tri90::CZ;
+  np = tri16Ld(n, np);
   const size_t plane = (size_t)np * np;
   auto* a = scratch<__nv_bfloat16>("tri.abf", 2 * plane * C);
   auto* b = a + plane * C;
@@ -1611,7 +1613,7 @@ inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
   auto* prod2 = scratch<__nv_bfloat16>("tri.pbf2", plane * C);
   auto contract = [&](bool outgoing, const std::string& pre, __nv_bfloat16* prod) {
     const bool transpose = !outgoing && np != n;
-    tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose);
+    tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose, false, 0, 16.f, (n + 7) / 8 * 8);
     if (np == n) {
       triContractBf16(outgoing, np, plane, C, alpha, a, b, prod);
     } else {
