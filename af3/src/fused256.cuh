@@ -24,6 +24,11 @@
 #ifndef LF_AF3_UP2
 #define LF_AF3_UP2 1
 #endif
+// sm_120/sm_121 --approx: triIn256K's a and b written f16 at a per-channel power-of-2 scale taken from the weights (th16h.cuh), for
+// the TMA + f16-MMA contraction there. Off until FoldBench has passed it: --define=LF_TRICONTRACT_H16_SM12=1
+#ifndef LF_TRICONTRACT_H16_SM12
+#define LF_TRICONTRACT_H16_SM12 0
+#endif
 
 // (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)
 __device__ __forceinline__ void triangleOutTranspose(uint32_t (&w)[4], int lane) {
@@ -926,7 +931,11 @@ template <class TA = half> constexpr size_t triIn256Smem(int C, int warps, int x
 template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false, class PT = float, int MT = 1,
           int MINB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
                    : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1,
+#if LF_TRICONTRACT_H16_SM12
+          class T2 = half, bool OSC = false>
+#else
           class T2 = half>
+#endif
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 128 && WARPS == 4 && MT == 2) ? 2 : 1, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
 #else
@@ -1152,6 +1161,18 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #pragma unroll
         for (int nt = 0; nt < NC / 8; ++nt) {
           int ch = nt * 4 + tig;
+#if LF_TRICONTRACT_H16_SM12
+          if constexpr (OSC) {
+            // OSC: bias pointer carries the per-channel scales (sc[0..C) for a, sc[C..2C) for b; static_assert(!OSC || !BIAS))
+            static_assert(!OSC || !BIAS, "OSC: AF3's unbiased form");
+            const float sa = bias[j * CH + ch], sb = bias[C + j * CH + ch];
+            Ta[ch * LDT + lr0] = TA(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt] * sa);
+            Tb[ch * LDT + lr0] = TA(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt] * sb);
+            Ta[ch * LDT + lr1] = TA(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt] * sa);
+            Tb[ch * LDT + lr1] = TA(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt] * sb);
+            continue;
+          }
+#endif
           Ta[ch * LDT + lr0] = TA(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt]);
           Tb[ch * LDT + lr0] = TA(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]);
           Ta[ch * LDT + lr1] = TA(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt]);
