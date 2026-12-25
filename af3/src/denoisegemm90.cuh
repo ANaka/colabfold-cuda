@@ -3315,7 +3315,7 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
 
 // 2-WG FP16 X @ W^T (BM=128, BN=96, BK=64, ST=6, 256 thr, 172 KiB SMEM) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL + HACC.
 // At L=400 (M=2000, N=768): 16 x 8 = 128 CTAs (97% SM fill in 1 wave), replacing FP32 SMEM-epilogue f16CtK.
-template <int ST, int KFIX = 0, bool HACC = false, int PRE_W = 1>
+template <int ST, int KFIX = 0, bool HACC = false, int PRE_W = 3>
 __global__ void __launch_bounds__(256, 1)
 f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -4908,8 +4908,9 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     }
     fence_barrier_init();
     if constexpr (NW == 1) {
+      constexpr int PRE_W = 2;
 #pragma unroll
-      for (int s = 0; s < ST; ++s) {
+      for (int s = 0; s < PRE_W; ++s) {
         if (s < nch) {
           mbar_expect(bars + s, SB);
           loadB(s, s);
@@ -4957,7 +4958,21 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   }
   if (tid == 0) {
     if (nch > 0) loadA(0, 0);
-    if constexpr (NW > 1) {
+    if constexpr (NW == 1) {
+      constexpr int PRE_W = 2;
+#pragma unroll
+      for (int s = 1; s < PRE_W; ++s) {
+        if (s < nch) loadA(s, s);
+      }
+#pragma unroll
+      for (int s = PRE_W; s < ST; ++s) {
+        if (s < nch) {
+          mbar_expect(bars + s, SB);
+          loadB(s, s);
+          loadA(s, s);
+        }
+      }
+    } else {
 #pragma unroll
       for (int s = 1; s < ST; ++s) {
         if (s < nch) {
@@ -4969,14 +4984,6 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     }
   }
   if constexpr (!(QK8 && !LATE)) { __syncthreads(); }
-  if constexpr (NW == 1) {
-    if (tid == 32) {
-#pragma unroll
-      for (int s = 1; s < ST; ++s) {
-        if (s < nch) loadA(s, s);
-      }
-    }
-  }
 
   const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK));
   const uint64_t dB0 = desc_sw128(smem_u32(sB));

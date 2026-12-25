@@ -1022,19 +1022,22 @@ upSwigluE8ZeroYK(const __grid_constant__ PParams p) {
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
-      if (s < nch) {
-        mbar_expect(bars + s, SB);
-        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
-      }
+    if (nch > 0) {
+      mbar_expect(bars + 0, SB);
+      tma_load_2d(sB, &p.tmW, bars + 0, 0, n0);
     }
   }
   __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
   if (tid == 0) {
+    if (nch > 0) tma_load_2d(sA, &p.tmX, bars + 0, 0, m0);
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
-      if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0); }
+    for (int s = 1; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+        tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0);
+      }
     }
   }
 
@@ -1645,13 +1648,15 @@ upSwigluE8Mix192K(const __grid_constant__ UpMixP p) {
 #endif
 }
 
-// Weight-resident 192 x 192 FP8 ZeroY SwiGLU for Hd 1536, K 768 (fable #1047-Up; the strip form is KITE's and BIO-RAT's, after
+// Weight-resident 192-column FP8 ZeroY SwiGLU for Hd 1536, K 768 (fable #1047-Up; the strip form is KITE's and BIO-RAT's, after
 // BIO-RAT's weight-resident QKVG kernels). Block c owns weight strip c % 16: its 192 weight rows x 768 = 144 KiB stay in shared
-// memory for the whole launch, and the block visits the row tiles j, j + per, ... of that strip, where the persistent form
-// below fetches 144 KiB of weights again with every tile (25 % fewer bytes into shared memory at two visits, 37.5 % at four).
+// memory for the whole launch, where the tile forms fetch a tile's weights again with every tile (25..70 % fewer weight bytes).
+//  - The work is dealt in 64-row units (one warpgroup's product): unit u goes to slot u % (3 x per), slot = (warpgroup, block)
+//    with the warpgroup in the high part, per = blocks a strip. So a block's load is ceil(units / per) warpgroup-units at ANY
+//    row count: no row-tile rounding, and the lengths that needed mixed tile shapes to fill their last round need nothing.
+//    A round in which only one or two warpgroups still have a unit closes its ping-pong ring over those.
 //  - Inputs arrive as 64-row boxes, one ring of two 8 KiB slots a warpgroup, each ring fed by its own thread. A pair's two
-//    slots are released inside its own ping-pong turn and that warpgroup's next pair is two turns away, so two slots are
-//    enough; a ring shared by the three warpgroups would need four 24 KiB stages, which do not fit beside the weights.
+//    slots are released inside its own ping-pong turn and that warpgroup's next pair is a turn away, so two slots are enough.
 //    6 x 24 KiB + 6 x 8 KiB + barriers = 196,864 B, the persistent form's footprint, so the block still fits beside the
 //    previous kernel's blocks under the PDL edge (with three slots, 221,440 B, it does not: +0.2 % at 600 tokens).
 //  - Three issuing threads in three warps: 8 KiB requests from one thread reach a third of the rate of 24 KiB ones, three
@@ -1659,14 +1664,14 @@ upSwigluE8Mix192K(const __grid_constant__ UpMixP p) {
 //  - Request order is the point. The TMA queue is per issuing thread and FIFO, and these weights come from DRAM in every call,
 //    so an input box queued behind two weight boxes waits for both. Each issuer asks for one weight chunk before the PDL wait,
 //    then its first two input boxes, and only then its second weight chunk (needed from the fourth chunk on). All six chunks
-//    first cost +0.4 % diffusion at 600 tokens; this order gives -0.2 % at 600 and -0.6 % at 1,200 against the persistent form
-//    (GH200, OB0 8-bit level 2, 5 samples x 200 steps).
-//  - Every slot is used three times a visit; the barrier phases follow from the visit count.
+//    first cost +0.4 % diffusion at 600 tokens; this order gives -0.5 % at 600 and -0.95 % at 1,200 against the persistent form
+//    (GH200, OB0 8-bit level 2, 5 samples x 200 steps; H100 SXM -0.77 / -0.70 %).
+//  - Every slot is used three times a round; the barrier phases follow from the round count.
 // Products, their order and the epilogue are those of upSwigluE8ZeroYPersistK<768, true>: same bytes.
 __global__ void __launch_bounds__(512, 1)
 upSwigluE8WResK(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 192, BN = 192, BK = 128, NCH = 6, NTL = 4, NS = 2, UPV = NCH / NS;   // 16 strips; UPV: uses of a slot a visit
+  constexpr int BN = 192, BK = 128, NCH = 6, NTL = 4, NS = 2, UPV = NCH / NS;   // 16 strips; UPV: uses of a slot a round
   constexpr int BB = BN * BK, XB = 64 * BK;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sW = sm;
@@ -1676,8 +1681,8 @@ upSwigluE8WResK(const __grid_constant__ PParams p) {
   uint64_t* xempty = xfull + 3 * NS;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
-  const int mTiles = p.mTiles;
   const int sn = (int)blockIdx.x & ((1 << NTL) - 1), sj = (int)blockIdx.x >> NTL, per = (int)gridDim.x >> NTL;
+  const int U = (p.T + 63) >> 6, ring = 3 * per;   // warpgroup v of this block: units sj + v * per + ring * k
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmO), "l"(&p.tmW));
 #pragma unroll
@@ -1692,23 +1697,29 @@ upSwigluE8WResK(const __grid_constant__ PParams p) {
     setmaxnreg_dec<32>();
     if (lane != 0 || wiw == 3) return;
     const int w = wiw;   // issuer of warpgroup w's ring and of weight chunks w and w + 3
-    if (sj < mTiles) {
+    const bool any = sj < U;   // the block has work (warpgroup 0 has a unit)
+    const int u0 = sj + w * per;
+    if (any) {
       mbar_expect(wfull + w, BB);
       tma_load_2d(sW + w * BB, &p.tmW, wfull + w, w * BK, BN * sn);
     }
     PDL_WAIT();
     if (w == 0) { PDL_TRIGGER(); }
+    if (any && u0 >= U) {   // a ring without a unit still owes its second weight chunk
+      mbar_expect(wfull + w + 3, BB);
+      tma_load_2d(sW + (w + 3) * BB, &p.tmW, wfull + w + 3, (w + 3) * BK, BN * sn);
+    }
     uint64_t* xf = xfull + NS * w;
     uint64_t* xe = xempty + NS * w;
     uint8_t* xs = sX + NS * w * XB;
-    uint32_t use0 = 0;   // uses of each slot before this visit
-    for (int mi = sj; mi < mTiles; mi += per, use0 += UPV) {
-      const int r0 = BM * mi + 64 * w;   // (a box wholly past the last row is zero-filled by the TMA; its rows are never stored)
+    uint32_t use0 = 0;   // uses of each slot before this round
+    for (int u = u0; u < U; u += ring, use0 += UPV) {
+      const int r0 = 64 * u;   // (rows of the box past the last row are zero-filled by the TMA and never stored)
 #pragma unroll
       for (int ch = 0; ch < NCH; ++ch) {
         const int sl = ch % NS;
         const uint32_t n = use0 + (uint32_t)(ch / NS);
-        if (ch == 2 && mi == sj) {   // the second weight chunk, behind the first two input boxes
+        if (ch == 2 && u == u0) {   // the second weight chunk, behind the first two input boxes
           mbar_expect(wfull + w + 3, BB);
           tma_load_2d(sW + (w + 3) * BB, &p.tmW, wfull + w + 3, (w + 3) * BK, BN * sn);
         }
@@ -1721,19 +1732,24 @@ upSwigluE8WResK(const __grid_constant__ PParams p) {
   }
 
   setmaxnreg_inc<160>();
-  if (sj >= mTiles) return;
+  if (sj + wg * per >= U) return;   // no unit for this warpgroup (then none for the higher ones either)
   const uint32_t sX_u = smem_u32(sX) + (uint32_t)(wg * NS * XB), sW_u = smem_u32(sW);
   uint64_t* xf = xfull + NS * wg;
   uint64_t* xe = xempty + NS * wg;
   uint32_t use0 = 0;
   const float hs = 0.5f * p.scIn, cc = 0.5f * p.scIn * p.scIn * p.scOut;
   auto sv = [&](float x, float v) -> float { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(x * hs)); const float xc = x * cc; return fmaf(th, xc, xc) * v; };
-  const int myBar = 1 + wg, nxtBar = 1 + (wg == 2 ? 0 : wg + 1);
+  const int myBar = 1 + wg;
   const bool rel = (wiw == 0 && lane == 0);
   if (wg != 0) pp_bar_sync(myBar, 256);
-  for (int mi = sj; mi < mTiles; mi += per, use0 += UPV) {
-    const bool hasNext = (mi + per) < mTiles;
-    const int m0 = BM * mi, n0 = BN * sn;
+  for (int ub = sj; ub + wg * per < U; ub += ring, use0 += UPV) {   // ub: warpgroup 0's unit of this round
+    // Warpgroups 0..na-1 have a unit in this round (na < 3 only in the last one); the ring closes over those.
+    const int na = 1 + (ub + per < U ? 1 : 0) + (ub + 2 * per < U ? 1 : 0);
+    const bool pp = na > 1, lastWg = (wg + 1 == na);
+    const bool hasNext = (ub + wg * per + ring) < U;   // this warpgroup has another round
+    const bool next0 = (ub + ring) < U;                // warpgroup 0 has
+    const int nxtBar = 1 + (lastWg ? 0 : wg + 1);
+    const int m0 = 64 * (ub + wg * per - wg), n0 = BN * sn;   // (the epilogue's row base: m0 + 64 * wg = this unit's first row)
     float acc[96];
     auto runChunk = [&](auto tag) {
       constexpr int CH = decltype(tag)::value, SL = CH % NS;
@@ -1753,25 +1769,26 @@ upSwigluE8WResK(const __grid_constant__ PParams p) {
     runChunk(std::integral_constant<int, 1>{});
     wgmma_wait1();
     if (rel) mbar_arrive(xe + 0);
-    pp_bar_arrive(nxtBar, 256);
+    if (pp) pp_bar_arrive(nxtBar, 256);
     wgmma_wait0();
     if (rel) mbar_arrive(xe + 1);
-    pp_bar_sync(myBar, 256);
+    if (pp) pp_bar_sync(myBar, 256);
     // Pair 1 (ch 2, 3)
     runChunk(std::integral_constant<int, 2>{});
     runChunk(std::integral_constant<int, 3>{});
     wgmma_wait1();
     if (rel) mbar_arrive(xe + 0);
-    pp_bar_arrive(nxtBar, 256);
+    if (pp) pp_bar_arrive(nxtBar, 256);
     wgmma_wait0();
     if (rel) mbar_arrive(xe + 1);
-    pp_bar_sync(myBar, 256);
-    // Pair 2 (ch 4, 5), stores under the other warpgroups' products
+    if (pp) pp_bar_sync(myBar, 256);
+    // Pair 2 (ch 4, 5), stores under the other warpgroups' products. The last warpgroup of the round hands the turn back to
+    // warpgroup 0 only if that one has another round; a warpgroup waits for its turn only if it has another round itself.
     runChunk(std::integral_constant<int, 4>{});
     runChunk(std::integral_constant<int, 5>{});
     wgmma_wait1();
     if (rel) mbar_arrive(xe + 0);
-    if (wg < 2 || hasNext) pp_bar_arrive(nxtBar, 256);
+    if (!lastWg || next0) pp_bar_arrive(nxtBar, 256);
     wgmma_wait0();
     if (rel) mbar_arrive(xe + 1);
     const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8, outN0 = n0 >> 1;
@@ -3885,6 +3902,25 @@ inline bool ow192LowTakes(int T, int K, int Hd, int sms) {
   return ow192LowOn() && sms >= 132 && K == 768 && Hd == 1536 &&
          ((T + 127) / 128) * (Hd / 64) > 2 * sms && ((T + 191) / 192) * (Hd / 96) <= sms;
 }
+// (fable #1047-Up: the weight-resident strip form upSwigluE8WResK, 16 strips x 8 blocks on mode 3's pack. It deals 64-row units,
+//  so a block's load is ceil(units / 8) warpgroup-units at any row count - within 3 % and one unit of the 132-SM optimum, which
+//  the tile forms reach only with mixed tile shapes - and each block reads its 144 KiB of weights once. Taken wherever no
+//  one-wave form fits, i.e. where every tile form needs a second round and streams a block's weights at least twice: above
+//  2,048 rows = 410 tokens x 5. Measured on 132 SMs and at Hd 1536 only, so only there. Same bytes as the tile forms.
+//  AF3_UP8_WRES=0 off; AF3_UP8_WRES=2: only where the 192 x 192 persistent form ran (the first version's rule))
+inline bool up8WresTakes(int T, int K, int Hd, int sms) {
+  static const int wres = getenv("AF3_UP8_WRES") ? atoi(getenv("AF3_UP8_WRES")) : 1;
+  if (!wres || sms != 132 || K != 768 || Hd != 1536 || ((T + 191) / 192) * (Hd / 96) <= sms ||
+      ow256Takes(T, K, Hd, sms) || ow192LowTakes(T, K, Hd, sms)) return false;
+  if (wres == 2) {
+    static const bool up8_256 = !(getenv("AF3_UP8_256") && !atoi(getenv("AF3_UP8_256")));
+    int mw = 0, ms = 0, mp = 0;
+    const int m192 = (T + 191) / 192, t192 = m192 * 16, t256 = ((T + 127) / 128) * 12;
+    if (up8_256 && (up8MixPlan(T, K, Hd, sms, mw, ms, mp) > 0 || (t256 > sms && (t256 + sms - 1) / sms <= (t192 + sms - 1) / sms))) return false;
+    return (m192 + sms / 16 - 1) / (sms / 16) <= (t192 + sms - 1) / sms;
+  }
+  return true;
+}
 inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = true) {
   static const int ctMode = getenv("AF3_UPSW8_CT") ? atoi(getenv("AF3_UPSW8_CT")) : 1;
   static const bool up8_256 = !(getenv("AF3_UP8_256") && !atoi(getenv("AF3_UP8_256")));
@@ -3895,6 +3931,7 @@ inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = tr
       (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : (T > 1536 || ow128 || ow256Takes(T, K, Hd, smsP) || ow192LowTakes(T, K, Hd, smsP)))) {
     if (ow256Takes(T, K, Hd, smsP)) return 3;
     if (ow192LowTakes(T, K, Hd, smsP)) return 3;   // (#821: the 192 x 192 one-wave form; launchCtE8 takes it when its tiles fit the SMs)
+    if (up8WresTakes(T, K, Hd, smsP)) return 3;    // (#1047-Up: weight-resident strips on mode 3's pack)
     if (up8_256 && K == 768 && (Hd & 127) == 0) {
       static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
       int mw = 0, ms = 0, mp = 0;
@@ -4056,6 +4093,17 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
     else upSwigluE8ZeroYK<768, 256><<<gr256, 512, smem256, STREAM>>>(p);
     return;
   }
+  if (up8WresTakes(T, K, Hd, sms)) {                                       // (#1047-Up: weight-resident strips, 64-row units)
+    constexpr int smemW = 6 * 192 * 128 + 6 * 64 * 128 + 256;
+    static_assert(smemW <= smem, "upSwigluE8WResK must not exceed the persistent form's shared memory");
+    const int per = sms / 16;
+    makeMap2D128(&p.tmO, x8, T, K, 64, 128);
+    static LF_TLS bool attrWres = false;
+    if (!attrWres) { CK(cudaFuncSetAttribute(upSwigluE8WResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemW)); attrWres = true; }
+    if (pdl8) pdlLaunch(upSwigluE8WResK, dim3((unsigned)(per * 16)), dim3(512), smemW, p);
+    else upSwigluE8WResK<<<(unsigned)(per * 16), 512, smemW, STREAM>>>(p);
+    return;
+  }
   if (p.numTiles > sms) {
     if (K == 768) {
       static LF_TLS bool attrP768 = false;
@@ -4063,21 +4111,6 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
       if (upPp) {
         static LF_TLS bool attrP768Pp = false;
         if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
-        // (fable #1047-Up: the weight-resident form where a block makes no more visits (row tiles of its strip) than the
-        //  persistent form makes rounds: 16 strips x 8 blocks on 132 SMs, 2 visits at 600 tokens x 5, 4 at 1,200. Same bytes.
-        //  Timed on 132 SMs only, so only there. AF3_UP8_WRES=0 off)
-        static const bool wres = !(getenv("AF3_UP8_WRES") && !atoi(getenv("AF3_UP8_WRES")));
-        const int per = sms / 16;
-        if (wres && sms == 132 && Hd == 1536 && p.nTiles == 16 && (p.mTiles + per - 1) / per <= (p.numTiles + sms - 1) / sms) {
-          constexpr int smemW = 6 * 192 * 128 + 6 * 64 * 128 + 256;
-          static_assert(smemW <= smem, "upSwigluE8WResK must not exceed the persistent form's shared memory");
-          makeMap2D128(&p.tmO, x8, T, K, 64, 128);
-          static LF_TLS bool attrWres = false;
-          if (!attrWres) { CK(cudaFuncSetAttribute(upSwigluE8WResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemW)); attrWres = true; }
-          if (pdl8) pdlLaunch(upSwigluE8WResK, dim3((unsigned)(per * 16)), dim3(512), smemW, p);
-          else upSwigluE8WResK<<<(unsigned)(per * 16), 512, smemW, STREAM>>>(p);
-          return;
-        }
         if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<768, true>, dim3((unsigned)sms), dim3(512), smem, p);
         else upSwigluE8ZeroYPersistK<768, true><<<(unsigned)sms, 512, smem, STREAM>>>(p);
       } else {
