@@ -11,7 +11,10 @@
 #ifndef LF_FG2R_L2_SM12
 #define LF_FG2R_L2_SM12 1
 #endif
-#if LF_FG2R_L2_SM12
+#ifndef LF_FG2R_L2_SM89
+#define LF_FG2R_L2_SM89 0
+#endif
+#if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -30,9 +33,9 @@ constexpr int LDB = SWZ_BIAS ? BK : (BK + 8);
 constexpr size_t STAGE = (size_t)RR * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;
 constexpr size_t SMEM = 2 * STAGE;                                   // 32,768 B (mode 1) or 67,584 B (mode 2)
 
-// Returns true iff native sm_120/sm_121 device code is present (ptxVersion >= 120) and dynamic SMEM is configured
+// Returns true iff native device code is present (ptxVersion == 89 on sm_89, >= 120 on sm_12x) and dynamic SMEM is configured
 // for all 3 instantiations (<half, false>, <half, true>, <__nv_bfloat16, false>). Called once outside capture.
-bool ready();
+bool ready(int cc);
 
 void launchHalf(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
