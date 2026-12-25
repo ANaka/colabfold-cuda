@@ -14,6 +14,7 @@ inline unsigned* pvOvfDev() {
   if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
   return d;
 }
+#if !defined(LF_FLASH90_TU)
 inline bool pvOverflowed() {
   if (!PV_HACC_USED || PV_HACC_OFF) return false;
   unsigned v = 0u;
@@ -24,16 +25,19 @@ inline bool pvOverflowed() {
   if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
   return v != 0u;
 }
-inline bool approxExpAllowed() {
+inline void resetJobPvHacc() {
+  PV_HACC_OFF = false;
+  PV_HACC_USED = false;
+}
+#endif
+// Internal linkage: approxExpAllowed()/pv8ApproxOn() read TU-local gApprox under LF_FLASH90_TU and lfmath::allow*Approx() in main TUs.
+// Keeping them and every plan helper that calls them static inline prevents COMDAT ODR collisions across link orders.
+static inline bool approxExpAllowed() {
 #if defined(LF_FLASH90_TU)
   return approxOn() && !PV_HACC_OFF && !PV_HACC_HOLD;
 #else
   return lfmath::allowLegacyApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 #endif
-}
-inline void resetJobPvHacc() {
-  PV_HACC_OFF = false;
-  PV_HACC_USED = false;
 }
 // Single source of truth for PV_HACC + 4x3 + power-of-two V-scaling (2^-k, default k=4 -> 1/16):
 // shared by V-producers (pvHaccVScale) and flash90::runR() dispatch so producer and consumer cannot drift.
@@ -45,7 +49,7 @@ struct PvHaccPlan {
   int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK and undone by p.outSc = 2^vScaleK
   float vScale() const { return vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
 };
-inline bool pv8ApproxOn() {
+static inline bool pv8ApproxOn() {
 #if defined(LF_FLASH90_TU)
   return approxOn();
 #else
@@ -55,7 +59,7 @@ inline bool pv8ApproxOn() {
 #ifndef LF_FL_LONG_VSCALE
 #define LF_FL_LONG_VSCALE 1
 #endif
-inline int pvHaccVScaleK(int n = 0) {
+static inline int pvHaccVScaleK(int n = 0) {
   static const int kEnv = 5;
   int k = kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
   if (LF_FL_LONG_VSCALE && k > 0 && n > 2048 && n <= 4096 && pv8ApproxOn()) {
@@ -87,7 +91,7 @@ constexpr int STREAM_4X4_QT = 8;       // (the 4 x 4 form from this many query t
 #endif
 inline bool stream8(int n) { return n >= STREAM_MIN8; }
 inline bool stream16(int n) { return n >= STREAM_MIN16; }
-inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
+static inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   PvHaccPlan pl{};
   if (D != 32 || heads != 4 || PV_HACC_OFF || PV_HACC_HOLD) return pl;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -189,7 +193,7 @@ inline LF_TLS bool Q_PACKED = false;
 #ifndef LF_FL8_QPACKED_961
 #define LF_FL8_QPACKED_961 1
 #endif
-inline bool qPackedOn(int n) {
+static inline bool qPackedOn(int n) {
   const int lo = (LF_FL8_QPACKED_961 && pv8ApproxOn()) ? 961 : 1152;
   if (!(lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0)) return false;
   if (LF_FL8_QPACKED_961 && n < 1152) {
@@ -200,7 +204,7 @@ inline bool qPackedOn(int n) {
   }
   return true;
 }
-inline bool q16PackedOn(int n) {
+static inline bool q16PackedOn(int n) {
   static const int lo = 1345;
   return lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0;
 }
@@ -208,14 +212,14 @@ inline int qHintMode() { static const int v = 1; return v; }
 inline int qOrderMode() { static const int v = 1; return v; }
 inline int bHintMode() { static const int v = 1; return v; }
 // AF3_PV8: 0 off, 3 row PV8T, 4 row+col PV8T, 5 row+col PV8T + skip FP16 V stores, 6 (default) packed 16 KiB K8+V8T single-TMA.
-inline bool kv16PackWillConsume(int n, int heads, int D) {
+static inline bool kv16PackWillConsume(int n, int heads, int D) {
   static const bool on = true;
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
   if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || n > 2048) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
-inline bool pv8tWillConsume(int n, int heads, int D) {
+static inline bool pv8tWillConsume(int n, int heads, int D) {
   const bool ap = pv8ApproxOn();
   if (pv8Level() < 3 || !ap || PV_HACC_OFF || PV_HACC_HOLD) return false;
   const int minN = fl8_4x4_400On() ? 385 : 577;
@@ -225,7 +229,7 @@ inline bool pv8tWillConsume(int n, int heads, int D) {
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
 }
-inline bool kv816PackWillConsume(int n, int heads, int D) {
+static inline bool kv816PackWillConsume(int n, int heads, int D) {
   static const bool on = true;
   if (!on || PV_HACC_OFF || PV_HACC_HOLD) return false;
   if (D != 32 || heads != 4 || n < LF_STREAM_PACK_MIN || n > 2048) return false;
@@ -234,7 +238,7 @@ inline bool kv816PackWillConsume(int n, int heads, int D) {
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
 // The gated 8-bit attentions' 4 x 4 kernel (Mol-1, OpenDDE: more than four heads): the V scale its writer must use, 1 where flash90K runs.
-inline float gated4x4VScale(int n, int heads, int D) {
+static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_GATED_4X4
 #define LF_GATED_4X4 1
 #endif
@@ -243,16 +247,16 @@ inline float gated4x4VScale(int n, int heads, int D) {
   if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK(n) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
-inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
+static inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
-inline bool q16PreWant(int n, int heads, int D, bool k8) {
+static inline bool q16PreWant(int n, int heads, int D, bool k8) {
   static const bool on = true;
   if (!on || k8 || D != 32 || heads != 4) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
   return pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
-inline void checkPvHaccScale(float outSc, int n) {
+static inline void checkPvHaccScale(float outSc, int n) {
   const int vsk = pvHaccVScaleK(n);
   if (vsk > 0 && GATE_OUT.in && outSc == 1.f) {
     fprintf(stderr, "flash90: PV_HACC ran on unscaled V while AF3_FL_PV_VSCALE_K=%d (n=%d)\n", vsk, n);
@@ -260,7 +264,7 @@ inline void checkPvHaccScale(float outSc, int n) {
   }
 }
 // Exact CTA item count for Hopper 4x3 / 4x2 pair attention at n > 1400 (0 if ineligible).
-inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
+static inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
   if (heads != 4 || rows <= 0 || n <= 1400) return 0;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (sms < 114) return 0;
@@ -278,13 +282,15 @@ inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
   return ((rows + 3) / 4) * heads * qtp;
 }
 
+#if !defined(LF_FLASH90_TU)
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
+#endif
 
 // (the H100A agent's shortened last key tile - 1 to 16 live keys on m64n16k32 - where it was measured: its H100 PCIe's 114 SMs,
 // and a GH200's 132. AF3_FLASH_TAIL=0 / 1 forces it off / on)
-inline bool shortTail(int sms) {
+static inline bool shortTail(int sms) {
   static const int forced = -1;
   return forced >= 0 ? forced != 0 : (sms == 114 || sms == 132);
 }
