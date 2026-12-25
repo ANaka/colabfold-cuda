@@ -3950,15 +3950,10 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   const bool deadAtt = isDeadSingleAttention(B);
   const bool deadTr = isDeadTransition(B + ".singleTransition");
   if (deadAtt && deadTr) return nullptr;
-  if (deadAtt) {
-    if (phase == 1 || phase == 3) return nullptr;
-    if (M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return nullptr; }
-    transition<T>(single, n, Cs, 4, B + ".singleTransition", nullptr);
-    return nullptr;
-  }
   // chai-1's parallel block: the gate is sigmoid(g + 1) (its gating linear's bias, a constant) and the
   // transition reads the block's INPUT single, s = s0 + attention(s0) + transition(s0)
   const bool parallel = M.flag("trunk.dialect.parallelPairformer");
+  if (deadAtt && !parallel && (phase == 1 || phase == 3)) return nullptr;
   const float gateBias = parallel ? 1.f : 0.f;
   T* trn = (parallel && !deadTr) ? scratch<T>("st.trn", (size_t)n * Cs) : nullptr;
   auto singleTransition = [&]() {
@@ -3985,10 +3980,9 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   // an attention whose output projection is all zero adds nothing (common.cuh, isDeadSingleAttention): the transition
   // alone - which skips itself when its transition2 is all zero. (Not in Chai-1's parallel block, whose transition
   // reads the LayerNorm the attention's dual LayerNorm makes: none of its modules is zero, and its bytes stay its own)
-  if (isDeadSingleAttention(B) && (!parallel || isDeadTransition(B + ".singleTransition"))) {
-    if (!parallel) singleTransition();
-    return nullptr;
-  }
+  // The transition by singleTransition() as after a live attention, so in the same kernel: its FP16 form on a Hopper card to 448
+  // tokens was left out here, and OpenDDE's folds moved at 200 and 400 tokens
+  if (deadAtt && !parallel) { singleTransition(); return nullptr; }
   size_t pairs = (size_t)n * n;
   std::string A = B + ".singleAttention";
   int heads = (int)M.meta(A + ".heads"), d = (int)M.meta(A + ".dimension"), Wd = heads * d;
