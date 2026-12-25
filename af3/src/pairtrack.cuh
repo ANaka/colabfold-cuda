@@ -1160,7 +1160,7 @@ inline bool triangle16Ld() {
 // ...and the 8-bit planes (e4m3 operands, a bf16 product): rows to a multiple of 128 elements where it was measured to pay -
 // 1200 (1200 -> 1280) and 800 (800 -> 896), tin90 running no column tiles past the last real column (AF3_TIN_LCOLS). GH200, 128 planes, tile 29: m 1200 581 -> 541 us at 1280; the fold (ABBA 2 x 2, same bytes):
 // 1200 8b 7213.8 -> 7165.9 ms, while 800 -> 896 lost +6.2 ms (tin90 covers the wider plane: +12% rows there) and 608 -> 640
-// was flat. AF3_TRI8_LD=0: none; =g: every 8-bit plane from 512 tokens to a multiple of g elements
+// was flat. AF3_TRI8_LD=0: none; =g: every 8-bit plane from 512 tokens to a multiple of g elements; -2 / -3: see below
 inline int triangle8LdGran() {
   static const int g = getenv("AF3_TRI8_LD") ? atoi(getenv("AF3_TRI8_LD")) : -1;
   return g;
@@ -1182,10 +1182,20 @@ inline int trianglePlaneSize(int n, int C = 0) {      // (C: the pair channels w
     // (claude q260-q262, off the benchmark grid: an 8-bit plane at 128 channels whose rows are not a multiple of 32 bytes is
     // widened to a multiple of 64 - GH200 single-sequence crops, R2 S1, ABBA, 2-pass trunk ms, same bytes: 560 (560 -> 576) 249.1
     // -> 245.2; 650 (656 -> 704) 392.1 -> 373.8; 900 (912 -> 960) 694.8 -> 681.9; 1100 (1104 -> 1152) 1028.7 -> 990.3; 1250 (1264 ->
-    // 1280) 1259.4 -> 1215.2; 1350 (1360 -> 1408) 1712.9 -> 1645.2. Rows already a multiple of 32 bytes gained nothing (520 / 850 /
-    // 1050 / 1300 level; 520 widened changed bytes) and stay. The seven benchmark lengths' planes are multiples of 32 or exact
-    // picks above: unchanged. AF3_TRI8_LD=-2: the three exact picks only, as before)
-    if (C == 128 && g == -1 && (m % 32) != 0) return (m + 63) / 64 * 64;
+    // 1280) 1259.4 -> 1215.2; 1350 (1360 -> 1408) 1712.9 -> 1645.2. Of the rows that are already a multiple of 32 bytes, 520
+    // widened changed bytes and 1050 / 1300 were level: those stay (850 is taken by the class below). The seven benchmark
+    // lengths' planes are multiples of 32 or exact picks above: unchanged. AF3_TRI8_LD=-2: the three exact picks only, as before)
+    if (C == 128 && (g == -1 || g == -3) && (m % 32) != 0) return (m + 63) / 64 * 64;
+    // (fable #904c, off the benchmark grid, with claude: a width 32 short of a multiple of 128 goes up to it, the class of the
+    // three exact picks (800 -> 896, 1200 -> 1280, 608 -> 640). GH200 #2, 8a2 R10 S1 4 steps, single-sequence crops, 4
+    // alternating pairs, warm fold, same bytes in every cell: 725 tokens (736 -> 768) -0.21%, 850 and 855 (864 -> 896) -0.63% /
+    // -0.86%, 980 (992 -> 1024) -0.72%, 1110 (1120 -> 1152) -1.12%, 1240 (1248 -> 1280) -0.44%, 1365 (1376 -> 1408) -0.51%.
+    // A width 32 short of an ODD multiple of 64 is not taken: 928 -> 960 +0.03%, 1056 -> 1088 +0.21% / -0.03%, 1184 -> 1216
+    // -0.20%, 1312 -> 1344 -0.28%, 672 -> 704 -0.05%; nor is anything under 736 (544 -> 576 changed bytes and lost 0.46%).
+    // Only the widths that were timed, 736..1376: above, the wider planes are memory nobody measured (at 1376 tokens the
+    // three planes grow by 43.5 MiB, 4.7%; at 736 by 23.5 MiB, 8.9%). 128 channels only, as the lines above. No benchmark
+    // width is in the class. AF3_TRI8_LD=-3: without this class, the rest as today)
+    if (C == 128 && g == -1 && m >= 736 && m <= 1376 && (m % 128) == 96) return m + 32;
   }
   return m;
 }
