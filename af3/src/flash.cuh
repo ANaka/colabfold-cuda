@@ -2633,8 +2633,16 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
 #ifndef LF_TOK2R_OUT8
 #define LF_TOK2R_OUT8 1      // (alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.04 [-0.10, +0.19])
 #endif
+// both on Ada too (rdk, #262: an RTX 4090's OpenBind-0 +1.9% under --approx, +0.8% by default). Its last digits change:
+// off until FoldBench has passed it, --define=LF_TOK2R_SM89=1
+#ifndef LF_TOK2R_SM89
+#define LF_TOK2R_SM89 0
+#endif
+inline int tok2rMinFor(size_t rows) {
+  return LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) ? LF_TOK2R_SM12 : 1280;
+}
 inline bool flashGrid2ROut8For(int n, size_t rows) {
-  return LF_TOK2R_OUT8 && n >= (LF_TOK2R_SM12 > 0 && rows > 1 ? LF_TOK2R_SM12 : 1280) && fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>());
+  return LF_TOK2R_OUT8 && n >= tok2rMinFor(rows) && fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>());
 }
 inline bool flashGridHalfOut8Ready() {
   static const bool ok = [] {
@@ -2766,7 +2774,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952
     // at 1,591, 2,731 -> 2,540 at 1,838, 4,880 -> 4,369 at 2,455; behind below (944 -> 975 at 1,033, 317 -> 330 at 536,
     // 87 -> 102 at 228). Four warps of two tiles each: two-warp, 64-key, one-tile, two-row and non-speculative forms were slower
-    const int tok2rMin = (LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 120 || ccOf() == 121)) ? LF_TOK2R_SM12 : 1280;
+    const int tok2rMin = tok2rMinFor(rows);
     if (n >= tok2rMin && !mask && !FLASH_QHI && r0 == 0 && !tr && !flashRegStaged() && warps == 4 &&
         fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>())) {
       flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

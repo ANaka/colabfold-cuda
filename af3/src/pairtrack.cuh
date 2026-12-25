@@ -1455,8 +1455,9 @@ inline bool triangleWhole(float* pair, int n, int C, int np) {
   return lever("tri.whole", (planesFused ? 8 : 10) * (size_t)np * np * C,
                { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" });
 }
+// (Ada's: rdk, #261 - its last digits change, so off until FoldBench has passed it)
 #ifndef LF_TRI64_WIDE_SM89
-#define LF_TRI64_WIDE_SM89 1
+#define LF_TRI64_WIDE_SM89 0
 #endif
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
