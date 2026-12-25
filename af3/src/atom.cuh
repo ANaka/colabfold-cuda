@@ -1020,7 +1020,7 @@ inline bool atomAttH2On() {
   static const bool on = [] {
     if (hopperKernels()) return true;
 #if LF_ATOM80
-    if (bf16Kernels() && ccMajor() >= 8) return true;
+    if (bf16Kernels() && ccMajor() >= 8 && ccMajor() != 10) return true;      // (not a B200: atom80::onThisCard)
 #endif
     return false;
   }();

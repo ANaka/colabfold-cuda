@@ -1,12 +1,12 @@
 // atom80.cuh - fused cross-architecture (sm_80+) atom-block QKV & FFN kernels on mma.sync:
 //   1. atomQkvLn80K<PRE_NORMED, RAW>: coalesced 8-warp AdaLN (with optional deferred residual/mask fold)
 //      + double-buffered 4-matrix [Wq, Wg, Wk, Wv] GEMM producing qg/kv [A, 256] f16 in 42 KB SMEM
-//      (0 B stack/spills across sm_75..sm_120, 3 blk/SM on A100/A30/B200, 2 blk/SM on 100 KB cards).
+//      (0 B stack/spills across sm_75..sm_120, 3 blk/SM on A100/A30, 2 blk/SM on 100 KB cards).
 //   2. atomFfnLn80K<UP, HAS_TR2, NO_RES, RAW, SACT>: optional Transition2 (gathered @ W_tr2) + coalesced
 //      8-warp gatedAddAdaLn + 4x2 Split-N Up/SwiGLU (+ Boltz-2 UP gate) + register-partner exchange
 //      (overlaid on dead W1a stage) + Down + folded residual/postMask/act16Out epilogue in ONE kernel.
 //      Fits 48 KB SMEM (!UP, !SACT -> 2 blk/SM = 16 warps/SM on 100 KB cards) and 80 KB SMEM
-//      (!UP, SACT -> 2 blk/SM = 16 warps/SM on A100/A30/B200 with zero intermediate act HBM traffic).
+//      (!UP, SACT -> 2 blk/SM = 16 warps/SM on A100/A30 with zero intermediate act HBM traffic).
 //      Setting *didFold = true also unlocks DEC_FUSE_LN (eulerMaskLnStepK) on sm_80+.
 //   Toggleable via -DLF_ATOM80=0.
 #pragma once
@@ -580,11 +580,16 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
   }
 }
 
+// The cards these are for: sm_80 and up without Hopper's own kernels, and not a B200. Warm, 400 and 1,000 tokens, five models, the
+// diffusion with them: A100 -1.0 to -3.4%, L40S -1.8 to -4.9%, RTX PRO 6000 -2.4 to -4.4%, B200 +0.1 to +5.0% (its atom kernels
+// before them were fused already). Every card as far from --f32 with them as without.
+inline bool onThisCard() { return !hopperKernels() && bf16Kernels() && ccMajor() >= 8 && ccMajor() != 10; }
+
 inline bool useAggr16() {
 #if !LF_ATOM80
   return false;
 #else
-  return bf16Kernels() && ccMajor() >= 8;
+  return onThisCard();
 #endif
 }
 
@@ -593,7 +598,7 @@ inline bool useQkvLn(int C, int Wd, size_t A, size_t q1, bool preNormed) {
   (void)C; (void)Wd; (void)A; (void)q1; (void)preNormed;
   return false;
 #else
-  if (hopperKernels() || !bf16Kernels() || ccMajor() < 8) return false;
+  if (!onThisCard()) return false;
   return C == 128 && Wd == 128 && q1 > 0 && (preNormed ? A >= 4096 : A >= 64) && fitsSmem(QKV80_SMEM);
 #endif
 }
@@ -603,7 +608,7 @@ inline bool useFfnLn(int C, int I, size_t A, size_t q1, bool up, bool hasTr2, bo
   (void)C; (void)I; (void)A; (void)q1; (void)up; (void)hasTr2; (void)noRes;
   return false;
 #else
-  if (hopperKernels() || !bf16Kernels() || ccMajor() < 8) return false;
+  if (!onThisCard()) return false;
   if (C != 128 || q1 == 0 || A < 64) return false;
   const int nc = up ? 16 : 32;
   if (I < nc || (I % nc) != 0) return false;
