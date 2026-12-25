@@ -186,9 +186,19 @@ inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
 inline LF_TLS float V_SHIFT = 0.f;
 inline LF_TLS bool Q_PACKED = false;
+#ifndef LF_FL8_QPACKED_961
+#define LF_FL8_QPACKED_961 1
+#endif
 inline bool qPackedOn(int n) {
-  static const int lo = 1152;
-  return lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0;
+  const int lo = (LF_FL8_QPACKED_961 && pv8ApproxOn()) ? 961 : 1152;
+  if (!(lo > 0 && n >= lo && n <= 1408 && (n & 7) == 0)) return false;
+  if (LF_FL8_QPACKED_961 && n < 1152) {
+    const int qt1 = (n + 63) / 64;
+    if ((qt1 & 3) == 1) return false;
+    const int rem = n & 63;
+    if (rem != 0 && rem <= 32) return false;
+  }
+  return true;
 }
 inline bool q16PackedOn(int n) {
   static const int lo = 1345;
