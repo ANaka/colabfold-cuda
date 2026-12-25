@@ -701,12 +701,18 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
   if (!warm) lastShape = shape;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+  const char* replayEndsIn = nullptr;   // (the proof build's: a replay ends in the family its capture did, and the host sees none of it -
+#endif                                  // the heads' first buffer after it was a change of family, and the PAE logits were filled unread)
   auto capture = [&] {
     cudaGraph_t g;
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
       CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
       rest(false, 1);
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      replayEndsIn = SCRIBBLE_LAST;
+#endif
       CK(cudaStreamEndCapture(STREAM, &g));
     }
     CK(cudaGraphInstantiate(&graph, g, 0));
@@ -854,6 +860,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     printf("test: graph replay pass %d\n", pass);
 #endif
     CK(cudaGraphLaunch(graph, STREAM));
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+    SCRIBBLE_LAST = replayEndsIn;
+#endif
     tapPass(pass);
     if (settled(pass)) break;
   }
