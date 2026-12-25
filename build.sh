@@ -133,12 +133,13 @@ fi
 # ...and the same code as an object each port links (cpp/featurise/standalone.cpp: `af3 --job=...` featurises in
 # its own process), by the same g++ with the same flags - so a standalone fold reads the featuriser's own bytes
 sobj="$here/cpp/featurise/standalone.o"
+spid=""
 if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
-  rm -f "$sobj.stamp"
+  rm -f "$sobj.stamp" || { wait; exit 1; }
   ( g++ -std=c++17 -O2 -ffp-contract=off -pthread -c "$here/cpp/featurise/standalone.cpp" -o "$sobj.building" >> "$log" 2>&1 \
     && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
     || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; } ) &
-  pids+=($!)
+  spid=$!; pids+=("$spid")
 fi
 for name in af3-featurise af2-featurise ef2-featurise bioemu2-featurise resolve-templates chem-probe fetch-weights msa-search; do
   ln -sfn featurise "$here/cpp/featurise/$name"
@@ -157,11 +158,12 @@ rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "$here"/cpp/rfd4p/featurise/*
   "$here"/cpp/featurise/*.h \
   | sha256sum | cut -c1-16)"
 rfobj="$here/cpp/rfd4p/featurise/featurise.o"
+rfpid=""
 if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
   # ...and the same code as an object the fold links, by the same g++ with the same flags, so a
   # `--job` fold reads the featuriser's own bytes.
   # (and the assignment probe beside it, which the gate diffs against output.js's own solver)
-  rm -f "$rfbin.stamp"
+  rm -f "$rfbin.stamp" || { wait; exit 1; }
   ( g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/assign-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
     && g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
@@ -174,7 +176,7 @@ if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null
     && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
     && echo "built rfd4p-featurise" >> "$log" \
     || { echo "FAILED rfd4p-featurise" >> "$log"; echo failed > "$rfbin.stamp"; exit 1; } ) &
-  pids+=($!)
+  rfpid=$!; pids+=("$rfpid")
 fi
 # (no GPU: the featurisers still build, the ports cannot)
 if [ "${ports[*]}" = featurise ]; then
@@ -198,7 +200,7 @@ for port in "${ports[@]}"; do
   # (bioemu2 is built on them too, and links the featuriser: `cf-bioemu2 --job=...`)
   # (the object a port links, and the stamp file that says it is the current one: the link waits
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
-  extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
+  extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"; linkpid="$spid"
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   # AF3 includes ESMFold2's Hopper pair kernels via pairtrack.cuh and its atom FFN via atomffn90ln.cuh.
   [ "$port" != af3 ] || extra=("$here"/ef2/src/{triin90,pair90,atomffn90}.cuh)
@@ -214,7 +216,7 @@ for port in "${ports[@]}"; do
   # (and its .h headers in cpp/rfd4p - metrics.h, oracle.h, symmetry.h - which `src/*.cu*` does not match)
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
-    link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
+    link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; linkpid="$rfpid"; }
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
   # (and the featuriser object the port links, by its stamp)
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
@@ -256,8 +258,12 @@ for port in "${ports[@]}"; do
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
     } \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
-         [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
-         grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
+         # A failed stamp write can also lose the failure marker. Check once more
+         # after the producer exits in case it finished just after the first read.
+         if [ -z "$linkpid" ] || ! kill -0 "$linkpid" 2>/dev/null; then
+           [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ] && break
+           echo "FAILED $port: no featuriser object" >> "$log"; exit 1
+         fi
          sleep 1; done \
     && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
     && rm -f "$out.o" "$out".*.o && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \

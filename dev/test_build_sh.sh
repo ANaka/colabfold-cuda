@@ -143,4 +143,22 @@ echo "// changed" > "$SB3/af3/src/af3.cu"
 build3 --archs=80 af3
 [ "$(grep -c -- "-c src/af3.cu" "$SB3/bin/nvcc.log")" = 1 ] || { echo "FAIL: a port named twice was not built once" >&2; exit 1; }
 
+# 8. Lose both the standalone stamp and its failure marker after the object
+# rename. The port must report failure without linking or waiting indefinitely.
+rm -f "$SB3/bin/slow" "$SB3/cpp/featurise/standalone.o.stamp"
+cat > "$SB3/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+/usr/bin/mv "$@" || exit 1
+case "$2" in */standalone.o) mkdir "$2.stamp" ;; esac
+EOF
+chmod +x "$SB3/bin/mv"
+: > "$SB3/bin/nvcc.log"
+rc=0
+PATH="$SB3/bin:/usr/bin:/bin" timeout 10 bash "$SB3/build.sh" --archs=90a af3 >/dev/null 2>&1 || rc=$?
+if [ "$rc" != 1 ] || ! grep -q 'FAILED af3: no featuriser object' "$SB3/build-marker.log" ||
+   grep -q 'cf-af3.building' "$SB3/bin/nvcc.log"; then
+  echo "FAIL: expected a prompt link failure on a missing host stamp (exit $rc)" >&2
+  exit 1
+fi
+
 echo "PASS test_build_sh"
