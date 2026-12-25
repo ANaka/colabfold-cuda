@@ -47,10 +47,13 @@ import gate  # noqa: E402  (the port's gate's fold cases)
 from served import split, weights  # noqa: E402
 
 TMP = arg("tmp", f"/tmp/{PORT}-scratch-proof")
+if not TMP:
+    sys.exit("--tmp= needs a directory")
+TMP = os.path.abspath(TMP)
 SKIP = set(filter(None, arg("skip-models", "").split(",")))
 MODES = arg("modes", "0,1,2,ship").split(",")
-ONLY = arg("only", "")
-ONLY = set(ONLY.split(",")) if ONLY else None
+ONLY = arg("only", None)
+ONLY = set(ONLY.split(",")) if ONLY is not None else None
 BUILD = "--no-build" not in sys.argv
 REPEAT = "--repeat" in sys.argv     # the control twice: is a fold even deterministic here?
 
@@ -96,7 +99,8 @@ def server_for(model):
 
 
 def atom_lines(pdb):
-    return [line for line in open(pdb) if line.startswith(("ATOM", "HETATM"))]
+    with open(pdb, "rb") as f:
+        return [line for line in f if line.startswith((b"ATOM", b"HETATM"))]
 
 
 def cold(mode, run, name, inputs):
@@ -166,11 +170,21 @@ def served_run(mode, run, model, order, tag):
 
 
 def main():
+    if any(m not in ("0", "1", "2", "ship") for m in MODES) or len(set(MODES)) != len(MODES):
+        sys.exit("use distinct --modes from 0,1,2,ship (use --repeat to repeat the control)")
+    if len(MODES) < 2 and not REPEAT:
+        sys.exit("need at least two modes or --repeat for a comparison")
+    available = fold_cases()
+    unknown = (ONLY or set()) - {n for n, _, _ in available}
+    if unknown:
+        sys.exit("unknown --only case(s): " + ", ".join(sorted(unknown)))
+    picked = [(n, m, i) for n, m, i in available if (not ONLY or n in ONLY) and m not in SKIP]
+    if not picked:
+        sys.exit("no fold cases selected")
     os.makedirs(TMP, exist_ok=True)
     if BUILD:
         for mode in sorted(MODES, key=lambda m: m == "ship"):     # ship last: cf-<port> is left the shipped build
             build(mode)
-    picked = [(n, m, i) for n, m, i in fold_cases() if (not ONLY or n in ONLY) and m not in SKIP]
     cases = [(n, i) for n, _, i in picked]
     by_model = {}
     for name, model, inputs in picked:
@@ -210,10 +224,15 @@ def main():
             if not out:
                 print(f"  [{mode}] {key:48s} MISSING"); failed += 1; continue
             a, b = atom_lines(ref), atom_lines(out)
+            if not a or not b:
+                print(f"  [{mode}] {key:48s} missing ATOM/HETATM records ({len(a)} vs {len(b)})")
+                failed += 1
+                continue
             same = sum(x == y for x, y in zip(a, b))
+            total = max(len(a), len(b))
             ok = a == b
             failed += not ok
-            print(f"  [{mode}] {key:48s} " + ("identical" if ok else f"DIFFERS ({len(a) - same} of {len(a)} atoms)"),
+            print(f"  [{mode}] {key:48s} " + ("identical" if ok else f"DIFFERS ({total - same} of {total} atoms)"),
                   flush=True)
     print(f"\n{failed} problem(s)" if failed else "\nall identical", flush=True)
     sys.exit(1 if failed else 0)
