@@ -1752,12 +1752,16 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     static const int sactMode = 1;
     if (canFuseFfn) {
       // Folding deferAdd into atomFfn90LnTK wins whenever sAct is SMEM-cached (NA=80 or NA=96 with NST=2).
+#ifndef LF_AFFNT_UP
+#define LF_AFFNT_UP 1
+#endif
       const int naT = affn90::atomsTileN(R, false);
       const bool ffnSact = (sactMode == 1 && (naT == 80 || naT == 96)) || (sactMode == 2 && naT == 80);
-      const bool doFold = !st.noResidual && deferAdd && foldMode && didFold != nullptr && !up && (foldMode >= 2 || ffnSact);
+      const bool upT = LF_AFFNT_UP && up && hasTr2 && !st.noResidual && q1 > 0 && R == 5 * q1 && (naT == 80 || naT == 96);
+      const bool doFold = !st.noResidual && deferAdd && foldMode && didFold != nullptr && (!up || upT) && (foldMode >= 2 || ffnSact);
       half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
       half* a16 = (!st.noResidual && !deferAdd && act16Out) ? act16Out : nullptr;
-      const bool fC16 = cond16 && !st.noResidual && !up && bc.zg16 != nullptr;
+      const bool fC16 = cond16 && !st.noResidual && (!up || upT) && bc.zg16 != nullptr;
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
                     tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, st.noResidual, attOut, doFold, a16,
