@@ -84,8 +84,10 @@ idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages
 
 - `fastbuild.sh` with `stub.py` and `keep_kernels.txt`: the 1-minute dev build.
 - `bench.sh`: the warm 5CAJ fold.
-- `prof.py <nsys sqlite>`: top kernels of the last fold. `--seq <kernel> N` gives each kernel's critical-path increment
-  through one block. It needs `nsys export --type sqlite` from a trace taken with `--cuda-graph-trace=node`.
+- `prof.py <nsys sqlite>` estimates the last fold from the largest gap in kernel coverage. `--seq <kernel> N` shows
+  time newly covered by each kernel in start order. This does not identify the critical path. With known boundaries,
+  pass `--window-ns START END` to clip either view to the marked interval and skip gap detection. Use
+  `nsys export --type sqlite` on a trace taken with `--cuda-graph-trace=node`.
 - `ncuwarm.sh`: ncu with `--cache-control none --clock-control none`, i.e. warm caches as in the fold. Default ncu
   overstates trunk DRAM 2–3x.
 - `power.sh`: power, clock and throttle reason every 20 ms.
