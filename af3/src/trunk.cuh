@@ -1940,6 +1940,7 @@ constexpr int OPM_SHALLOW = 128;
 #include "msaatt8cm.cuh"
 #include "msapwal.cuh"
 #include "opmfused90.cuh"
+#include "msa80.cuh"
 #ifndef LF_OPM0_HOIST
 #define LF_OPM0_HOIST 1
 #endif
@@ -2100,7 +2101,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   if constexpr (std::is_same_v<T, half>)
     fusedIn = !opm8 && !opm16Fused && !lnGiven && opmin::applies(Cm, O) && !hasW(pre + ".leftProjectionBias") &&
               !hasW(pre + ".rightProjectionBias");
-  T* ln = (lnGiven || fusedIn || opm8 || opm16Fused) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
+  bool fusedInWide = false;
+  if constexpr (std::is_same_v<T, half>)
+    fusedInWide = !opm8 && !opm16Fused && !fusedIn && !lnGiven && msa80::canOpmInWide(Cm, O) &&
+                  !hasW(pre + ".leftProjectionBias") && !hasW(pre + ".rightProjectionBias");
+  T* ln = (lnGiven || fusedIn || fusedInWide || opm8 || opm16Fused) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
   half* Lt16 = nullptr; half* Rt16 = nullptr;
   constexpr float opm8Sc = 4.f;
@@ -2168,6 +2173,15 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         opmin::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), wp, wp + (size_t)Cm * O,
                    t.msaMask, L, R, rows);
     }
+  } else if (fusedInWide) {
+    if constexpr (std::is_same_v<T, half>) {
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      const half* wp = Wh(w);
+      msa80::runOpmInWide(Cm, t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
+                          lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
+                          wp, wp + (size_t)Cm * O, t.msaMask, L, R, rows);
+    }
   } else {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                          {pre + ".rightProjection", Cm * O, false}});
@@ -2186,7 +2200,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
   }
-  if (!opm8 && !opm16Fused && !fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
+  if (!opm8 && !opm16Fused && !fusedIn && !fusedInWide) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   // msaMask is binary (0/1) and unchanged across MSA blocks within a pass:
   // TF32 Tensor Cores accumulate in f32 (exact for integer sums <= 2^24) and per-pass CSE reuses norm across the pass's MSA blocks.
@@ -2293,11 +2307,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
   size_t per = (size_t)n * O * O;
   bool fusedOut90 = false;
+  bool fusedOut80 = false;
   bool opmP8 = false;
   const uint8_t* opmW8Ptr = nullptr;
   float opmW8Sc = 1.f;
   if constexpr (std::is_same_v<T, half>) {
     fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
+    fusedOut80 = !fusedOut90 && !sharded(t) && msa80::canOpmOut(n, O, C);
     if (fusedOut90 && opm8 && opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
       opmP8 = getOpmW8(Wh(pre + ".outputW"), opmW8Ptr, opmW8Sc);
   }
@@ -2318,9 +2334,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     Bi = balBi(capHi);
     if (Bi > capLo && !roomFor((size_t)Bi * per, {"opm.Pt"})) Bi = balBi(capLo);
   } else {
-    size_t chunkLim = fusedOut90 ? (size_t)CHUNK * 2 : (size_t)CHUNK;
+    size_t chunkLim = (fusedOut90 || fusedOut80) ? (size_t)CHUNK * 2 : (size_t)CHUNK;
     Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)rowsN, chunkLim / per));
-    if (fusedOut90 && Bi > (int)std::max<size_t>(1, (size_t)CHUNK / per) && !roomFor((size_t)Bi * per * sizeof(T), {"opm.Pt"}))
+    if ((fusedOut90 || fusedOut80) && Bi > (int)std::max<size_t>(1, (size_t)CHUNK / per) && !roomFor((size_t)Bi * per * sizeof(T), {"opm.Pt"}))
       Bi = (int)std::max<size_t>(1, std::min<size_t>((size_t)rowsN, (size_t)CHUNK / per));
     if (fusedOut90 && opm8 && Bi < rowsN) {
       const int Bi4 = Bi & ~3;
@@ -2329,8 +2345,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   uint8_t* P8 = opmP8 ? scratch<uint8_t>("opm.Pt", (size_t)Bi * per) : nullptr;
   T* P = opmP8 ? nullptr : scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
-  T* Pp = fusedOut90 ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
-  float* X = fusedOut90 ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
+  T* Pp = (fusedOut90 || fusedOut80) ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
+  float* X = (fusedOut90 || fusedOut80) ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
@@ -2347,7 +2363,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     opmOvf = fl90::pvOvfDev();
     fl90::PV_HACC_USED = true;
   }
-  float* keepFallback = (keep0 && !opmP8 && !fusedOut90) ? opm0::plane(t) : nullptr;
+  float* keepFallback = (keep0 && !opmP8 && !fusedOut90 && !fusedOut80) ? opm0::plane(t) : nullptr;
+  float* keep80 = (keep0 && fusedOut80) ? opm0::plane(t) : nullptr;
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
@@ -2386,6 +2403,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         else               opmOut90::run<128>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
         continue;
       }
+      if (fusedOut80) {
+        msa80::runOpmOut(t.p16, C, P, Wh(pre + ".outputW"), W(pre + ".outputB"), norm,
+                         pairBase(t), keep80, i0, bi, n, up, after);
+        continue;
+      }
     }
     // (16 bytes a thread where the type and width allow: af2's opmPermuteHK)
     if constexpr (std::is_same_v<T, half>) {
@@ -2399,7 +2421,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n,
                                                            C, after, 1.f, 0.f, keepFallback));
   }
-  if (keepFallback) opm0::kept(t, false);
+  if (keepFallback || keep80) opm0::kept(t, false);
 }
 // chai-1's GROUPED outer product (af3-any-model modules.py): x = LN(m); L, R = x Wl, x Wr reshaped
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
@@ -3063,12 +3085,20 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   // (a Hopper card's 8 x 8 heads over 64 or 192 channels - AlphaFold 3's shape and Mol-1's: msaatt8cm.cuh, at 192 with
   // the LayerNorm in the kernel too, so its rows never written)
-  const bool cm8 = std::is_same_v<T, half> && !use90 && hopperKernels() && !chaiMask && (Cm == 64 || Cm == 192) && heads == 8 && d == 8;
+  const bool cm8 = std::is_same_v<T, half> && !use90 && !chaiMask && heads == 8 && d == 8 &&
+                   ((hopperKernels() && (Cm == 64 || Cm == 192)) ||
+                    (LF_MSA80 && ccMajor() >= 8 && Cm == 192 && !hasW(pre + ".outputProjectionBias") &&
+                     fitsSmem(msa8cm::smemOut<192>()) &&
+                     ((!lnGiven && parallelTransition.empty()) ? fitsSmem(msa8cm::smemVg<192, true>())
+                                                               : fitsSmem(msa8cm::smemVg<192, false>()))));
   const bool cm8Ln = cm8 && Cm == 192 && !lnGiven && parallelTransition.empty();
   bool fused = false;
   if constexpr (std::is_same_v<T, half>)
     fused = !cm8 && !chaiMask && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
-  const size_t wholeBytes = (size_t)t.Smax * ((size_t)(fused || cm8 ? 2 : 4) * n + ldwPlan) * Wd * sizeof(T);
+  bool fused128 = false;
+  if constexpr (std::is_same_v<T, half>)
+    fused128 = !cm8 && !fused && !use90 && !chaiMask && msa80::canAtt128(Cm, heads, d) && !hasW(pre + ".outputProjectionBias");
+  const size_t wholeBytes = (size_t)t.Smax * ((size_t)(fused || fused128 || cm8 ? 2 : 4) * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it) - and with them the
   // LayerNorm of the whole alignment, which an unblocked attention takes whole too: priced without it, Boltz-2's
   // affinity pass on a 16 GB T4 (227 tokens) was granted 9.8 GB of 11.0 free, its 2 GB LayerNorm then took the rest,
@@ -3076,7 +3106,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t lnWholeBytes = lnGiven ? 0 : (size_t)t.Smax * n * Cm * sizeof(T);
   // (the fused form always in blocks of rows: whole, the per-head weighted sum is one GEMM of Smax x d columns, and
   // cuBLAS's kernel for it was 2.6x slower than for the blocks' - Boltz-2 8ivx, 1,033 tokens, A100: 1,191 against 464 ms)
-  const bool blocked = fused || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
+  const bool blocked = fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg", "msaatt.ln"});
   // Chai-1's parallel branches share the original MSA. When the value projection fits in one chunk (msapwa90.cuh's), consume
   // it before updating the MSA in place, avoiding the full normalized half copy.
   const size_t elem90 = use90_16 ? 2u : 1u;
@@ -3158,12 +3188,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // where the card and the head shape have it: msapwal.cuh, fable-a100 62f3d2f1 / d15b1293)
   const bool fusedAll = LF_PWAL && !cm8 && std::is_same_v<T, half> && !hasW(pre + ".outputProjectionBias") && pwal::has(Cm, heads, d, n);
   // (fused: the gate alone at msaatt.vg's base, no gated; the GEMMs: v then gate in msaatt.vg, and gated)
-  T* vg = fusedAll ? nullptr : scratch<T>("msaatt.vg", (size_t)(fused || cm8 ? 1 : 2) * Sc * n * Wd);
-  T* v = fused || cm8 ? nullptr : vg;
-  T* gate = fusedAll ? nullptr : fused || cm8 ? vg : vg + (size_t)Sc * n * Wd;
+  T* vg = fusedAll ? nullptr : scratch<T>("msaatt.vg", (size_t)(fused || fused128 || cm8 ? 1 : 2) * Sc * n * Wd);
+  T* v = fused || fused128 || cm8 ? nullptr : vg;
+  T* gate = fusedAll ? nullptr : fused || fused128 || cm8 ? vg : vg + (size_t)Sc * n * Wd;
   T* vh = fusedAll ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
   T* oh = fusedAll ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
-  T* gated = fused || cm8 || fusedAll ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
+  T* gated = fused || fused128 || cm8 || fusedAll ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
@@ -3196,6 +3226,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
         if (d == 8) msa8::runVgToHeads<8>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
         else msa8::runVgToHeads<32>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
       }
+    } else if (fused128) {
+      if constexpr (std::is_same_v<T, half>) {
+        const half* wv = static_cast<const half*>(Wvg);
+        msa80::runVgToHeads128(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+      }
     } else {
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
          (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
@@ -3220,7 +3255,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       if constexpr (std::is_same_v<T, half>) {
         // (one chunk and the transition next: both in one kernel, the f32 rows between them kept on chip - msaBlock skips its call)
         const std::string tp = MSA_OT_PRE;
-        if (!tp.empty() && sc == S && hasW(tp + ".transition1") &&
+        if (hopperKernels() && !tp.empty() && sc == S && hasW(tp + ".transition1") &&
             tr90::runMsaOutTrans64(oh, gate, Wh(pre + ".outputProjection"), t.msa, S, n, W(tp + ".inputLayerNormScale"),
                                    W(tp + ".inputLayerNormOffset"), Wh(tp + ".transition1"), Wh(tp + ".transition2")))
           MSA_OT_DONE = true;
@@ -3233,6 +3268,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       if constexpr (std::is_same_v<T, half>) {
         if (d == 8) msa8::runFromHeadsOut<8>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
         else msa8::runFromHeadsOut<32>(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
+      }
+      continue;
+    }
+    if (fused128) {
+      if constexpr (std::is_same_v<T, half>) {
+        msa80::runFromHeadsOut128(oh, gate, Wh(pre + ".outputProjection"), t.msa + (size_t)s0 * n * Cm, sc, n);
       }
       continue;
     }
@@ -3287,6 +3328,7 @@ void msaBlock(Trunk& t, int k, bool last) {
     size_t rows = (size_t)t.S * t.n;
     bool opm8FuseLast = false;
     bool opm16Fuse = false, opm8Dual = false, opm8NoDual = false;
+    bool opm16WideDual = false, opm16WideSingle = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool opm8On = fp8TriHopper();
       static const bool opm16FuseOn = true;
@@ -3301,13 +3343,20 @@ void msaBlock(Trunk& t, int k, bool last) {
                               (msa8Env & 2) != 0 && (int)M.meta(B + ".msaAttention1.heads", 0) == 8 &&
                               (int)M.meta(B + ".msaAttention1.dimension", 0) == 8;
       opm8NoDual = willOpm8 && !opm8Dual && willMsa8Ln;
+      const bool opm16Wide = !willOpm8 && !opm16Fuse && noBias &&
+                             !hasW(B + ".outerProductMean.rightProjectionBias") &&
+                             msa80::canOpmInWide(t.Cm, Oopm);
+      const bool wideMsa8Ln = willMsa8Ln && !hasW(B + ".msaAttention1.outputProjectionBias") &&
+                              fitsSmem(msa8cm::smemVg<192, true>()) && fitsSmem(msa8cm::smemOut<192>());
+      opm16WideDual = opm16Wide && !last && !wideMsa8Ln;
+      opm16WideSingle = opm16Wide && (last || wideMsa8Ln);
     }
-    if (opm16Fuse || opm8Dual) {
+    if (opm16Fuse || opm8Dual || opm16WideDual) {
       if (!last) {
         lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
         lnAttFuse = lnAtt;
       }
-    } else if (!opm8FuseLast && !opm8NoDual) {
+    } else if (!opm8FuseLast && !opm8NoDual && !opm16WideSingle) {
       lnOpm = scratch<T>("opm.ln", rows * t.Cm);
       if (last && msaLastLnOpt) {
         layerNorm2<float, T>(t.msa, lnOpm, rows, t.Cm,
