@@ -777,6 +777,9 @@ __device__ __forceinline__ void barArriveRemote16(uint64_t* bar, uint32_t peer) 
 }
 #endif
 
+#ifndef LF_TINW16_PRELD
+#define LF_TINW16_PRELD 1
+#endif
 template <int C, bool HACC = false, bool CL2 = false, bool ORD = true>
 __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
 #if LF_GIN90
@@ -852,6 +855,76 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
     const uint32_t base0 = su(smem) + (uint32_t)(s0 * SLOT);
     const uint32_t base1 = su(smem) + (uint32_t)(s1 * SLOT);
     const int rowInW = lane >> 3, sub = lane & 7;
+    if constexpr (LF_TINW16_PRELD) {
+      // Pre-issue all four row groups' pair loads in one burst before LayerNorm (matches tinw90Fp8K256PP)
+      uint4 rawAll[4][KS];
+      bool okAll[4];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int rr = 16 * warp + 4 * r + rowInW;
+        const long long qq = (long long)row0 + rr;
+        const unsigned u = (unsigned)qq, qi = u / (unsigned)p.np, qj = u - qi * (unsigned)p.np;
+        okAll[r] = qq < p.pp && qi < (unsigned)p.n && qj < (unsigned)p.n;
+        const size_t src = p.T ? ((size_t)qj * p.n + qi) : ((size_t)qi * p.n + qj);
+        const __nv_bfloat16* rp = p.pair + src * C;
+#pragma unroll
+        for (int sl = 0; sl < KS; ++sl) {
+          rawAll[r][sl] = okAll[r] ? __ldg(reinterpret_cast<const uint4*>(rp + sl * 64 + (sub << 3))) : make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int rr = 16 * warp + 4 * r + rowInW;
+        const int srow = wg * 64 + rr;
+        const bool ok = okAll[r];
+        const uint4 (&raw)[KS] = rawAll[r];
+        float sm1 = 0.f, ss = 0.f;
+#pragma unroll
+        for (int sl = 0; sl < KS; ++sl) {
+          const uint32_t w[4] = {raw[sl].x, raw[sl].y, raw[sl].z, raw[sl].w};
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const float v0 = bflo(w[k]), v1 = bfhi(w[k]);
+            sm1 += v0 + v1;
+            ss = fmaf(v0, v0, fmaf(v1, v1, ss));
+          }
+        }
+#pragma unroll
+        for (int o = 4; o; o >>= 1) {
+          sm1 += __shfl_xor_sync(0xffffffffu, sm1, o);
+          ss  += __shfl_xor_sync(0xffffffffu, ss, o);
+        }
+        const float mean = sm1 * (1.f / (float)C);
+        const float rstd = ok ? rsqrtf(fmaxf(ss * (1.f / (float)C) - mean * mean, 0.f) + 1e-5f) : 0.f;
+        const float nmr = -mean * rstd;
+        const uint32_t rowOff = (uint32_t)srow * 128u + (((uint32_t)sub ^ ((uint32_t)srow & 7u)) << 4);
+#pragma unroll
+        for (int sl = 0; sl < KS; ++sl) {
+          uint32_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+          if (ok) {
+            const int ch = sl * 64 + (sub << 3);
+            const float4 g0 = __ldg(reinterpret_cast<const float4*>(p.lnSc + ch));
+            const float4 g1 = __ldg(reinterpret_cast<const float4*>(p.lnSc + ch + 4));
+            const float4 b0 = __ldg(reinterpret_cast<const float4*>(p.lnOf + ch));
+            const float4 b1 = __ldg(reinterpret_cast<const float4*>(p.lnOf + ch + 4));
+            auto pk = [&](uint32_t bf, float ga, float gb, float ba, float bb) -> uint32_t {
+              const half2 hh = __floats2half2_rn(fmaf(fmaf(bflo(bf), rstd, nmr), ga, ba),
+                                                 fmaf(fmaf(bfhi(bf), rstd, nmr), gb, bb));
+              return *reinterpret_cast<const uint32_t*>(&hh);
+            };
+            h0 = pk(raw[sl].x, g0.x, g0.y, b0.x, b0.y);
+            h1 = pk(raw[sl].y, g0.z, g0.w, b0.z, b0.w);
+            h2 = pk(raw[sl].z, g1.x, g1.y, b1.x, b1.y);
+            h3 = pk(raw[sl].w, g1.z, g1.w, b1.z, b1.w);
+          }
+          const uint32_t dst = (SPLIT_K && sl >= 4)
+              ? (base1 + (uint32_t)((sl - 4) * 16384) + rowOff)
+              : (base0 + (uint32_t)(sl * 16384) + rowOff);
+          asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(dst), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
+        }
+      }
+      return;
+    }
 #pragma unroll 1
     for (int r4 = 0; r4 < 16; r4 += 4) {
       const int rr = 16 * warp + r4 + rowInW;
