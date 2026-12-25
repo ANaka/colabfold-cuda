@@ -11,7 +11,8 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) && !(defined(__CUDACC__) && defined(__GNUC__) && __GNUC__ >= 13)
+#define LF_SCORES_NEON 1                 // (nvcc does not take GCC 13's arm_neon.h, a DGX Spark's: the scalar loop there)
 #include <arm_neon.h>
 #endif
 
@@ -261,7 +262,7 @@ AF3_HOST_O3 inline void dsspRange(const DsspAtom* pts, const uint64_t* cellKey, 
         freeCnt += ok;
       }
       }
-#elif defined(__aarch64__)
+#elif defined(LF_SCORES_NEON)
       const float32x4_t vrad = vdupq_n_f32(radius);
       for (int k = 0; k < 400; k += 4) {
         const float32x4_t px = vmulq_f32(vld1q_f32(D.x + k), vrad);
