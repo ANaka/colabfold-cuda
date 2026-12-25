@@ -2887,9 +2887,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
-        // (sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From 240 tokens: a grid
+        // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From 240 tokens: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
-        bool vtDone = f8 && LF_GRID_VT16 && ccMajor() == 12 && Wd == 128 && n >= 240;
+        bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= 240;
         uint8_t* vt8 = vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
