@@ -159,12 +159,12 @@ inline bool tokMap4(CUtensorMap& m, CUtensorMapDataType t, const void* ptr, std:
                          CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 inline CUtensorMapL2promotion tokKvL2p(int n) {
-  static const int v = getenv("AF3_TOK_KV_L2P") ? atoi(getenv("AF3_TOK_KV_L2P")) : -1; // -1=auto (n>832 ? NONE : 256B)
-  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : 3));
+  static const int v = getenv("AF3_TOK_KV_L2P") ? atoi(getenv("AF3_TOK_KV_L2P")) : -1; // -1=auto (n>832 ? NONE : 128B)
+  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : 2));
 }
 inline CUtensorMapL2promotion tokBL2p(int n) {
-  static const int v = getenv("AF3_TOK_B_L2P") ? atoi(getenv("AF3_TOK_B_L2P")) : -1; // -1=auto (n>832 ? NONE : 256B)
-  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : 3));
+  static const int v = getenv("AF3_TOK_B_L2P") ? atoi(getenv("AF3_TOK_B_L2P")) : -1; // -1=auto (n>832 ? NONE : 128B)
+  return tokL2pEnum(v >= 0 ? v : (n > 832 ? 0 : 2));
 }
 inline bool tokH2EpiOn() {
   static const bool on = !(getenv("AF3_TOK_H2EPI") && !atoi(getenv("AF3_TOK_H2EPI")));
