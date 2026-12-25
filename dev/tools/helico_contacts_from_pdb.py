@@ -10,21 +10,24 @@ import math, sys
 
 
 def contacts_from_pdb(pdb, chain):
-    order, seen, atoms = [], set(), {}
+    order, names, atoms = [], {}, {}
     with open(pdb) as f:
         for line in f:
             if not line.startswith(("ATOM", "HETATM")) or line[21] != chain:
                 continue
             key, raw = line[22:27], line[12:16]
             if raw == " CA ":
-                if key not in seen:
-                    seen.add(key); order.append(key)
+                if key not in names:
+                    names[key] = line[17:20]
+                    order.append(key)
                 atoms.setdefault(key, {}).setdefault("CA", (float(line[30:38]), float(line[38:46]), float(line[46:54])))
             elif raw == " CB ":
                 atoms.setdefault(key, {}).setdefault("CB", (float(line[30:38]), float(line[38:46]), float(line[46:54])))
-    rep = [atoms[k].get("CB", atoms[k]["CA"]) for k in order]
+    # A missing CB leaves the contact unknown. Keep its residue in the numbering.
+    rep = [atoms[k].get("CA" if names[k] == "GLY" else "CB") for k in order]
     n = len(rep)
-    pairs = [(i + 1, j + 1) for i in range(n) for j in range(i + 6, n) if math.dist(rep[i], rep[j]) < 8.0]
+    pairs = [(i + 1, j + 1) for i in range(n) if rep[i] is not None
+             for j in range(i + 6, n) if rep[j] is not None and math.dist(rep[i], rep[j]) < 8.0]
     return n, pairs
 
 
