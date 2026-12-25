@@ -340,6 +340,38 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
       }
     }
   } else {
+#if LF_WIDEGEMM80
+    const int cBase = (t - NAB) * 128 + wn * 64;
+    if (cBase >= C) return;
+    constexpr int LDO = 72;  // 64 halves + 8 pad -> 4 warps * 16 * 72 * 2 = 9,216 B << 48 KB
+    half* Os = reinterpret_cast<half*>(smem) + (size_t)warp * 16 * LDO;
+    const int c8 = (lane & 7) * 8, rL = lane >> 3;
+    auto t2At = [&](size_t q) -> size_t {
+      if constexpr (!TR) return q;
+      unsigned u = (unsigned)q, iq = u / (unsigned)np;
+      return (size_t)(u - iq * (unsigned)np) * (unsigned)np + iq;
+    };
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col = j * 8 + tig * 2;
+        *reinterpret_cast<half2*>(Os + g * LDO + col)       = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
+        *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+      }
+      __syncwarp();
+      if (cBase + c8 < C) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int rr = k * 4 + rL;
+          const size_t q = row0 + (size_t)(wm * 64 + mi * 16 + rr);
+          if (q < pp)
+            *reinterpret_cast<uint4*>(t2 + t2At(q) * (size_t)C + cBase + c8) = *reinterpret_cast<const uint4*>(Os + rr * LDO + c8);
+        }
+      }
+      if (mi < 3) __syncwarp();
+    }
+#else
     auto t2At = [&](size_t q) -> size_t {
       if constexpr (!TR) return q;
       unsigned u = (unsigned)q, iq = u / (unsigned)np;
@@ -357,8 +389,11 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
         if (q1 < pp) *reinterpret_cast<half2*>(t2 + r1 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
       }
     }
+#endif
   }
 }
+
+#include "widegemm80.cuh"
 
 // [NT][C][128] tiles from the [C][2C] projection and gate matrices and the [C][C] gating linear (see above)
 __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
@@ -426,7 +461,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // (whole 128-column tiles of the gating linear: a width that is not a multiple of 128 - Mol-1's 448 - takes triIn256K,
   // but on a Hopper card in 8-bit, whose tinw90 takes 320 and 448 of a bf16 pair below)
   const bool wide90 = (C == 320 || C == 448) && PAIR16 && tinw90::enabled();
+#if LF_WIDEGEMM80
+  const bool wide448 = (C == 448) && PAIR16 && widegemm80::eligibleCard();
+  if (!wide90 && !wide448 && (C < 384 || C % 128 != 0)) return false;
+#else
   if (!wide90 && (C < 384 || C % 128 != 0)) return false;
+#endif
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
   const int K = live::planes(pre, C);
@@ -449,6 +489,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       }
     }
     half* X = scratch<half>("tri.lnplane", pp * C);
+#if LF_WIDEGEMM80
+    if constexpr (C == 448) {
+      if (PAIR16) widegemm80::launchLnPlane<448, true>(pair, X, n, np, sc, of, 0, pp, 0, 0, 0);
+      else        lnPlaneK<448, float, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of);
+    } else
+#endif
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
@@ -469,6 +515,12 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       }
     }
     half* X = scratch<half>("tri.lnplane", pp * C);
+#if LF_WIDEGEMM80
+    if constexpr (C == 448) {
+      if (PAIR16) widegemm80::launchLnPlane<448, false>(pair, X, n, np, sc, of, 0, pp, 0, 0, 0);
+      else        lnPlaneK<448, float, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of);
+    } else
+#endif
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }

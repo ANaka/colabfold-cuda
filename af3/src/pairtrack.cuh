@@ -1192,6 +1192,33 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   };
   wideWidth(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
+#if LF_WIDEGEMM80
+    if constexpr (CC == 320 || CC == 384 || CC == 448 || CC == 512) {
+      if (widegemm80::canRunBlocked<__nv_fp8_e4m3>(C, K)) {
+        const half* wBlk = widegemm80::blockedWeights(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C);
+        widegemm80::runBlockedB<CC, __nv_fp8_e4m3>(pair, mask, lnS, lnO, wBlk, t2, (size_t)width * np, b, n, np, cs, !outgoing, K);
+        const size_t xLnRows = ((size_t)width * (size_t)np * (size_t)K) / (size_t)C;
+        int lo, hi; mg::myShare(pair, np, 16, lo, hi);       // (multi-GPU: this rank's blocks)
+        for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
+          int w = std::min(width, hi - k0);
+          const size_t rs = (size_t)w * np;
+          if (outgoing) {
+            RectMap rm{k0, np, 0, rs};
+            widegemm80::runBlockedAT2<CC, __nv_fp8_e4m3>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, false, k0, np, 0, rs, K);
+            gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
+            triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                  Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
+          } else {
+            widegemm80::runBlockedAT2<CC, __nv_fp8_e4m3>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, true, k0, np, 0, rs, K);
+            gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
+            triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                  Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
+          }
+        }
+        return;
+      }
+    }
+#endif
     wideWarps<CC>(C, [&](auto warps) {
       constexpr int WI = decltype(warps)::value;
       WITH_PAIR_T(
@@ -1263,6 +1290,26 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   const float* lnS = W(pre + ".leftNormInputScale"); const float* lnO = W(pre + ".leftNormInputOffset");
   wideWidth(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
+#if LF_WIDEGEMM80
+    if constexpr (CC == 320 || CC == 384 || CC == 448 || CC == 512) {
+      if (widegemm80::canRunBlocked<__nv_bfloat16>(C, K)) {
+        const half* wBlk = widegemm80::blockedWeights(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C);
+        widegemm80::runBlockedB<CC, __nv_bfloat16>(pair, mask, lnS, lnO, wBlk, t2, (size_t)width * np, b, n, np, cs, false, K);
+        const size_t xLnRows = ((size_t)width * (size_t)np * (size_t)K) / (size_t)C;
+        int lo, hi; mg::myShare(pair, np, 8, lo, hi);        // (multi-GPU: this rank's blocks)
+        for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
+          int w = std::min(width, hi - k0);
+          RectMap rm = outgoing ? RectMap{k0, np, 0, (size_t)w * np} : RectMap{0, w, k0, (size_t)np * w};
+          widegemm80::runBlockedAT2<CC, __nv_bfloat16>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, false, rm.i0, rm.J, rm.j0, rm.size, K);
+          if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, alpha, b, np, cs, a, np, rm.size, prod, np, rm.size, K);
+          else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, np, np, alpha, a, w, rm.size, b, np, cs, prod, w, rm.size, K);
+          triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
+        }
+        return;
+      }
+    }
+#endif
     wideWarps<CC>(C, [&](auto warps) {
       constexpr int WI = decltype(warps)::value;
       WITH_PAIR_T(
@@ -2160,6 +2207,11 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {
+#if LF_WIDEGEMM80
+    if (!xnGiven && PAIR16 && !(bf16Kernels() && glutc::use(C, I, rows)) &&
+        widegemm80::runTransition(x, into(x), rows, C, I, pre, neverWhole, rowsMost))
+      return;
+#endif
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
     if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C) && !(PAIR16 && bf16Kernels() && glutc::use(C, I, rows))) {   // (the B200: glu80.cuh below, on tcgen05)
