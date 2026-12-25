@@ -919,6 +919,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
         if (elect) { tma_store_3d(&p.tm_t2, sbufp, 64 * g, jw, iw); tma_commit(); }
       }
     };
+#ifndef LF_TRI90_UNROLL_WGMMA
+#define LF_TRI90_UNROLL_WGMMA 1
+#endif
     if constexpr (EDGE) {
       auto project = [&](float (&acc)[64], uint32_t wi) {
         mbar_wait(wFull + wi % 3, (wi / 3) & 1);
@@ -937,7 +940,11 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
       };
       float ac[64], bc[64];
       project(ac, w);
+#if LF_TRI90_UNROLL_WGMMA
+#pragma unroll
+#else
 #pragma unroll 1
+#endif
       for (int b = 0; b < NAB; b += 4) {
         project(bc, w + 1);
         wgmma_wait1(); retire(ac, b);
@@ -947,12 +954,19 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
     } else if constexpr (RG::TWO) {              // two blocks in flight: block b + 1 issued before block b's epilogue
       ACC acc0[32], acc1[32];
       issue(acc0, w);
-#pragma unroll 1
-      for (int b = 0; b < NB; b += 2, w += 2) {
+      auto step2 = [&](int b) {
         issue(acc1, w + 1);
         wgmma_wait1(); release(w); epilogue(acc0, b);
         if (b + 2 < NB) { issue(acc0, w + 2); wgmma_wait1(); } else wgmma_wait0();
         release(w + 1); epilogue(acc1, b + 1);
+        w += 2;
+      };
+      if constexpr (LF_TRI90_UNROLL_WGMMA && !W8) {
+#pragma unroll
+        for (int b = 0; b < NB; b += 2) step2(b);
+      } else {
+#pragma unroll 1
+        for (int b = 0; b < NB; b += 2) step2(b);
       }
     } else {
       ACC acc[32];
