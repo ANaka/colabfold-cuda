@@ -3126,15 +3126,16 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
 // Weight decay leaves some at 1e-33 instead: all 48 single attentions of Mol-1's trunk and 42 of the 48 transitions after them,
 // 18 and 14 of Protenix-2's 48, 8 of OpenDDE's attentions, and most of the three confidence heads' pair attentions. A weight of
 // at most 1e-25 on activations of 1e6 over a layer's 1,536 units sums to 2e-16, under half a unit in the last place of any f32
-// residual over 3e-9: the module is computed and its output rounds away. (0: exactly zero alone.)
+// residual over 3e-9: the module is computed and its output rounds away. (A residual smaller still would keep it, moved by 2e-16
+// at the most; no fold's has been, and the files are the same. The --f32 reference skips exactly zero alone, as 0 here does.)
 #ifndef LF_DEAD_WEIGHT
 #define LF_DEAD_WEIGHT 1e-25f
 #endif
-__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out) {
+__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t stride = (size_t)gridDim.x * blockDim.x;
   for (; i < n; i += stride)
-    if (!(fabsf(w[i]) <= LF_DEAD_WEIGHT)) { *out = 1; return; }      // (a NaN is not zero)
+    if (!(fabsf(w[i]) <= most)) { *out = 1; return; }      // (a NaN is not zero)
 }
 inline LF_TLS std::map<std::string, int> ZERO_WEIGHTS;     // a weight found all zero, and the segment it was read from
 inline bool isZeroWeight(const std::string& name) {
@@ -3166,7 +3167,7 @@ inline void scanZeroWeights(int seg) {
   for (size_t idx = 0; idx < cand.size(); ++idx) {
     size_t n = M.at(cand[idx]).length;
     unsigned grid = (unsigned)std::min<size_t>((n + 255) / 256, 256);
-    weightNonZeroK<<<grid, 256, 0, STREAM>>>(M.dev(cand[idx]), n, dFlags + idx);
+    weightNonZeroK<<<grid, 256, 0, STREAM>>>(M.dev(cand[idx]), n, dFlags + idx, proc().f32 ? 0.f : (float)LF_DEAD_WEIGHT);
   }
   std::vector<int> hFlags(cand.size(), 0);
   CK(cudaMemcpyAsync(hFlags.data(), dFlags, cand.size() * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
