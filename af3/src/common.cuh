@@ -435,13 +435,23 @@ inline void trim() {     // (every kept buffer unmapped, and the idle pieces bac
 // CARD_FREE_KEPT free of them: given back to it after each synchronised release, and asked of it before a new piece
 static constexpr size_t CARD_FREE_KEPT = (size_t)1 << 30;
 inline size_t cardFree() { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return f; }
+// ...but not the same pieces over and over: where a stage's own buffers dip into the kept gigabyte, every block gave them
+// back and its next buffers created them again - OpenBind-0 at 1,025 tokens in 6 GB, from the third fold of a process, 26
+// pieces a triangle, the device idle for two thirds of a 17.3 s trunk. Once CHURNED pieces have been created again (some
+// blocks: their kernels have been launched) the card keeps CARD_FREE_CHURNED only, until the stage ends (releaseScratch()).
+// Idle pieces are free memory to every size chosen, so no size changes with it
+static constexpr size_t CARD_FREE_CHURNED = (size_t)128 << 20;
+static constexpr size_t CHURNED = 128;
+inline LF_TLS size_t RELEASED = 0, RECREATED = 0;    // this stage's pieces given to the card and not created again; created again
 inline void releaseIdle(size_t want) {     // (idle pieces back to the card until it has `want` free)
-  while (!IDLE.empty() && cardFree() < want) { calls().release(IDLE.back()); IDLE.pop_back(); ++MEM_GEN; }
+  while (!IDLE.empty() && cardFree() < want) { calls().release(IDLE.back()); IDLE.pop_back(); ++MEM_GEN; ++RELEASED; }
 }
-inline void keepCardFree() {     // (the caller has waited for the device: nothing reads a kept buffer)
-  if (cardFree() >= CARD_FREE_KEPT) return;
-  releaseIdle(CARD_FREE_KEPT);
-  while (cardFree() < CARD_FREE_KEPT && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); releaseIdle(CARD_FREE_KEPT); }
+inline void keepCardFree(bool stageEnd = false) {     // (the caller has waited for the device: nothing reads a kept buffer)
+  if (stageEnd) RELEASED = RECREATED = 0;
+  const size_t want = RECREATED >= CHURNED ? CARD_FREE_CHURNED : CARD_FREE_KEPT;
+  if (cardFree() >= want) return;
+  releaseIdle(want);
+  while (cardFree() < want && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); releaseIdle(want); }
 }
 inline void giveBack(void* p) {    // (the caller has waited for the device: nothing reads it)
   Buf& b = BUFS[p];
@@ -470,6 +480,7 @@ inline cudaError_t take(void** p, size_t bytes) {
     if (r == CUDA_ERROR_OUT_OF_MEMORY) { CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0)); r = c.create(&h, PAGE, &prop, 0); }
     if (r != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
     b.held.push_back(h);
+    if (RELEASED) { --RELEASED; ++RECREATED; }
   }
   CUdeviceptr base = 0;
   if (c.reserve(&base, span, PAGE, 0, 0) != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
@@ -1742,7 +1753,7 @@ inline void releaseScratch() {
   ++SCRATCH_RELEASES; ++MEM_GEN;
   CK(lfDeviceSynchronize());
   for (auto& [name, slot] : SCRATCH) { if (slot.first) scratchFree(slot.first); slot = {nullptr, 0}; }
-  pages::keepCardFree();
+  pages::keepCardFree(true);
 }
 // Each phase gets the card to itself: a stage's own scratch is given back when the stage is done, at every size. (It
 // was only where the pair was over 128 MB - 512 tokens at 128 channels - so a 512-token fold held its trunk's scratch
