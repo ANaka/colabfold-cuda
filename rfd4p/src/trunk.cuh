@@ -520,7 +520,6 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // One n x n plane a channel, contracted as a batch of GEMMs, then back. Outgoing and incoming
   // differ only in which operand is transposed.
   TX* xT = scratch<TX>("rfd4p.tri.xt", ps * cH);
-  if (ps > prow) CK(cudaMemsetAsync(xT, 0, ps * (size_t)cH * sizeof(TX), STREAM));
   const float one = 1.f, zero = 0.f;
   const int nc = gnp ? (int)gnp : n;        // (the contraction's size: the padded grid's)
   constexpr cudaDataType_t TPT = std::is_same_v<TP, half> ? CUDA_R_16F : CUDA_R_32F;
@@ -721,7 +720,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   const int hidden = (int)(lenW(wn(tr + ".linear_1.weight")) / (size_t)P);
   bool tr8 = false;
   if constexpr (std::is_same_v<TP, half>)
-    tr8 = transitionFp8() && rows % 16 == 0 && P % 16 == 0 && hidden % 16 == 0 && (doTri || !fuse);
+    tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (doTri || !fuse);
   F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.

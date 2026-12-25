@@ -1216,6 +1216,10 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const float* emitLlDev = Fdev("g/emitLl");
 
   const bool alignsChirality = M.meta("meta/alignChirality", 0) != 0;
+  if (M.meta("meta/alignChiralityTranslate", 0) != 0) {
+    fprintf(stderr, "rfd4p: noise_align_chirality_translate is not implemented\n");
+    return 1;
+  }
   const int chirOff = (int)M.meta("meta/chirOff", -1);
   const int chiralF = (int)M.meta("meta/chiralFrameWidth", 0);
 

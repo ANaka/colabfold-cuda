@@ -169,7 +169,10 @@ inline void loadConfigMeta(const std::string& dir) {
     const Json* recycle = strictOptObj(nn, "recycle", "nn.recycle");
     const Json* outParam = strictOptObj(nn, "output_parameterization", "output_parameterization");
     const double condDim = num(nn, "dim_cond", 256);
-    const double recycleCondDim = std::max(1.0, num(recycle, "conditioning_dim", 1));
+    // (without a conditioning_dim, the depth the gradient reaches: the featuriser's rule, featurise.cpp's cfg.recycleDim)
+    const std::string grad = str(recycle, "grad", "last");
+    const double gradDepth = grad == "last2" ? 2 : grad == "all" ? num(recycle, "training_max_recycles", 1) : 1;
+    const double recycleCondDim = std::max(1.0, num(recycle, "conditioning_dim", gradDepth));
     int recycleCondOff = -1;
     if (const Json* fcs = nn->get("feats_cond_seq"); fcs && fcs->t == Json::ARR) {
       const int tEmb = (int)num(nn, "t_emb_dim", 256);

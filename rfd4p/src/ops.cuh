@@ -268,7 +268,8 @@ __global__ void adaLnApplyK(const float* __restrict__ normedX, const float* __re
   if (mask && mask[r] == 0.f) { out[i] = 0.f; return; }
   size_t ci = (broadcastCond ? 0 : r) * (size_t)C + c;
   float g = 1.f / (1.f + __expf(-(gamma[ci] + (gammaBias ? gammaBias[c] : 0.f))));
-  out[i] = normedX[i] * g + (beta ? beta[ci] : 0.f);
+  // (written as the fused operation: with the choice of beta beside it the compiler rounds the product on its own)
+  out[i] = beta ? fmaf(normedX[i], g, beta[ci]) : normedX[i] * g;
 }
 
 // `residual += x * sigmoid(gamma + bias)` - AdaptiveOutputScale AND the residual add it always feeds,
@@ -911,9 +912,9 @@ __global__ void gatePlanesK(T* __restrict__ p, const float* __restrict__ pairMas
   T* bP = p + 2 * stride * (size_t)cH;
   const T* bG = p + 3 * stride * (size_t)cH;
   const float ag = (float)aG[i], bg = (float)bG[i];
-  const float as = 1.f / (1.f + __expf(-ag)), bs = 1.f / (1.f + __expf(-bg));
-  const float a = m * (float)aP[i] * (SILU ? ag * as : as);
-  const float b = m * (float)bP[i] * (SILU ? bg * bs : bs);
+  // (the sigmoid divides rather than multiplying by a reciprocal: the published model's bytes)
+  float a = m * (float)aP[i] / (1.f + __expf(-ag)), b = m * (float)bP[i] / (1.f + __expf(-bg));
+  if (SILU) { a *= ag; b *= bg; }
   aP[i] = (T)a;
   bP[i] = (T)b;
 }
