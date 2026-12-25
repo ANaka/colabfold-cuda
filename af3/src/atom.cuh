@@ -1016,7 +1016,7 @@ inline bool atomAttH2On() {
   static const bool on = [] {
     if (hopperKernels()) return true;
 #if LF_ATOM80
-    if (ccMajor() >= 8) return true;
+    if (bf16Kernels() && ccMajor() >= 8) return true;
 #endif
     return false;
   }();

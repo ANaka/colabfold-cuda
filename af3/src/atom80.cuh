@@ -584,7 +584,7 @@ inline bool useAggr16() {
 #if !LF_ATOM80
   return false;
 #else
-  return ccMajor() >= 8;
+  return bf16Kernels() && ccMajor() >= 8;
 #endif
 }
 
@@ -593,7 +593,7 @@ inline bool useQkvLn(int C, int Wd, size_t A, size_t q1, bool preNormed) {
   (void)C; (void)Wd; (void)A; (void)q1; (void)preNormed;
   return false;
 #else
-  if (hopperKernels() || ccMajor() < 8) return false;
+  if (hopperKernels() || !bf16Kernels() || ccMajor() < 8) return false;
   return C == 128 && Wd == 128 && q1 > 0 && (preNormed ? A >= 4096 : A >= 64) && fitsSmem(QKV80_SMEM);
 #endif
 }
@@ -603,7 +603,7 @@ inline bool useFfnLn(int C, int I, size_t A, size_t q1, bool up, bool hasTr2, bo
   (void)C; (void)I; (void)A; (void)q1; (void)up; (void)hasTr2; (void)noRes;
   return false;
 #else
-  if (hopperKernels() || ccMajor() < 8) return false;
+  if (hopperKernels() || !bf16Kernels() || ccMajor() < 8) return false;
   if (C != 128 || q1 == 0 || A < 64) return false;
   const int nc = up ? 16 : 32;
   if (I < nc || (I % nc) != 0) return false;
