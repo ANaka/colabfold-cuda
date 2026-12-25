@@ -3317,7 +3317,19 @@ inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetD
 // the projections that take a tile of cuBLASLt's. A small card (an RTX PRO 4000): every wide one from 1,000 rows. On an RTX PRO 6000 cuBLAS
 // picks tile 23 or 24 by itself for most of those, and 20 is 2-12% behind it (OpenDDE's trunk +1.0%, its diffusion +4.0%): left are
 // 768 -> 3,072 and 4,608 to 4,000 rows (-8 to -20%) and 384 -> 1,536 at 1,000 to 1,400 (-4 to -25%); every shape of five models timed
+// ...and the atom transformer's (gemm16Atom), at 8,000 rows and more: tile 23 (or 20 where 23 is not offered) against cuBLAS's 15, on
+// an RTX PRO 4000 at 8,000 to 60,000 rows: up to 19% less for 128 -> 512, 23% for 256 -> 128, 43% for 128 -> 128. To 128 columns it
+// loses where a second wave of 128-row blocks is under 1/7 full or a third under 3/5 (up to +20% at 9,600 to 10,112 rows, +25% from
+// 18,048 to about 23,300, on 70 SMs): those rows stay with cuBLAS
+inline bool gemm16Atom(size_t rows, int in, int out) {
+  if (rows < 8000 || rows > INT_MAX || gemm16Sms() >= 150) return false;
+  if (in == 128 && out == 512) return true;
+  if ((in != 128 && in != 256) || out != 128) return false;
+  const size_t blocks = (rows + 127) / 128, sms = gemm16Sms(), last = blocks % sms;
+  return blocks < sms || blocks > 3 * sms || last == 0 || (blocks < 2 * sms ? 7 * last >= sms : 5 * last > 3 * sms);
+}
 inline bool gemm16LtLinear(size_t rows, int in, int out) {
+  if (gemm16Atom(rows, in, out)) return true;
   if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
   const bool big = gemm16Sms() >= 150;
   return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
@@ -3346,7 +3358,8 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   }
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
     if (!transposed && beta == 0.f && LF_F16_LT && ccMajor() == 12 && gemm16LtLinear(rows, in, out) &&
-        gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out, gemm16First(out, (int)rows))) return;
+        gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
+                 gemm16Atom(rows, in, out) ? 23 : gemm16First(out, (int)rows))) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
