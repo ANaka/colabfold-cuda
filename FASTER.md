@@ -359,6 +359,11 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #306 | KAIQIANG; review KITE | AlphaFold 2, all cards | PAE, pTM and ipTM in one pass over the logits (`LF_AF2_FUSE_PAE_TM`); the pull request's other half left out, its path was never taken |
 | cpp, featurise/dialect.h | PLUMB; found by R | OpenBind-0, all cards | two template flags that only the featuriser reads reached the engine and switched off OpenBind-0's 16-bit and 8-bit conditioning paths (`preCondF16`, `useRaw8`); both are on again |
 | (capture) | PLUMB; found by NEON | all cards | a weight first packed inside the captured trunk pass stopped the fold (OpenBind-0, 1,000 tokens, `--recycles=2 --fp8 --approx`) |
+| #307 | rdk; capture fix PLUMB; POKO's tile sweep | RTX 40 (up to 128 SMs), 16-bit | cuBLASLt's larger tiles for the 16-bit products (`LF_F16_LT_SM89`, off): on an RTX 4090 1.9 to 3.9% off a default fold, by the pull request's numbers; off until we have run it on such a card ourselves |
+| #311 | GENIE; review KITE | every card | four gates of the 128-channel pairformer kernels ask for 32-wide heads, not for four heads; no model we have changes its path |
+| `LF_OPM_H16_SM12` | R; found by KITE and POKO | RTX 50, RTX PRO | the fused outer product's 16-bit form has a switch of its own, off: with it folds were 0.9 to 1.4% longer at 1,000 and 1,400 tokens on an RTX PRO 6000 |
+| `gridChainF8` | QWEN3; review KITE | Ada, up to 70 SMs | FP8 grid attention keeps a chunk's rows in one chain from 800 tokens, not 900 (RTX 4500 Ada; same bytes) |
+| `LF_FLASH8_2X2` | QWEN3; 2 x 2 form MAIZE | Ada, up to 70 SMs | below 1,000 tokens FP8 attention's block is four warps of one tile again: 2.8% off the trunk at 800 tokens on an RTX 4500 Ada (same bytes); an L40S keeps the 2 x 2 form |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
