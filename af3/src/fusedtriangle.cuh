@@ -2190,9 +2190,6 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
   if (C == 128 && tc && tc5f16::gridInTc16Run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #endif
-#if !(LF_TC5_FP16 && defined(LF_AF3_MAIN_TU))
-#line 2190
-#endif
   // a Hopper card: the same on wgmma (gin90.cuh; tc false: gridInK there too - test_gin90 compares the two)
   if (C == 128 && tc && gin90::run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
   // wide (AF2 on sm_12x): 16 warps, 256 rows a block, the weight in 16-column stages to fit (88 KB) - each stage spread
@@ -2226,7 +2223,6 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
 #include "gin8h12host.cuh"
 #endif
 #if !(LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU))
-#line 1919
 #endif
 template <int C = 128>
 inline void gridIn128(const float* pair, const std::string& pre, const std::string& wq, half* out, int n, size_t q0,
@@ -2237,7 +2233,6 @@ inline void gridIn128(const float* pair, const std::string& pre, const std::stri
   if (gin8h12::run<C>(pair, pre, wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, wide, vt8, wlo, whi)) return;
 #endif
 #if !(LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU))
-#line 1924
 #endif
   gridInRaw<C>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(wq), qb ? qb - 3 * C : nullptr, out, n, q0, rows, tr, Wb, bias,
                heads, stride, swap, kv8, wide, vt8, wlo, whi);

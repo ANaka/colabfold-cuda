@@ -1051,9 +1051,6 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
 #if LF_TC5_FP8 && defined(LF_AF3_MAIN_TU)
 #include "tc5fp8host.cuh"
 #endif
-#if !(LF_TC5_FP8 && defined(LF_AF3_MAIN_TU))
-#line 1014
-#endif
 // ...and, for the family's 256-channel models (Protenix-2, Chai-1, IntelliFold-2, OpenDDE, Mol-1), ESMFold2's: its trunk is this
 // pairformer at 256 channels, the weights under the same names. Its headers find their weights through these, and its pool
 // (ESMFold2's own build has both already - ef2/src/ops.cuh, included ahead of this file there - and never takes this file's branch)
@@ -1843,11 +1840,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
              ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                              Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing));
 #else
-#line 1750
           const bool tcIn = CC == 128 &&
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
-#line 1752
 #endif
           // (...and wide_tc5.cuh's triWideTc from 256 channels)
           const bool tcWide = CC >= 256 && PAIR16 &&
@@ -1981,9 +1976,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (!i8In && C == 128 && K == 128 && tc5f16::triInTc16Run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                                                        Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), ab, bb, t2, n, np, cs))
               i8In = true;
-#endif
-#if !(LF_TC5_FP16 && defined(LF_AF3_MAIN_TU))
-#line 1880
 #endif
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -3006,9 +2998,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool vtTc5 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5fp8::ready();
         bool vtDone = (f8 && LF_GRID_VT16 && ccMajor() == 12 && Wd == 128 && n >= 240) || vtTc5;
 #else
-#line 2892
         bool vtDone = f8 && LF_GRID_VT16 && ccMajor() == 12 && Wd == 128 && n >= 240;
-#line 2892
 #endif
         uint8_t* vt8 = vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
         if (fusedRowGin && whole) {
@@ -3059,12 +3049,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #else
-#line 2924
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, vt8, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, false, vt8);
-#line 2927
 #endif
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&

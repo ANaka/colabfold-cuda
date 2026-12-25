@@ -2457,9 +2457,6 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
 #include "tc5f16host.cuh"
 #endif
-#if !(LF_TC5_FP16 && defined(LF_AF3_MAIN_TU))
-#line 2454
-#endif
 // will flash8Run take this attention: an FP8 card, a binary whose flash8 was compiled for one (not an older
 // architecture's PTX run by the driver, where the kernel is empty)
 inline bool fp8Attn() {
@@ -2636,9 +2633,6 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     }
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
     if (!fl90::GATE_OUT.in && !FLASH_QHI && tc5f16::flashTc16Run(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
-#endif
-#if !(LF_TC5_FP16 && defined(LF_AF3_MAIN_TU))
-#line 2628
 #endif
     if (fl90::GATE_OUT.in && fl90::GATE_OUT.vScale != 1.f) {
       fprintf(stderr, "flashGrid: scaled V (%g) reached non-flash90 fallback (n=%d, rows=%zu)\n", fl90::GATE_OUT.vScale, n, rows);
