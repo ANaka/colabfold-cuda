@@ -58,19 +58,21 @@ void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void
 }
 
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx) {
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf) {
   gStream = stream;
   gPdl3 = usePdl3;
   gApprox = approx;
+  gPvOvf = pvOvf;
   if (bf16Out) runImpl<__nv_bfloat16, 64>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);
   else runImpl<half, 64>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops);
 }
 
 void tu_runGated8_64(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx) {
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf) {
   gStream = stream;
   gPdl3 = usePdl3;
   gApprox = approx;
+  gPvOvf = pvOvf;
   runGated8Impl<64>(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc);
 }
 

@@ -1244,18 +1244,20 @@ inline void balancedQueries(const Params& p, int sms) {
 
 // D=64 four-warpgroup streaming (setmaxnreg 32/112): paired CTAs run 2Q x 2R (4s 8-bit / 3s 16-bit) and
 // singleton CTAs cover an odd final query tile as 1Q x 4R (3s 8-bit / 2s 16-bit) in one launch, zero wasted QTs.
+#ifndef LF_FLASH64_PVHACC
+#define LF_FLASH64_PVHACC 1
+#endif
 template <bool E8, class OT, int LAST>
 inline void mixedStream64(const Params& p, int sms) {
   constexpr int NST = E8 ? 4 : 3;
   using Layout = RBLay<4, NST, 64, E8, false, E8, false, E8, 8, 0, false, false, false, true, (int)sizeof(OT)>;
   static_assert(Layout::BYTES <= 232448, "flash90 D=64 mixedStream64 smem");
-  auto kernel = flash90K<4, NST, OT, 1, 64, E8, false, E8, false, false, E8, LAST < BK, 8, false, 0, LAST, false, false, false, true>;
-  static LF_TLS bool ready = false;
-  if (!ready) {
-    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-    ready = true;
-  }
   Params q = p;
+#ifdef LF_D16_PVOVF
+  q.pvOvf = d16PvOvf();
+#elif !defined(LF_FLASH90_TU)
+  if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
   const int qt1 = (q.n + BQ - 1) / BQ;
   const int nPQ = qt1 / 2, rg2 = (q.rows + 1) / 2, rg4 = (q.rows + 3) / 4;
   const long long nP = (long long)nPQ * rg2 * q.heads;
@@ -1264,7 +1266,20 @@ inline void mixedStream64(const Params& p, int sms) {
   constexpr int oddPct = E8 ? 100 : 115;
   q.items = (nO == 0) ? blocks
                       : std::max(1, std::min(blocks - 1, (int)((blocks * nP * 100 + (nP * 100 + nO * oddPct) / 2) / (nP * 100 + nO * oddPct))));
-  trunkPdlLaunch<3>(kernel, dim3((unsigned)blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, q);
+  auto go = [&](auto pkTag, auto efTag) {
+    auto kernel = flash90K<4, NST, OT, 1, 64, E8, false, E8, false, false, E8, LAST < BK, 8, false, 0, LAST, false, false, false, true, false,
+                           decltype(pkTag)::value, decltype(efTag)::value>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+      ready = true;
+    }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, q);
+  };
+  if constexpr (((std::is_same_v<OT, __nv_bfloat16> || std::is_same_v<OT, half>) && !E8) || (std::is_same_v<OT, uint8_t> && E8)) {
+    if (LF_FLASH64_PVHACC && q.approx && q.pvOvf) { go(std::true_type{}, std::integral_constant<int, 24>{}); return; }
+  }
+  go(std::false_type{}, std::integral_constant<int, 0>{});
 }
 
 template <bool E8, class OT>
@@ -2614,11 +2629,11 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
 void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx);
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                      size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx);
 void tu_runGated8_64(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
-                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx);
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 
 template <class OT, int D = 32>
 void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
@@ -2631,8 +2646,11 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
     tu_run16(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, ovf);
+  } else {
+    unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
+    if (ovf) PV_HACC_USED = true;
+    tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, ovf);
   }
-  else tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
 }
 
 // ...rows and positions at strides of their own in the input too (AlphaFold 2's MSA columns: the [rows][positions] grid read down)
@@ -2648,7 +2666,11 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
   const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
   if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
-  else tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
+  else {
+    unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
+    if (ovf) PV_HACC_USED = true;
+    tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap, ovf);
+  }
 }
 #endif
 }  // namespace fl90

@@ -255,6 +255,20 @@ FL90_DEVI void mmaOL64(float (&l)[4], float* d, const uint32_t* a, uint64_t b) {
                  "+f"(l[0]), "+f"(l[1]), "+f"(l[2]), "+f"(l[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaOL64H(uint32_t (&l)[2], uint32_t* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n72k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17}, "
+               "{%18,%19,%20,%21}, %22, 1, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                 "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]),
+                 "+r"(l[0]), "+r"(l[1])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+FL90_DEVI void fenceH16(uint32_t* d) {
+  asm volatile("" : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                    "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]));
+}
+FL90_DEVI void fenceH2(uint32_t (&d)[2]) { asm volatile("" : "+r"(d[0]), "+r"(d[1])); }
+FL90_DEVI uint32_t expCarry2Kern(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
 // O[64 x 16, f32] += P[64 x 16 f16, registers] V[16 x 16 f16, N-major] (a 16-wide head)
 FL90_DEVI void mmaO16(float* d, const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, %12, 1, 1, 1, 1;\n"
@@ -362,6 +376,13 @@ FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
 FL90_DEVI uint32_t foldB192s(uint32_t x) {
   uint32_t b;
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x02240224u));
+  return b;
+}
+// Unscaled-V (vScale=1) folded Schraudolph exp2 bias for D=64 FP16-accum P*V (--approx only):
+// 0x017f << 5 = 0x2fe0 = 0.123046875 at d=0; 0x3fe0 = 1.96875 at d=+4.0f lazy threshold (common scale cancels in O/l).
+FL90_DEVI uint32_t foldB64H(uint32_t x) {
+  uint32_t b;
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80208020u), "r"(0x017f017fu));
   return b;
 }
 // Exact nonfinite-preserving magnitude reduction for half2 overflow checks (single HMNMX2.NAN.XORSIGN on sm_86+).
@@ -1258,11 +1279,24 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(qEmpty + qsl);
-    float o[D / 2 < 16 ? 16 : D / 2], l[4];
+    constexpr bool HACC64 = (D == 64 && EXP_FMA == 24);
+    float o[HACC64 ? 1 : (D / 2 < 16 ? 16 : D / 2)], l[HACC64 ? 1 : 4];
+    uint32_t oh[HACC64 ? 16 : 1], lh[HACC64 ? 2 : 1];
+    if constexpr (HACC64) {
 #pragma unroll
-    for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
+      for (int i = 0; i < 16; ++i) oh[i] = 0u;
+      lh[0] = 0u; lh[1] = 0u;
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) l[i] = 0.f;
+      for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) l[i] = 0.f;
+    }
+    auto fenceAcc = [&]() {
+      if constexpr (HACC64) { fenceH16(oh); fenceH2(lh); }
+      else { fenceF(o); fenceF(l); }
+    };
+    uint32_t bFold = 0u, ovfBad = 0u; (void)bFold; (void)ovfBad;
     __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
@@ -1331,7 +1365,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       if constexpr (overlap) {
         if (t > 0) {
           wgWait0();
-          fenceF(o); fenceF(l);
+          fenceAcc();
           if constexpr (!RB) readsDone();
           if (lane == 0) {
             const int prevS = panel ? ((t - 1) < panel ? ((t - 1) & 3) : ((t - 1) - panel + 4))
@@ -1384,8 +1418,42 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       // scores are half, so strict > against round-down half(mx + 8) is exact; keep maxima packed in hn0/hn1.
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      if constexpr (PEAKS) {
+      for (int nb = 1; nb < N / 8; ++nb) {
+        if constexpr (HACC64) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+        else { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      }
+      if constexpr (HACC64) {
+        if (t == 0 || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+          __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+          const __half2 kOff = __float2half2_rn(4.0f), kLow = __float2half2_rn(-1025.f);
+          __half2 cOld = kLow;
+          if (t > 0) { cOld = peaks; both = __hmax2_nan(both, cOld); }
+          const float2 nf = __half22float2(both);
+          if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+          if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+          const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+          if (t > 0) {
+            uint32_t sc;
+            asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+            asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+            const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+            const __half2 c0h = __low2half2(sch), c1h = __high2half2(sch);
+#pragma unroll
+            for (int et = 0; et < 8; ++et) {
+              oh[2 * et]     = asU32(__hmul2(asH2(oh[2 * et]), c0h));
+              oh[2 * et + 1] = asU32(__hmul2(asH2(oh[2 * et + 1]), c1h));
+            }
+            lh[0] = asU32(__hmul2(asH2(lh[0]), c0h));
+            lh[1] = asU32(__hmul2(asH2(lh[1]), c1h));
+          }
+          threshold = __hadd2(cNew, kOff);
+          bFold = foldB64H(asU32(__hmax2(cNew, kLow)));
+          peaks = cNew;
+        }
+      } else if constexpr (PEAKS) {
         constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
         // H100A 22143724: vote on x0/x1 against threshold halves BEFORE packing both rows into one half2.
         if (t == 0 || __any_sync(~0u, __hgt2_mask(x0, __low2half2(threshold)) | __hgt2_mask(x1, __high2half2(threshold)))) {
@@ -1440,7 +1508,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       auto issueOL = [&](int kk) {
         if constexpr (D == 64) {
           const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + (uint32_t)kk * (128u - (128u << 16)));
-          mmaOL64(l, o, S + 4 * kk, vd);
+          if constexpr (HACC64) mmaOL64H(lh, oh, S + 4 * kk, vd);
+          else mmaOL64(l, o, S + 4 * kk, vd);
         } else if constexpr (D == 32) {
           const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
           mmaOL(l, o, S + 4 * kk, vd);
@@ -1461,8 +1530,21 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if (lane == 0) barArrive(empty + s);
         return;
       }
-      if constexpr (K8 || D == 64 || (D == 16 && (RB || L::D16_OPT)) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13 || L::STREAM_HALF || L::MED2Q || L::SHORT200) {
-        fenceF(o); fenceF(l);
+      if constexpr (HACC64) {
+        const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+        fenceAcc();
+#pragma unroll
+        for (int kk = 0; kk < N / 16; ++kk) {
+          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
+          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
+          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
+          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+          wgFence();
+          issueOL(kk);
+        }
+      } else if constexpr (K8 || D == 64 || (D == 16 && (RB || L::D16_OPT)) || (MIXED && RB && TAIL_K == 16 && (NST == 4 || (mg && BT >= 14))) || long13 || L::STREAM_HALF || L::MED2Q || L::SHORT200) {
+        fenceAcc();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
           const uint32_t d0 = asU32(__hsub2(asH2(S[4 * kk + 0]), p0));
@@ -1483,7 +1565,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), p0)));
           S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), p1)));
         }
-        fenceR(S); fenceF(o); fenceF(l);
+        fenceR(S); fenceAcc();
         wgFence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) issueOL(kk);
@@ -1491,12 +1573,12 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       wgCommit();
       if constexpr (!overlap || N < BK) {
         wgWait0();
-        fenceF(o); fenceF(l);
+        fenceAcc();
         if constexpr (!RB) readsDone();
         if (lane == 0) barArrive(empty + s);
       } else if (lastStreamTile) {
         wgWait0();
-        fenceF(o); fenceF(l);
+        fenceAcc();
         if constexpr (!RB) readsDone();
         if (lane == 0) barArrive(empty + s);
       }
@@ -1551,8 +1633,26 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     }
     if constexpr (shortQuery) { if (warp != 0) continue; }
     // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
-    const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
-    const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
+    const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / (HACC64 ? __low2float(asH2(lh[0])) : l[0]);
+    const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / (HACC64 ? __low2float(asH2(lh[1])) : l[2]);
+    if constexpr (HACC64) {
+      const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
+      if (live && p.pvOvf && ((i0 < n && (ovfBad & 0x00008000u)) || (i1 < n && (ovfBad & 0x80000000u))))
+        atomicExch(p.pvOvf, 1u);
+      uint32_t m0 = expCarry2Kern(lh[0]), m1 = expCarry2Kern(lh[1]);
+#pragma unroll
+      for (int et = 0; et < 8; ++et) {
+        m0 |= expCarry2Kern(oh[2 * et]);
+        m1 |= expCarry2Kern(oh[2 * et + 1]);
+      }
+      const bool bad0 = live && i0 < n && ((m0 & 0x80008000u) || !isfinite(inv0));
+      const bool bad1 = live && i1 < n && ((m1 & 0x80008000u) || !isfinite(inv1));
+      if ((bad0 || bad1) && p.pvOvf) atomicExch(p.pvOvf, 1u);
+    }
+    auto getO = [&](int et, int side) -> float2 {
+      if constexpr (HACC64) return __half22float2(asH2(oh[2 * et + side]));
+      else return make_float2(o[4 * et + 2 * side], o[4 * et + 2 * side + 1]);
+    };
     if constexpr (L::ZERO_Y) {
       // Zero-SMEM 4-shuffle register-to-global transpose (100% bit-exact, 0 SMEM, 0 __syncwarp, unlocks NST=4 for 522 16-bit!).
       auto cv = [](float x, float y) -> uint32_t {
@@ -1572,13 +1672,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           uint32_t r[2];
 #pragma unroll
           for (int et = 0; et < 2; ++et) {
-            const int pos = 4 * et + 2 * side;
+            const float2 ov = getO(et, side);
             auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
             if (!GATED && p.noGate) {
-              r[et] = cv(o[pos] * inv, o[pos + 1] * inv);
+              r[et] = cv(ov.x * inv, ov.y * inv);
             } else {
               const float2 gv = __half22float2(asH2(side ? gb[et] : ga[et]));
-              r[et] = cv(o[pos] * inv * sg(gv.x), o[pos + 1] * inv * sg(gv.y));
+              r[et] = cv(ov.x * inv * sg(gv.x), ov.y * inv * sg(gv.y));
             }
           }
           const uint32_t ex = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
@@ -1594,9 +1694,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
           for (int e4 = 0; e4 < 4; ++e4) {
             const int et = blk * 4 + e4;
-            const int pos = 4 * et + 2 * side;
+            const float2 ov = getO(et, side);
             if constexpr ((K8 && !GATED) || NO_GATE) {
-              r[e4] = cv(o[pos] * inv, o[pos + 1] * inv);
+              r[e4] = cv(ov.x * inv, ov.y * inv);
             } else if constexpr (PACK_G8) {
               auto e4toF2 = [](uint32_t u16) -> float2 {
                 uint32_t h2;
@@ -1605,14 +1705,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
               };
               auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
               const float2 gv = e4toF2(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
-              r[e4] = cv(o[pos] * inv * sg16(gv.x), o[pos + 1] * inv * sg16(gv.y));
+              r[e4] = cv(ov.x * inv * sg16(gv.x), ov.y * inv * sg16(gv.y));
             } else {
               auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
               if (!GATED && p.noGate) {
-                r[e4] = cv(o[pos] * inv, o[pos + 1] * inv);
+                r[e4] = cv(ov.x * inv, ov.y * inv);
               } else {
                 const float2 gv = __half22float2(asH2(side ? gb[et] : ga[et]));
-                r[e4] = cv(o[pos] * inv * sg(gv.x), o[pos + 1] * inv * sg(gv.y));
+                r[e4] = cv(ov.x * inv * sg(gv.x), ov.y * inv * sg(gv.y));
               }
             }
           }
@@ -1641,14 +1741,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
         for (int et = 0; et < D / 8; ++et) {
           const int e = et * 8 + tig * 2;
-          const int pos = 4 * et + 2 * side;
+          const float2 ov = getO(et, side);
           auto cv = [](float x, float y) {
             if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
             else return __floats2bfloat162_rn(x, y);
           };
           using OT2 = decltype(cv(0.f, 0.f));
           if constexpr ((K8 && !GATED) || NO_GATE) {
-            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[pos] * inv, o[pos + 1] * inv);
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov.x * inv, ov.y * inv);
           } else if constexpr (PACK_G8) {
             auto e4toF2 = [](uint32_t u16) -> float2 {
               uint32_t h2;
@@ -1657,14 +1757,14 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
             };
             auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
             const float2 gv = e4toF2(side ? (ga[et] >> 16) : (ga[et] & 0xFFFFu));
-            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[pos] * inv * sg16(gv.x), o[pos + 1] * inv * sg16(gv.y));
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov.x * inv * sg16(gv.x), ov.y * inv * sg16(gv.y));
           } else {
             auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
             if (!GATED && p.noGate) {
-              *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[pos] * inv, o[pos + 1] * inv);
+              *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov.x * inv, ov.y * inv);
             } else {
               const float2 gv = __half22float2(asH2(side ? gb[et] : ga[et]));
-              *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[pos] * inv * sg(gv.x), o[pos + 1] * inv * sg(gv.y));
+              *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov.x * inv * sg(gv.x), ov.y * inv * sg(gv.y));
             }
           }
         }
@@ -1684,6 +1784,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
 #pragma unroll
       for (int et = 0; et < D / 8; ++et) {
         const int e = et * 8 + tig * 2;
+        const float2 ov0 = getO(et, 0), ov1 = getO(et, 1);
         auto cv = [](float x, float y) {
           if constexpr (std::is_same_v<OT, uint8_t>) {
             uint16_t r;
@@ -1694,8 +1795,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         };
         using OT2 = decltype(cv(0.f, 0.f));
         if constexpr ((K8 && !GATED) || NO_GATE) {
-          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
-          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov0.x * inv0, ov0.y * inv0);
+          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(ov1.x * inv1, ov1.y * inv1);
         } else if constexpr (PACK_G8) {
           auto e4toF2 = [](uint32_t u16) -> float2 {
             uint32_t h2;
@@ -1704,19 +1805,19 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           };
           auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
           const float2 a = e4toF2(ga[et] & 0xFFFFu), b = e4toF2(ga[et] >> 16);
-          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg16(a.x), o[4 * et + 1] * inv0 * sg16(a.y));
-          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg16(b.x), o[4 * et + 3] * inv1 * sg16(b.y));
+          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov0.x * inv0 * sg16(a.x), ov0.y * inv0 * sg16(a.y));
+          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(ov1.x * inv1 * sg16(b.x), ov1.y * inv1 * sg16(b.y));
         } else {
           // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
           // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
           auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
           if (!GATED && p.noGate) {
-            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
-            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov0.x * inv0, ov0.y * inv0);
+            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(ov1.x * inv1, ov1.y * inv1);
           } else {
             const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
-            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
-            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(ov0.x * inv0 * sg(a.x), ov0.y * inv0 * sg(a.y));
+            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(ov1.x * inv1 * sg(b.x), ov1.y * inv1 * sg(b.y));
           }
         }
       }
