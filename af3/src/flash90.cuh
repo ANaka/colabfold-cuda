@@ -45,9 +45,23 @@ struct PvHaccPlan {
   int vScaleK = 0;     // 0=unscaled, >0 => V written as 2^-vScaleK and undone by p.outSc = 2^vScaleK
   float vScale() const { return vScaleK > 0 ? ldexpf(1.f, -vScaleK) : 1.f; }
 };
-inline int pvHaccVScaleK() {
+inline bool pv8ApproxOn() {
+#if defined(LF_FLASH90_TU)
+  return approxOn();
+#else
+  return lfmath::allowApprox();
+#endif
+}
+#ifndef LF_FL_LONG_VSCALE
+#define LF_FL_LONG_VSCALE 1
+#endif
+inline int pvHaccVScaleK(int n = 0) {
   static const int kEnv = 5;
-  return kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
+  int k = kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
+  if (LF_FL_LONG_VSCALE && k > 0 && n > 2048 && n <= 4096 && pv8ApproxOn()) {
+    k = k < 6 ? 6 : k;
+  }
+  return k;
 }
 inline int pv8Level() {
   static const int v = 6;
@@ -56,13 +70,6 @@ inline int pv8Level() {
 inline bool fl8_4x4_400On() {
   static const int v = 1;
   return v != 0;
-}
-inline bool pv8ApproxOn() {
-#if defined(LF_FLASH90_TU)
-  return approxOn();
-#else
-  return lfmath::allowApprox();
-#endif
 }
 // The pair attention's streamed kernels (4 x 2, 4 x 3, 4 x 4) by length: one rule for the plan, its writers and the dispatch.
 // Their windows were the benchmark lengths' (577..640 and 769 up in 8-bit, 577..704 and 769 up in 16-bit), and the lengths between ran
@@ -98,7 +105,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   if (keepKvHaccEnv != 0 && (!k8 || q8)) {
     static const bool fl192s400 = true;
     if (k8 && q8 && pv8ApproxOn() && fl8_4x4_400On() && fl192s400 && pv8Level() >= 6 && n >= 385 && n <= 448) {
-      const int vk = pvHaccVScaleK();
+      const int vk = pvHaccVScaleK(n);
       if (vk > 0) {
         pl.mode = 2;
         pl.use4x3 = true;
@@ -111,7 +118,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (n >= keepKvMinN && n <= maxN && (!(k8 ? stream8(n) : stream16(n)) || (!k8 && LF_KEEPKV_TAIL && n >= 385 && n <= 400))) {
       pl.mode = 2;
       pl.useKeepKV = true;
-      pl.vScaleK = pvHaccVScaleK();
+      pl.vScaleK = pvHaccVScaleK(n);
       return pl;
     }
   }
@@ -132,7 +139,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
-      pl.vScaleK = pvHaccVScaleK();
+      pl.vScaleK = pvHaccVScaleK(n);
       pl.use4x4 = want4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
       return pl;
     }
@@ -141,7 +148,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     const int s16Ef = flHacc ? 16 : 14;
     if (flHacc && (s16Ef == 16 || s16Ef == 14)) {
       pl.mode = (s16Ef == 14) ? 1 : 2;
-      pl.vScaleK = pvHaccVScaleK();
+      pl.vScaleK = pvHaccVScaleK(n);
     }
     return pl;
   } else {
@@ -157,7 +164,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
-      pl.vScaleK = pvHaccVScaleK();
+      pl.vScaleK = pvHaccVScaleK(n);
       pl.use4x4 = want8_4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
       return pl;
     }
@@ -166,7 +173,7 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     const int s8Ef = flHacc ? 16 : 14;
     if (flHacc && (s8Ef == 16 || s8Ef == 14)) {
       pl.mode = (s8Ef == 14) ? 1 : 2;
-      pl.vScaleK = pvHaccVScaleK();
+      pl.vScaleK = pvHaccVScaleK(n);
     }
     return pl;
   }
@@ -223,7 +230,7 @@ inline float gated4x4VScale(int n, int heads, int D) {
 #endif
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   constexpr int lo = 513;   // (H100: even at 400 tokens, -3 to -7% of a fold at 600, -7 to -13% at 1,000)
-  if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK() != 5) return 1.f;
+  if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK(n) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
@@ -236,7 +243,7 @@ inline bool q16PreWant(int n, int heads, int D, bool k8) {
   return pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
 }
 inline void checkPvHaccScale(float outSc, int n) {
-  const int vsk = pvHaccVScaleK();
+  const int vsk = pvHaccVScaleK(n);
   if (vsk > 0 && GATE_OUT.in && outSc == 1.f) {
     fprintf(stderr, "flash90: PV_HACC ran on unscaled V while AF3_FL_PV_VSCALE_K=%d (n=%d)\n", vsk, n);
     lfExit(1);
