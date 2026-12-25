@@ -3817,7 +3817,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #define LF_DIFF_OUT_E8 1
 #endif
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
-      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && ccOf() == 120 && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
+      useO8Lt = LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 89 || ccOf() == 120) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
                 D == 48 && C == 768 && Wd == 768 && tc.stride % 8 == 0 && !FLASH_QHI && (n < 1280 || flashGrid2ROut8For(n, NS)) &&
                 krows >= 64 && NS <= (size_t)(65535 / heads) && fitsSmem(2 * faStage<48, 4, 48>()) &&
                 flashGridHalfOut8Ready() && !(NS == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108);

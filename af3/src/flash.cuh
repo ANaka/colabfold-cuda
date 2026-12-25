@@ -2453,16 +2453,25 @@ inline bool flashGridHalfOut8Ready() {
     if (!fp8Tensor()) return false;
     cudaFuncAttributes a{};
     CK(cudaFuncGetAttributes(&a, flashGridHalf<48, 4, false, 48, false, 4, false, true>));
+#if LF_TOK2R_OUT8
+    if (ccOf() == 89) {
+      cudaFuncAttributes b{};
+      CK(cudaFuncGetAttributes(&b, flashGrid2R<48, 4, 48, 2, 1, false, false, uint8_t, true>));
+      return a.ptxVersion >= 89 && b.ptxVersion >= 89;
+    }
+#endif
     return a.ptxVersion >= 89;
   }();
   return ok;
 }
 inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, uint8_t* out8,
                               int n, int heads, size_t rows, float scale, const float* qBias) {
+#if LF_TOK2R_OUT8
   if (flashGrid2ROut8For(n, rows)) {
     flashGrid2RRun<48, 4, 48, 2, 1, false, false, uint8_t, true>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias);
     return;
   }
+#endif
   constexpr int D = 48, WARPS = 4, BK = 48, MINB = 4;
   dim3 grid((n + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   const int bytes = 2 * faStage<D, WARPS, BK>();
