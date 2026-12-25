@@ -12,6 +12,9 @@
 #endif
 
 namespace tk90 {
+#ifndef LF_TOK_R400
+#define LF_TOK_R400 1                    // (with --approx at 385 to 400 tokens: tok90r400.cuh, one block an SM)
+#endif
 #if defined(LF_AF3_MAIN_TU)
 inline LF_TLS bool TOK90_BIASPRE = false;
 inline LF_TLS float TOK90_E8 = 0.f;
@@ -29,7 +32,14 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
 #ifndef LF_TOK_LONG_HACC
 #define LF_TOK_LONG_HACC 1
 #endif
+// 385-400 tokens with --approx on a card of 132 SMs or more: tok90r400.cuh's (without --approx run2x2, whose window is 385-448,
+// is 2-3% quicker than the three-tile one-wave form)
+inline bool tokR400Takes(int n, int rows, int heads) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_TOK_R400 && sms >= 132 && rows == 5 && heads == 16 && n >= 385 && n <= 400 && lfmath::allowApprox();
+}
 inline bool vt8Takes(int n, int rows, int heads) {
+  if (tokR400Takes(n, rows, heads)) return false;
   static const int minN = 193;
   const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
   const int QT = (n + 63) / 64, rem6 = QT % 6;
@@ -1677,6 +1687,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
 #endif
 }
 
+#include "tok90r400.cuh"
 template <int NTILES = 9>
 inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   using L = LayR3W;
@@ -1708,6 +1719,19 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
     pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                           { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
     static const bool r3n3 = true;
+    if constexpr (NTILES == 7) if (LF_TOK_R400 && TOK90_V512) {
+      if (!p.approx || !p.pvOvf || n <= 384 || n > 400 || heads != 16 || rows != 5) { fprintf(stderr, "tok90: V at 1/512 at %d tokens\n", n); lfExit(1); }
+      pt.mq48  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+      pt.mq48T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+      auto launch400 = [&](auto e8Tag) {
+        auto k = r400::tok90R400_128ctaK<decltype(e8Tag)::value>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)r400::LayR400_128::BYTES)); ready = true; }
+        pdlLaunch(k, dim3(16u, 8u, 1u), dim3(r400::LayR400_128::THREADS), (size_t)r400::LayR400_128::BYTES, pt);
+      };
+      if (p.e8 > 0.f) launch400(std::true_type{}); else launch400(std::false_type{});
+      return;
+    }
     auto launchT = [&](auto e8Tag, auto n3Tag, auto apTag) {
       constexpr bool e8 = decltype(e8Tag)::value, n3 = decltype(n3Tag)::value, ap = decltype(apTag)::value;
       using LT = std::conditional_t<n3, LayR3W3, LayR3W>;
@@ -9113,7 +9137,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       return run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     static const bool tok6wg400 = true;
     static const int tok6wg = (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0));
-    if (tok2x2 && sms >= 114 && rows == 5 && heads == 16 && (n >= 577 || (n >= 385 && n <= 448 && tok6wg > 0 && tok6wg400)))
+    if (tok2x2 && sms >= 114 && rows == 5 && heads == 16 && (n >= 577 || (n >= ((LF_TOK_R400 && TOK90_V512 && sms >= 132) ? 401 : 385) && n <= 448 && tok6wg > 0 && tok6wg400)))
       return run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }
   if (TOK90_BIAS_E8) {
