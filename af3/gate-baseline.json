@@ -88,6 +88,39 @@
   "ptm": "0.7423",
   "rmsd": 1.109
  },
+ "helixfold3-1brs-template": {
+  "plddt": 92.71,
+  "ptm": "0.9529",
+  "rmsd": 0.284
+ },
+ "helixfold3-5caj-template": {
+  "plddt": 97.54,
+  "ptm": "0.9897",
+  "rmsd": 0.237
+ },
+ "helixfold3-6mrr": {
+  "plddt": 72.55,
+  "ptm": "0.7458",
+  "rmsd": 2.074
+ },
+ "helixfold3-6mrr-gol": {
+  "ligand": 0.022,
+  "plddt": 62.04,
+  "ptm": "0.6356",
+  "rmsd": 2.056
+ },
+ "helixfold3-dna-duplex": {
+  "nucleic": 0.044,
+  "plddt": 55.76,
+  "ptm": "0.2191",
+  "rmsd": null
+ },
+ "helixfold3-u1a-rna": {
+  "nucleic": 0.039,
+  "plddt": 54.23,
+  "ptm": "0.4845",
+  "rmsd": null
+ },
  "intellifold2-6mrr": {
   "plddt": 85.41,
   "ptm": "0.7018",
@@ -122,6 +155,31 @@
   "plddt": 94.89,
   "ptm": "0.9618",
   "rmsd": 2.117
+  },
+ "openfold3-5caj-msa": {
+  "plddt": 91.26,
+  "ptm": "0.9069",
+  "rmsd": 1.974
+ },
+ "openfold3-5caj-template": {
+  "plddt": 94.37,
+  "ptm": "0.9404",
+  "rmsd": 0.58
+ },
+ "openfold3-6mrr": {
+  "plddt": 78.55,
+  "ptm": "0.6288",
+  "rmsd": 1.612
+ },
+ "protenix1-5caj-template": {
+  "plddt": 96.4,
+  "ptm": "0.9737",
+  "rmsd": 0.508
+ },
+ "protenix1-6mrr": {
+  "plddt": 90.78,
+  "ptm": "0.8850",
+  "rmsd": 0.772
  },
  "protenix2-6mrr": {
   "plddt": 87.64,

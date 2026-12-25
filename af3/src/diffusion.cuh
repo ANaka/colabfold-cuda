@@ -14,7 +14,7 @@ constexpr float SIGMA_DATA = 16.f;
 // (pair rows p0 .. p0 + rows; out holds just those rows)
 __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, const int* tokenIndex,
                               const int* asymId, const int* entityId, const int* symId, float* out, int n,
-                              int Cz, int maxIdx, int maxChain, size_t p0, size_t rows) {
+                              int Cz, int maxIdx, int maxChain, size_t p0, size_t rows, bool residueGate = false) {
   int rel = (2 * maxIdx + 2) * 2 + 1 + (2 * maxChain + 2), width = Cz + rel;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * width) return;
@@ -23,7 +23,8 @@ __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, c
   int k = c - Cz, positionBins = 2 * maxIdx + 2;
   auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
   bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
-  int c0 = sameChain ? clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
+  // (helixfold3, relposSameResidue: the position block gated on an equal residue index in ANY chain - trunk.cuh's)
+  int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
   int c1 = positionBins + (sameResidue ? clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1);
   int c2 = positionBins * 2;
@@ -318,7 +319,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     const bool rows16 = streamed && DIFF_PAIR16;
     const P16* dev16 = rows16 && trunkPair ? reinterpret_cast<const P16*>(trunkPair) : nullptr;
     static const bool pairCondFused = true;
-    const bool fusedCond = pairCondFused && rows16 && dev16 && !chai && !split && !relpe && Czt == 128 && rel == 139 && width == 267;
+    const bool fusedCond = pairCondFused && !M.flag("trunk.dialect.relposSameResidue") && rows16 && dev16 && !chai && !split && !relpe && Czt == 128 && rel == 139 && width == 267;
     float* f2 = fusedCond ? nullptr : scratch<float>("dc.f2", per * width);
     float* trunkRows = (!fusedCond && (fromHost || rows16)) ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     P16* stage16 = rows16 && fromHost ? scratch<P16>("dc.trunkRows16", per * Czt) : nullptr;
@@ -348,7 +349,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
         auto features = [&](float* outRows, int trunkWidth) {
           pairFeaturesK<<<blocks(r * (trunkWidth + rel)), 256, 0, STREAM>>>(trunkPair, Idev("batch.features.residueIndex"),
             Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
-            Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r);
+            Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r, M.flag("trunk.dialect.relposSameResidue"));
         };
         if (chai) {
           chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
@@ -510,6 +511,27 @@ __global__ void addQBiasTK(T* qkvg, const float* b, int n, int Wd) {
   if (t >= (size_t)n * Wd) return;
   size_t k = (t / Wd) * 4 * Wd + (t % Wd);
   qkvg[k] = fromF<T>(toF(qkvg[k]) + b[t % Wd]);
+}
+// helixfold3's rotary embedding (colabfold-jax SEQ_INDEX_ROPE): q (its bias added first) and k of row r rotated by
+// position pos(r) - theta_i = 10000^(-2i/D) and angle pos * theta_i in float32, channel i paired with i + D/2 (the
+// converter permuted HelixFold3's interleaved pairs into halves). pos(r) = r % n for the token transformer (each
+// sample's token index); the atom transformer's (slots) come from posOf. The cosine in double: --use_fast_math's
+// cosf is an approximation that drifts at the angles a long chain reaches
+// (ropeTheta: atom.cuh)
+template <class T>
+__global__ void ropeQkK(T* qkvg, const float* qBias, size_t rows, int n, int Wd, int D, int ld) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int half = D / 2;
+  if (t >= rows * (size_t)(Wd / 2)) return;
+  size_t r = t / (Wd / 2); int hi = (int)(t % (Wd / 2)), h = hi / half, i = hi % half;
+  float angle = (float)(int)(r % n) * ropeTheta(i, D);
+  float c = (float)cos((double)angle), s = (float)sin((double)angle);
+  int a = h * D + i, b = a + half;
+  T* q = qkvg + r * ld; T* k = q + Wd;
+  float qa = toF(q[a]) + (qBias ? qBias[a] : 0.f), qb = toF(q[b]) + (qBias ? qBias[b] : 0.f);
+  float ka = toF(k[a]), kb = toF(k[b]);
+  q[a] = fromF<T>(qa * c - qb * s); q[b] = fromF<T>(qb * c + qa * s);
+  k[a] = fromF<T>(ka * c - kb * s); k[b] = fromF<T>(kb * c + ka * s);
 }
 template <class T>
 __global__ void tokenSoftmaxTK(const float* logits, const float* pairLogits, const float* mask, T* P, int n, float scale) {
@@ -3805,6 +3827,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     const float qkv8Sc = []() { static const float s = 16.f; return s; }();
     bool kqNorm = hasW(B + ".queryLayerNormScale");
+    // helixfold3 rotates q (its bias in) and k by the token's index (colabfold-jax SEQ_INDEX_ROPE), in the f16 [q | k | v | g] rows
+    const bool rope = M.flag("trunk.dialect.seqIndexRope");
     bool useO8 = false, useO8Lt = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8Denoiser() && true && true
@@ -3824,7 +3848,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       useO8 = (o8on && tokenAttention) || useO8Lt;
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
-      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() == 114;
+      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && !rope && grows > 1024 && tri90::smCount() == 114;
       nr8 = on && noResidual && !tok && !shardedQ && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
@@ -3873,7 +3897,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool qkvEarly = false;
-    const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && !kqNorm && !qkv8 &&
+    const bool useTokV512 = std::is_same_v<T, half> && !qkvOnly && !shardedQ && !tok && !kqNorm && !rope && !qkv8 &&
                             MASK_ALL_ONES && (tc.stride % 8 == 0) && tk90::use(n, NS) && tk90::wantV512(n, heads, D, NS);
     // (off: token attention's e4m3 V^T, --fp8 --approx at five samples. Its kernels hold a row's peak at -2048, under which
     //  Boltz-2's first step sums no weight at all, so every fold ran twice; at -8192 none does, and pLDDT is still 0.9-2.4 below
@@ -4087,6 +4111,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         kqNormK<T><<<dim3((unsigned)krows, 2), 256, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
           W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), Wd);
     }
+    if (rope) {
+      if (kqNorm || tok) { fprintf(stderr, "the token transformer's rotary embedding: no q/k LayerNorm, one GPU\n"); lfExit(1); }
+      ropeQkK<T><<<blocks(rows * (Wd / 2)), 256, 0, STREAM>>>(qkvg, W(B + ".qBias"), rows, n, Wd, D, 4 * Wd);
+    }
     if (tok) {                  // this rank's k and v of this block into every other rank's, theirs into this one's
       if constexpr (std::is_same_v<T, half>)
         pushKvK<<<blocks((size_t)std::max(held, 1) * (2 * Wd / 8) * (mg::WORLD - 1)), 256, 0, STREAM>>>(pushRows(*kvS[b % 2], n), qkvg, Wd);
@@ -4108,7 +4136,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (useO8Lt) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
-        flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+        flashGridHalfOut8(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
       } else if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
@@ -4119,7 +4147,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         if (qkvOnly) tk90::run<true>(qkvg, biasPtr, tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, biasPtr, tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+                        1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
         tk90::TOK90_E8 = 0.f; tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false;
         tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f; tk90::TOK90_QK8 = nullptr; tk90::TOK90_BIAS_E8 = false;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
@@ -4136,7 +4164,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         tk90::TOK90_V512 = useTokV512;
         tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
         flashGrid<half>(qkvg, biasPtr, tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+                        1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"));
         tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false; tk90::TOK90_BIAS_E8 = false;
         tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
         if (tc.biasIsE8 && !tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not consume E4M3 bias\n"); lfExit(1); }
@@ -4155,7 +4183,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         mg::fence();
       }
     } else {
-      if (!kqNorm) addQBiasTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(qkvg, W(B + ".qBias"), (int)rows, Wd);
+      if (!kqNorm && !rope) addQBiasTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(qkvg, W(B + ".qBias"), (int)rows, Wd);
       for (int k = 0; k < NS; ++k) {               // the precise path one sample at a time
         T* qk = qkvg + (size_t)k * n * 4 * Wd; T* ok = o + (size_t)k * n * Wd;
         CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, n, n, D, &one, qk + Wd, cudaType<T>(), 4 * Wd, D,
@@ -4729,8 +4757,11 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
       sameRefSpaceMaskK<<<blocks(per), 256, 0, STREAM>>>(pl, enc.qUid, tq.mask, enc.kUid, tk.mask, sh.subsets, d.heads,
                                                          sh.queries, sh.keys);
   }
-  packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
-                        M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
+  // (not for helixfold3's slot-rotated stacks: crossAttentionBlockT takes the plain kernel there, which reads the logits
+  // unpacked - packed, every half-precision fold read a scrambled pair bias, denoise 7.7e-2 against the oracle)
+  if (!enc.slotRope)
+    packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
+                          M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
   for (int b = 0; b < nblocks; ++b)
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
   return d;
@@ -4764,7 +4795,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
   const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, R = part ? (size_t)(ATOM_S1 - ATOM_S0) * sh.queries : qRows;
   AtomStep st{ gatherOf("batch.queriesToKeys"), enc.qMask, enc.kMask, M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"),
-               M.flag(Dd + ".blocks.0.diffusionNoResidual") };
+               M.flag(Dd + ".blocks.0.diffusionNoResidual"), enc.slotRope };
   bool preNorm0 = C == 128 && !d.blocks.empty();
   const int c16m = atomC16Mode(q1);
   bool decUp0 = false;

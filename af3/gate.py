@@ -72,7 +72,7 @@ def cases():
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
-    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "opendde", "opendde_v2", "mol1"]:
+    for model in ["af3", "protenix2", "protenix1", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1", "helixfold3"]:
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
@@ -99,6 +99,11 @@ def cases():
     out.append(("af3-5caj-msa", "af3", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
     out.append(("af3-5caj-template", "af3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # openfold3 (OpenFold3 preview-2) keeps an alignment's repeated rows where openbind0 deduplicates them (7907 rows
+    # of 5CAJ's search against 7841), and reads a real template through openbind0's template stage
+    out.append(("openfold3-5caj-msa", "openfold3", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    out.append(("openfold3-5caj-template", "openfold3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
     # boltz2 divides its template term by the templates present, not the padded slots (3daf8f8e): by four, its one
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
@@ -114,6 +119,27 @@ def cases():
     # case reaches - a parameter left unset in one gave NaNs and a new structure every run, and this gate passed
     for m in ("protenix2", "chai1"):
         out.append((f"{m}-5caj-msa", m, [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    # Protenix-v1's template stack is the one place its network is not protenix2's at another width: a 128-wide triangle
+    # multiplication on a 64-channel pair, through the unfused form (pairtrack.cuh, H != C). 6MRR runs it only on Protenix's
+    # empty slots; a real template is what makes it carry geometry - 5CAJ is a natural protein that does
+    # not fold from its sequence alone, so a stack that computed the wrong thing cannot pass
+    out.append(("protenix1-5caj-template", "protenix1", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
+    # helixfold3 with its own crystal as the template: HelixFold3's 108 template channels (templates.h hf3Rows) and its
+    # template stack, whose mask is the chains' own (TEMPLATE_STACK_MULTICHAIN_MASK). A self-template given as --template
+    # is a coordinate target: AF2's template prefilter, which HelixFold3 runs on a SEARCHED hit, would drop it
+    out.append(("helixfold3-5caj-template", "helixfold3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
+    # helixfold3's ligand, DNA and RNA paths (its atom-token features, the nucleic RESTYPE and chain-type rows), each held
+    # to colabfold-jax's trunk seams (1e-5) and its spread over five seeds before it was added: a CCD ligand scored on
+    # bonds, AF3's DNA duplex, and the protein + RNA of AF3's own U1A example
+    out.append(("helixfold3-6mrr-gol", "helixfold3", [f"--sequence={SEQ_6MRR}", "--ligands=GOL"], [],
+                [os.path.join(FIX, "6mrr-crystal.pdb"), "A"], "GOL"))
+    out.append(("helixfold3-dna-duplex", "helixfold3", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], [], None,
+                "DA,DC,DG,DT"))
+    out.append(("helixfold3-u1a-rna", "helixfold3",
+                ["--sequence=AVPETRPNHTIYINNLNEKIKKDELKKSLYAIFSQFGQILDILVSRSLKMRGQAFVIFKEVSSATNALRSMQGFPFYDKPMRIQYAKTDSDIIAKMKGTFV"
+                 ":AAUCCAUUGCACUCCGGAUUU", "--kinds=protein,rna"], [], None, "A,C,G,U"))
     # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
     # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
     # (--affinity is the featuriser's flag as well as the fold's: it standardises the binder and records the input's flags)
@@ -129,6 +155,10 @@ def cases():
     if os.path.exists(crystal_1brs):
         a, d = chain_sequence(crystal_1brs, "A"), chain_sequence(crystal_1brs, "D")
         out.append(("af3-1brs-template", "af3",
+                    [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
+                    [crystal_1brs, "A,D"]))
+        # a complex through helixfold3: relposSameResidue across chains and the template stack's per-chain mask
+        out.append(("helixfold3-1brs-template", "helixfold3",
                     [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
                     [crystal_1brs, "A,D"]))
     return out

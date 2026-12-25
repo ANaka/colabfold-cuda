@@ -997,6 +997,16 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
   }
   return key;
 }
+// ...and its bias (helixfold3's): the same split of [projectionBias | gateBias], one row
+inline std::string operandBias(const std::string& pre, int C, int side) {
+  std::string key = pre + ".operandBias" + std::to_string(side) + "~";
+  if (!WF.count(key) && !WH.count(key)) {
+    float* d = dalloc((size_t)2 * C);
+    operandWeightK<<<blocks((size_t)2 * C), 256, 0, STREAM>>>(W(pre + ".projectionBias"), W(pre + ".gateBias"), d, C, side);
+    deviceWeight(key, d, (size_t)2 * C);
+  }
+  return key;
+}
 // The whole triangle multiplication in BLOCKS, for a card short of room: the fixed operand b built whole
 // (np^2 x C), then per block of OUTPUT rows (outgoing) or columns (incoming) the free operand a, the
 // contraction and the output on that block alone - never a LayerNorm'd plane, a whole a or a whole
@@ -1146,11 +1156,33 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
+// x rounded to bfloat16 and back, nearest even (jax.lax.reduce_precision(x, 8, 7))
+__global__ void roundBf16K(float* x, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) x[t] = __bfloat162float(__float2bfloat16_rn(x[t]));
+}
+// helixfold3's triangle biases (colabfold-jax TRIMUL_BIAS): [projection | gate]'s 4H, the output projection's and the
+// gating linear's C, each added to its GEMM's rows. A biased triangle runs the unfused forms only (the fused kernels
+// carry no bias), so these are its whole cost
+template <class T>
+__global__ void triBiasRowsK(T* x, const float* __restrict__ b, size_t rows, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < rows * C) x[t] = fromF<T>(toF(x[t]) + b[t % C]);
+}
+inline bool triangleBiased(const std::string& pre) { return hasW(pre + ".projectionBias"); }
+inline std::string projectionGateBias(const std::string& pre, int H) {
+  return concatColumns(pre + ".projectionGateBias~", 1, {{pre + ".projectionBias", 2 * H, false}, {pre + ".gateBias", 2 * H, false}});
+}
+template <class T>
+inline void triBias(T* x, const std::string& key, size_t rows, int C) {
+  triBiasRowsK<T><<<blocks(rows * C), 256, 0, STREAM>>>(x, W(key), rows, C);
+}
 template <class T>
 void triangleBlocked(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
                      bool divideByLength, int np) {
+  const bool biased = triangleBiased(pre);
   if constexpr (std::is_same_v<T, half>)
-    if (blockedFused(n, C)) { triangleBlockedFused(pair, mask, n, C, pre, outgoing, divideByLength, np); return; }
+    if (!biased && blockedFused(n, C)) { triangleBlockedFused(pair, mask, n, C, pre, outgoing, divideByLength, np); return; }
   size_t cs = (size_t)np * np;
   // each operand's own half of [projection | gate], so the two passes together project once
   std::string pgOf[2] = { operandWeight(pre, C, 0), operandWeight(pre, C, 1) };
@@ -1166,6 +1198,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
       WITH_PAIR_T(rectLayerNormK<T, PT><<<(unsigned)((cnt + 7) / 8), 256, 0, STREAM>>>(pair, mask, ln, m, r, q0, cnt, n, C,
         W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset")));
       linear<T, T>(ln, pgOut, cnt, C, 2 * C, pgOf[side]);
+      if (biased) triBias<T>(pgOut, operandBias(pre, C, side), cnt, 2 * C);
       rectGateK<T><<<dim3((unsigned)((cnt + 31) / 32), (C + 31) / 32), dim3(32, 8), 0, STREAM>>>(pgOut, m, out, q0, cnt, C, r.size());
     }
   };
@@ -1199,9 +1232,11 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
       rectCenterNormK<T><<<(unsigned)((cnt + 31) / 32), dim3(32, 8), 0, STREAM>>>(prod, ln, q0, cnt, C, r.size(),
         W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"));
       linear<T, T>(ln, t1, cnt, C, C, pre + ".outputProjection");
+      if (biased) triBias<T>(t1, pre + ".outputProjectionBias", cnt, C);
       WITH_PAIR_T(rectLayerNormK<T, PT><<<(unsigned)((cnt + 7) / 8), 256, 0, STREAM>>>(pair, mask, ln, nullptr, r, q0, cnt, n, C,
         W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset")));
       linear<T, T>(ln, t2, cnt, C, C, pre + ".gatingLinear");
+      if (biased) triBias<T>(t2, pre + ".gatingLinearBias", cnt, C);
       WITH_PAIR_T(rectGatedAddK<T, PT><<<blocks(cnt * C), 256, 0, STREAM>>>(into(pair), t1, t2, r, q0, cnt, n, C));
     }
   }
@@ -1413,7 +1448,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   }
   // (LNH, trunk.cuh: armed single-track pair logits go to tin90's first call here; run standalone unless this surely reaches tin90)
   if (tin90::LNH.want) {
-    const bool route = outgoing && std::is_same_v<T, half> && HW == C && C == 128 && PAIR16 && into(pair) == pair && hopperKernels() &&
+    const bool route = outgoing && !triangleBiased(pre) && std::is_same_v<T, half> && HW == C && C == 128 && PAIR16 && into(pair) == pair && hopperKernels() &&
                        n >= FUSED_WIDE_MIN_TOKENS && n >= h90TriMin() && !TIGHT_STACK && !mg::splitting(pair) && !shortPair(pairs, C) &&
                        (fp8TriHopper() || !fp8Tensor());
     if (!route) tin90::lnhStandalone();
@@ -1444,6 +1479,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     releaseScratch({ "trib." });
   }
   std::string pg = projectionGate(pre, C, HW);
+  const bool biased = triangleBiased(pre);
   T *a = nullptr, *b = nullptr;
   float* prod = nullptr;          // f32: in f16 the contraction (a sum over n of products) overflows
   auto buffers = [&](bool writesPad = false) {
@@ -1472,12 +1508,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // 988-token fold, the trunk 3185 -> 3063 ms, and -1% of a 2,964-token pass. A T4 (64 KB) keeps the narrow ones; an
     // L4 (100 KB) takes the streaming ones, unmeasured
     const bool wide128 = maxSharedPerSm() >= 96 * 1024 && bf16Tensor();
-    bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
+    bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>() && !biased;
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
     // Template-stack C=64 triangles on Hopper via fused wide BF16 path (AF3_TRI64_WIDE=0 restores unfused).
     static const bool tri64Wide = true;
-    bool wide = HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused) ||
+    bool wide = !biased && HW == C && ((C != 128 && wideTriWidth(C)) || (C == 128 && !narrowFused) ||
                             (C == 64 && tri64Wide && hopperKernels())) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
@@ -1688,7 +1724,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       });
       return;
     }
-    if (HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
+    if (!biased && HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
       // range is what overflowed), AF3's own activation precision
@@ -1715,6 +1751,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     size_t rows = std::min(rowsPer, pairs - r0);
     lnPairRows<T>(pair, r0, norm + r0 * C, rows, C, pre + ".leftNormInputScale", pre + ".leftNormInputOffset");
     linear<T, T>(norm + r0 * C, pgOut, rows, C, 4 * HW, pg);
+    if (biased) triBias<T>(pgOut, projectionGateBias(pre, HW), rows, 4 * HW);
     if (std::is_same_v<T, half> && r0 == 0 && rows == pairs && (HW & 31) == 0 && (np & 1) == 0) {
       triGateK<T><<<dim3((unsigned)((cs + 63) / 64), (unsigned)(HW / 32)), dim3(32, 8), 0, STREAM>>>(
         pgOut, mask, a, b, r0, rows, HW, cs, n, np);
@@ -1739,6 +1776,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     }
     linear<T, T>(centred, t1, rows, HW, C, pre + ".outputProjection");
     linear<T, T>(norm + r0 * C, t2, rows, C, C, pre + ".gatingLinear");
+    if (biased) { triBias<T>(t1, pre + ".outputProjectionBias", rows, C); triBias<T>(t2, pre + ".gatingLinearBias", rows, C); }
     WITH_PAIR_T(
       size_t gw = std::is_same_v<T, half> && std::is_same_v<PT, P16> && ((rows * C) & 7) == 0 ? (rows * C) >> 3
                 : std::is_same_v<T, half> && std::is_same_v<PT, float> && ((rows * C) & 3) == 0 ? (rows * C) >> 2 : rows * C;
@@ -2505,7 +2543,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // chunk LN + q/k/v/gate (reading the column direction's rows transposed in place, with gatingQueryBias
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
-    if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
+    if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED && !M.flag("trunk.dialect.bf16TriAttBias")) {
       int stride = gridBiasStride(n);
       const bool fusedRowGin = !tr && tout90::FUSE_GIN.done;
       const bool fusedColGin = tr && gout90::FUSE_GIN.done;
@@ -2699,6 +2737,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (a Hopper card at 256 channels: gin256.cuh makes the bias and each chunk's q, k, v and gate from the pair itself - no normed
   // copy, no bias layout pass, no transposed gather, no GEMM)
   bool g256 = false, gw90 = false;
+  const bool rawBias = M.flag("trunk.dialect.bf16TriAttBias");     // (its bias is rounded before it is laid out: the raw one is wanted)
   // (...short of room too: it needs no normed copy at all and already takes its rows a chunk, so the chunked LayerNorm and
   // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
   // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
@@ -2711,8 +2750,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if constexpr (std::is_same_v<T, half>) {
     const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && lfmath::allowApprox() && MASK_ALL_ONES &&
                           fl90::gated4x4VScale(n, heads, D) != 1.f && ginw90::use(C, 4 * Wd, pairs, heads);
-    g256 = C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
-    gw90 = !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
+    g256 = !rawBias && C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+    gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;
   // (--fp8 on an A100, a bf16 pair of 256 to 512 channels: the LayerNorm, q, k, v, gate and the bias heads on the INT8 tensor cores -
@@ -2723,7 +2762,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
   bool i8In = false;
   if constexpr (std::is_same_v<T, half>)
-    i8In = LF_GRID_I8 && !gFused && !streamNorm && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
+    i8In = LF_GRID_I8 && !rawBias && !gFused && !streamNorm && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
            !GRID_JOIN.want && int8Asked() &&
            gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
@@ -2743,7 +2782,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
       normTransposed = tr;
-      biasFused = lnNormHeads(pair, norm, nullptr, pairs, C, heads, pre, normTransposed ? n : 0,
+      biasFused = !rawBias && lnNormHeads(pair, norm, nullptr, pairs, C, heads, pre, normTransposed ? n : 0,
                               bias, n, stride, tr && swapBias, LOG2E);
       headMajor = biasFused;
       normTransposed = normTransposed && headMajor;
@@ -2764,6 +2803,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, float>(lnc, raw + r0 * heads, r, C, heads, pre + ".pairBiasProjection");
     }
   }
+  // helixfold3 adds its triangle attention's pair bias in bfloat16 whatever the run's precision (colabfold-jax
+  // BF16_TRI_ATT_PAIR_BIAS: HelixFold3's Attention casts nonbatched_bias to bf16), so the bias is rounded so first
+  if (M.flag("trunk.dialect.bf16TriAttBias")) roundBf16K<<<blocks(pairs * heads), 256, 0, STREAM>>>(raw, pairs * heads);
   auto layBias = [&] {
     if (headMajor)
       biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
@@ -3149,6 +3191,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     const size_t pairs = (size_t)n * n;
     const int np8Tri = trianglePlaneSize(n, C);
     auto triWholeOk = [&]() {
+      if (triangleBiased(pre + ".triangleMultiplicationOutgoing")) return false;     // (helixfold3: no fused form reads its biases)
       if (!shortPair(pairs, C)) return true;
       // triangle checks HW == C before asking. Do the same before fusion.
       return lenW(pre + ".triangleMultiplicationOutgoing.projection") == (size_t)2 * C * C &&
@@ -3201,7 +3244,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutGinOn = true;
     const size_t pairs = (size_t)n * n;
-    if (toutGinOn && hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
+    if (toutGinOn && !triangleBiased(pre + ".triangleMultiplicationIncoming") && !M.flag("trunk.dialect.bf16TriAttBias") &&
+        hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
         !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && !isDeadGridAttention(pre + ".pairAttention1") &&
         !RESIDUAL_UNTRANSPOSED && !releaseBetween && !TIGHT_STACK && !shortPair(pairs, C) && gridFusedFits() &&
         MASK_ALL_ONES && n >= h90TriMin() && n >= h90Min() && M.has(pre + ".pairAttention1.heads")) {
@@ -3263,6 +3307,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if constexpr (std::is_same_v<T, half>) {
       const std::string colPre = pre + ".pairAttention2";
       if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
+          !M.flag("trunk.dialect.bf16TriAttBias") &&
           !mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
           (gridbias90::enabled() ||
            (!hasW(colPre + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")))) {
