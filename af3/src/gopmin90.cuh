@@ -344,8 +344,9 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
     }
   }
 }
+// (Ada, --approx: on since FoldBench passed it on an L40S, FASTER.md)
 #ifndef LF_OPM8_SM89
-#define LF_OPM8_SM89 0
+#define LF_OPM8_SM89 1
 #endif
 inline bool hasPlain8(int Cm, int o, bool lnGiven) {
   static const bool cm192 = true;

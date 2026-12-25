@@ -1124,8 +1124,10 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 #ifndef LF_FA2_A16_SM12
 #define LF_FA2_A16_SM12 1
 #endif
+// Ada (sm_89): on since FoldBench passed it on an L40S together with LF_OPM8_SM89 and LF_GRID_IN_H16_SM89 (FASTER.md). 1: BK=48, and
+// BK=32 on a card of up to 70 SMs (QWEN3's RTX 4500 Ada, 60 SMs: -1.84% at 800 tokens, -1.53% at 1,400); 2: BK=32 on every one; 0: off
 #ifndef LF_FA2_A16_SM89
-#define LF_FA2_A16_SM89 0
+#define LF_FA2_A16_SM89 1
 #endif
 template <int D, int WARPS, int BK, int MT, int RR, bool ONE, bool A16>
 constexpr int fa2LaunchMinBlocks() {
@@ -1781,6 +1783,16 @@ inline bool flash2RA16() {
       }
     }
     return false;
+  }();
+  return on;
+}
+// the 32-key form of it, by card (LF_FA2_A16_SM12's and LF_FA2_A16_SM89's notes)
+constexpr bool FA2_BK32 = LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 != 0;
+inline bool fa2Bk32() {
+  static const bool on = [] {
+    const int cc = ccOf();
+    return (LF_FA2_A16_SM12 == 2 && (cc == 120 || cc == 121))
+        || (cc == 89 && (LF_FA2_A16_SM89 == 2 || (LF_FA2_A16_SM89 == 1 && gemm16Sms() <= 70)));
   }();
   return on;
 }
@@ -2933,8 +2945,8 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
             return;
         }
 #endif
-        if constexpr (LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 == 2) {
-          if ((LF_FA2_A16_SM89 == 2 && ccOf() == 89) || (LF_FA2_A16_SM12 == 2 && (ccOf() == 120 || ccOf() == 121))) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+        if constexpr (FA2_BK32) {
+          if (fa2Bk32()) { flashGrid2RRun<D, 2, 32, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
         }
         flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
       }
@@ -3060,8 +3072,8 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
           return;
       }
 #endif
-      if constexpr (LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 == 2) {
-        if ((LF_FA2_A16_SM89 == 2 && ccOf() == 89) || (LF_FA2_A16_SM12 == 2 && (ccOf() == 120 || ccOf() == 121))) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
+      if constexpr (FA2_BK32) {
+        if (fa2Bk32()) { flashGrid2RNoGateRun<32, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
       }
       flashGrid2RNoGateRun<48, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return;
     }
@@ -3274,8 +3286,8 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
                                             rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
           return true;
 #endif
-        if constexpr (LF_FA2_A16_SM12 == 2 || LF_FA2_A16_SM89 == 2) {
-          if ((LF_FA2_A16_SM89 == 2 && ccOf() == 89) || (LF_FA2_A16_SM12 == 2 && (ccOf() == 120 || ccOf() == 121))) {
+        if constexpr (FA2_BK32) {
+          if (fa2Bk32()) {
             flashGrid2RRun<32, 2, 32, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
             return true;
           }
