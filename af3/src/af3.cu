@@ -603,9 +603,12 @@ static int foldMain(int argc, char** argv) {
     if (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty()) {
       fprintf(stderr, "several GPUs fold one job at a time, and not chai-1 or OpenDDE yet\n"); return 1;
     }
-    // (helixfold3's triangles carry biases and its template stack's are 128 hidden on 64 channels: no split form)
-    if (!repl && M.flag("confidence.hf3")) {
-      if (mg::RANK == 0) fprintf(stderr, "HelixFold3 has no split trunk yet: fold it on one GPU (no --gpus)\n");
+    // (no split form of a triangle with biases, helixfold3's, nor of a template stack whose triangles are wider inside than
+    // their pair, helixfold3's and protenix1's 128 hidden on 64 channels: the output projection there is not square)
+    const std::string tmplOut = "trunk.template.blocks.0.triangleMultiplicationOutgoing.outputProjection";
+    const size_t tmplLen = hasW(tmplOut) ? lenW(tmplOut) : 0, tmplSide = (size_t)std::llround(std::sqrt((double)tmplLen));
+    if (!repl && (M.flag("confidence.hf3") || tmplSide * tmplSide != tmplLen)) {
+      if (mg::RANK == 0) fprintf(stderr, "this model has no split trunk yet: fold it on one GPU (no --gpus)\n");
       return 1;
     }
     if (repl) printf("trunk: whole on each of %d GPUs, the samples dealt\n", mg::WORLD);

@@ -34,7 +34,7 @@ search). See the [top README](../README.md#what-you-need).
 | `boltz2` | Boltz-2 | 487 MB | reads pocket and contact constraints; a contact may name a ligand atom |
 | `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; chai-lab's ipTM, which reads lower than AlphaFold 3's, most of all with an ion or only short chains; no `--gpus` |
 | `protenix2` | Protenix-2 | 292 MB | |
-| `protenix1` | Protenix-v1 (Protenix v1.0.0's checkpoint) | 261 MB | Protenix-2's network and featurisation at AlphaFold 3's widths (128-channel pair), but for a template stack twice as wide as its 64-channel pair |
+| `protenix1` | Protenix-v1 (Protenix v1.0.0's checkpoint) | 261 MB | Protenix-2's network and featurisation at AlphaFold 3's widths (128-channel pair), but for a template stack twice as wide as its 64-channel pair; no `--gpus` |
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
 | `opendde` | OpenDDE | 541 MB | wider pair: fewer tokens fit on a card; no `--gpus` |
@@ -174,7 +174,7 @@ than fetched. Folds are byte-identical either way.
 | `--pair-precision=fp32` | | keep the trunk pair and recycled pair in FP32 with `--embeddings-only`. This doubles storage for these buffers relative to BF16. Fast mode and FP8 settings still apply. Pair-dependent kernels can change. |
 | `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without server, frames or distogram output) |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
-| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1`, `opendde` or `helixfold3` |
+| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1`, `opendde`, `opendde_v2`, `protenix1` or `helixfold3` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 | `--accept-model-terms=alphafold3` | | accept DeepMind's terms without the prompt |
