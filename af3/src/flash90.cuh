@@ -5067,7 +5067,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const int qtp = nTrip + nPair;
   // (Fable dual-warp TMA law + ChatGPT single-mbarrier count=2): separate cold bias / hot KV / Q onto 3 producer warps
   // for EXP_FMA==24 at n>=1152 (16a 1200/1400); EXP_FMA!=24 (plain 16b) stays single-warp byte-identical.
-  constexpr bool MULTI_PROD = (EF == 24 && (LAST == 48 || LAST == 64));
+  constexpr bool MULTI_PROD = (EF == 24 && (LAST == 16 || LAST == 48 || LAST == 64 || ((ROW_HEADS || P8) && LAST == 32)));
   const bool multiProd = MULTI_PROD && (LAST == 64 || p.mProd);
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, multiProd ? 2 : 1); barInit(empty + s, 16); }
@@ -5371,7 +5371,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #else
     false
 #endif
-    && EF == 24 && (LAST == 48 || LAST == 64 || (P8 && LAST == 32)));
+    && EF == 24 && (LAST == 16 || LAST == 48 || LAST == 64 || ((ROW_HEADS || P8) && LAST == 32)));
   static_assert(!Q6 || USE_BS16, "Q6 requires bias-stationary (AF3_BS16)");
   constexpr bool USE_BS16_3 = USE_BS16;
   const uint32_t q0Off = USE_BS16_3 ? 0u : (O_Q + (uint32_t)wg * 4096u);
