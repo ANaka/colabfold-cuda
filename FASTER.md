@@ -339,7 +339,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | ce7c8d26 | DANIAL (#56) | cf-plm | ESM-C sparse autoencoders: `--sae=<dir>` writes each residue's top features. |
 | 231253ce | KeaunAmani (#22, colabfold-cpp #92) | Chai-1 | `--cyclic-chains`: chai-lab's experimental offsets for cyclic peptides. |
 | colabfold-cpp | kierandidi (#49), qiaoqiaoLF (#25), daylight-00 (#27) | featurisers, batches | A crop can carry its whole chain for the language model; Protenix-family models pair raw UniProt alignments of unequal depth by species; a batch whose outputs would overwrite one another is refused before it starts. |
-| next commit | | FP8 cards, Mol-1, Protenix-2 | The outer product stays in 8 bits where the MSA has 128 or 192 channels: 43e16aad's 16-bit kernel, written for the A100, had taken its place since push 17. H100, 800 tokens, `--fp8`: trunk 3 to 4% shorter again. |
+| c7600d33 | | FP8 cards, Mol-1, Protenix-2 | The outer product stays in 8 bits where the MSA has 128 or 192 channels: 43e16aad's 16-bit kernel, written for the A100, had taken its place since push 17. H100, 800 tokens, `--fp8`: trunk 3 to 4% shorter again. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
