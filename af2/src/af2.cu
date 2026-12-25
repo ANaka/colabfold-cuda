@@ -156,6 +156,43 @@ __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L,
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); t += __shfl_xor_sync(~0u, t, o); }
   if (lane == 0) out[p] = t / s;
 }
+// paeTmPairsK + tmInterfaceK in one warp-cooperative pass over the 64 PAE logits (one load, one max, one expf per bin),
+// preserving exact arithmetic and warp-reduction order so PAE, global TM and interface TM stay bit-identical.
+__global__ void paeTmInterfacePairsK(const float* __restrict__ logits, size_t rows, size_t r0, int L, float d0,
+                                     const int* __restrict__ chainOf, int nc, const float* __restrict__ d0s,
+                                     float* __restrict__ pae, double* __restrict__ tm, double* __restrict__ tmI) {
+  size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const size_t p = r0 + r;
+  const float d0i = d0s[chainOf[p / L] * nc + chainOf[p % L]];
+  const float* l = logits + r * 64;
+  float l0 = l[lane], l1 = l[lane + 32], mx = fmaxf(l0, l1);
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  double s = 0, e = 0, t = 0, ti = 0;
+  for (int k = 0; k < 2; ++k) {
+    int b = lane + k * 32;
+    float c = b < 63 ? b * 0.5f + 0.25f : 62 * 0.5f + 0.25f + 0.5f;
+    double w = expf((k ? l1 : l0) - mx);
+    s += w;
+    e += w * c;
+    t += w / (1 + (c / d0) * (c / d0));
+    ti += w / (1 + (c / d0i) * (c / d0i));
+  }
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(~0u, s, o);
+    e += __shfl_xor_sync(~0u, e, o);
+    t += __shfl_xor_sync(~0u, t, o);
+    ti += __shfl_xor_sync(~0u, ti, o);
+  }
+  if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; tmI[p] = ti / s; }
+}
+#ifndef LF_AF2_HEADS_ONCE
+#define LF_AF2_HEADS_ONCE 1        // (build.sh af2 --define=LF_AF2_HEADS_ONCE=0: run pLDDT/PAE heads every pass)
+#endif
+#ifndef LF_AF2_FUSE_PAE_TM
+#define LF_AF2_FUSE_PAE_TM 1       // (build.sh af2 --define=LF_AF2_FUSE_PAE_TM=0: separate paeTmPairsK + tmInterfaceK)
+#endif
 // the predicted TM-score from the per-pair terms: the best row's mean (over the other chains' columns for the interface)
 static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector<int>& asym, bool interface) {
   float best = 0;
@@ -588,6 +625,54 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   float* plddtLogits = nullptr; float* paeLogits = nullptr;
   if (profile && !warm) { prof::init(); prof::start(); }
   auto tf = std::chrono::steady_clock::now();
+  const bool headsPerPass = !LF_AF2_HEADS_ONCE || tapPasses || !oracle.empty() || warm;
+  auto runHeads = [&](bool check) {
+    const float* pairOut = AF2_P16 ? prevPair : t.pair;
+    const std::string PL = "predicted_lddt_head/";
+    float* a = scratch<float>("head.a", (size_t)L * 384); float* h1 = scratch<float>("head.h1", (size_t)L * 128);
+    float* h2 = scratch<float>("head.h2", (size_t)L * 128);
+    plddtLogits = scratch<float>("head.plddt", (size_t)L * 50);
+    layerNorm(so.act, a, L, 384, PL + "input_layer_norm");
+    linearB(a, PL + "act_0", -1, h1, L, 384, 128, true);
+    linearB(h1, PL + "act_1", -1, h2, L, 128, 128, true);
+    linearB(h2, PL + "logits", -1, plddtLogits, L, 128, 50);
+    if (!AF2_TIGHT) {
+      paeLogits = scratch<float>("head.pae", pairs * 64);
+      linearB(pairOut, "predicted_aligned_error_head/logits", -1, paeLogits, pairs, 128, 64);
+    }
+    if (check) {
+      checkOracle("pLDDT logits", plddtLogits, (size_t)L * 50, "o/full/plddt_logits");
+      if (!AF2_TIGHT) {
+        checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
+      } else {
+        // Same check as checkOracle, but the tight path never holds the full PAE logits.
+        const std::string key = "o/full/pae_logits";
+        if (!M.has(key)) {
+          printf("  %-28s (no oracle %s)\n", "PAE logits", key.c_str());
+        } else if (M.len(key) != pairs * 64) {
+          printf("  %-28s LENGTH %zu against the oracle's %zu\n", "PAE logits", pairs * 64, M.len(key));
+        } else {
+          const float* ref = M.f(key);
+          double num = 0, den = 0;
+          paeChunked(pairOut, L, [&](const float* logits, size_t r0, size_t rows) {
+            auto h = download(logits, rows * 64);
+            const float* b = ref + r0 * 64;
+            for (size_t i = 0; i < h.size(); ++i) {
+              double e = (double)h[i] - b[i];
+              num += e * e;
+              den += (double)b[i] * b[i];
+            }
+          });
+          double r = std::sqrt(num / std::max(den, 1e-300));
+          printf("  %-28s relRMS %.3e\n", "PAE logits", r);
+        }
+      }
+      float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
+      linearB(t.pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
+      symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
+      checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
+    }
+  };
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
   auto rest = [&](bool check, int pass) {
@@ -687,51 +772,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     CK(cudaMemcpyAsync(prevRow, t.msa, (size_t)L * 256 * 4, cudaMemcpyDeviceToDevice, STREAM));
     if (prevPair && !AF2_P16) CK(cudaMemcpyAsync(prevPair, t.pair, pairs * 128 * 4, cudaMemcpyDeviceToDevice, STREAM));
     CK(cudaMemcpyAsync(prevPos, so.pos37, (size_t)L * 37 * 3 * 4, cudaMemcpyDeviceToDevice, STREAM));
-    // heads, on this pass's representations
-    const std::string PL = "predicted_lddt_head/";
-    float* a = scratch<float>("head.a", (size_t)L * 384); float* h1 = scratch<float>("head.h1", (size_t)L * 128);
-    float* h2 = scratch<float>("head.h2", (size_t)L * 128);
-    plddtLogits = scratch<float>("head.plddt", (size_t)L * 50);
-    layerNorm(so.act, a, L, 384, PL + "input_layer_norm");
-    linearB(a, PL + "act_0", -1, h1, L, 384, 128, true);
-    linearB(h1, PL + "act_1", -1, h2, L, 128, 128, true);
-    linearB(h2, PL + "logits", -1, plddtLogits, L, 128, 50);
-    if (!AF2_TIGHT) {
-      paeLogits = scratch<float>("head.pae", pairs * 64);
-      linearB(pairOut, "predicted_aligned_error_head/logits", -1, paeLogits, pairs, 128, 64);
-    }
-    if (check) {
-      checkOracle("pLDDT logits", plddtLogits, (size_t)L * 50, "o/full/plddt_logits");
-      if (!AF2_TIGHT) {
-        checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
-      } else {
-        // Same check as checkOracle, but the tight path never holds the full PAE logits.
-        const std::string key = "o/full/pae_logits";
-        if (!M.has(key)) {
-          printf("  %-28s (no oracle %s)\n", "PAE logits", key.c_str());
-        } else if (M.len(key) != pairs * 64) {
-          printf("  %-28s LENGTH %zu against the oracle's %zu\n", "PAE logits", pairs * 64, M.len(key));
-        } else {
-          const float* ref = M.f(key);
-          double num = 0, den = 0;
-          paeChunked(pairOut, L, [&](const float* logits, size_t r0, size_t rows) {
-            auto h = download(logits, rows * 64);
-            const float* b = ref + r0 * 64;
-            for (size_t i = 0; i < h.size(); ++i) {
-              double e = (double)h[i] - b[i];
-              num += e * e;
-              den += (double)b[i] * b[i];
-            }
-          });
-          double r = std::sqrt(num / std::max(den, 1e-300));
-          printf("  %-28s relRMS %.3e\n", "PAE logits", r);
-        }
-      }
-      float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
-      linearB(t.pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
-      symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
-      checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
-    }
+    // heads, on this pass's representations (skipped on intermediate passes unless --frames/--tap/--oracle/--warm)
+    if (headsPerPass) runHeads(check);
   };
   // every pass after the first replays one graph of the pass's ~1,500-1,700 kernels: a replay closes the gaps between
   // launches, ~2 ms a pass at any length (A100: 68 residues 63.8 -> 57.7 ms over 4 passes, 261 301.5 -> 294.3). The
@@ -926,6 +968,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     previous37.clear(); lastPassPos->clear(); converged = -1; ran = passes;
   }
   }
+  if (!headsPerPass && !embeddingsOnly && !warm) {
+    runHeads(false);
+    CK(cudaStreamSynchronize(STREAM));
+  }
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
   if (embeddingsOnly && !warm) { release(); return 0; }
@@ -965,12 +1011,20 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (on a card short of room the last pass's logits a chunk at a time, each chunk's terms on the device too: they went
     // to the host whole and were softmaxed there, 4.9 s of 9GOC's 1,702-residue fold)
     if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* chunk, size_t r0, size_t r) {
-      paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
-      tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+      if (LF_AF2_FUSE_PAE_TM) {
+        paeTmInterfacePairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, d0, chainOfD, nc, d0sD, pe + r0, tt + r0, ti);
+      } else {
+        paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
+        tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+      }
     });
     else {
-      paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
-      tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      if (LF_AF2_FUSE_PAE_TM) {
+        paeTmInterfacePairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, d0, chainOfD, nc, d0sD, pe, tt, ti);
+      } else {
+        paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
+        tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      }
     }
     pae = download(pe, pairs);
     std::vector<double> tm(pairs);
