@@ -4935,7 +4935,17 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
         proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
         act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);
   };
-  if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
+#if defined(LF_AF3_MAIN_TU)
+  const bool fqOn = preNorm0 && atomFqOn(Dd, d.blocks, q1, C, d.heads * d.D, st.noResidual, false, part);
+#else
+  const bool fqOn = false;
+#endif
+  if (fqOn) {
+#if defined(LF_AF3_MAIN_TU)
+    actBf16 = scratch<__nv_bfloat16>("ab.act16", qRows * C);
+    atomFqStart(1, Dd + ".blocks.0", d.blocks[0], q1, enc.skip, proj, t2q.idx, t2q.mask, enc.qMask, nullptr, (size_t)sh.tokens, sh.dense, actBf16);
+#endif
+  } else if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
   bool prevFolded = false;
   for (size_t b = 0; b < d.blocks.size(); ++b) {
@@ -4944,12 +4954,17 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? enc.qMask : nullptr;
     bool folded = false;
+    const AtomFq* fq = nullptr;
+#if defined(LF_AF3_MAIN_TU)
+    const AtomFq fqStep{ last ? nullptr : &d.blocks[b + 1], Dd + ".blocks." + std::to_string(b + 1), actBf16 };
+    if (fqOn) fq = &fqStep;
+#endif
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
                         maskPerBlock ? enc.qMask : nullptr, &folded,
                         nullptr, nullptr,
-                        actBf16, decC16, decAct16, decAct16 && !last);
+                        actBf16, decC16, decAct16, decAct16 && !last, fq);
     prevFolded = folded;
   }
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }

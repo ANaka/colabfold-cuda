@@ -1027,3 +1027,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
 #endif
 
 }  // namespace affn90
+
+#if defined(LF_AF3_MAIN_TU) || defined(LF_ATOM90_TU)
+#include "atomfq90.cuh"
+#endif
