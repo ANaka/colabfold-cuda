@@ -1022,7 +1022,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
 #if CUDART_VERSION >= 12040
   // (the steps as a CUDA while loop, on a Hopper card: the host launches one graph for the whole diffusion)
-  const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+  // CUDA 12.4+ conditional graph while-loops are supported on sm_80+ (Ampere and newer).
+  static const bool condGraphOk = [] {
+    int drv = 0;
+    return ccOf() >= 80 && cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 12040;
+  }();
+  const bool loopPath = condGraphOk && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
                         !realign && !opt.multistep && steps >= 2;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
