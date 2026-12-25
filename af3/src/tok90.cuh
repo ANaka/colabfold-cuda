@@ -8178,7 +8178,8 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   constexpr bool APPROX = (AP_MODE > 0);
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = (AP_MODE >= 2);
-  constexpr bool C468 = (AP_MODE == 4);
+  constexpr bool C468 = (AP_MODE >= 4);
+  constexpr bool C468_1112 = (AP_MODE == 5);
   constexpr bool ONE_FENCE = C468 || (S192 && LAST_W == 64);
   static_assert(!APPROX || PV_HACC, "tok90_5s2qK APPROX requires PV_HACC");
 #if LF_FL90
@@ -8203,17 +8204,45 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   const int hReg = C468 ? (item >> 3) : (item / qPairs);
   const int bReg = C468 ? (item & 7) : 0;
   // Register-only bit-packed sameQ #468 v3 table (ZERO LDG, verified 64/64 unique per head + (12,4) spill):
-  uint64_t cfg468 = 0ull; uint32_t meta468 = 0u;
+  uint64_t cfg468 = 0ull; uint32_t meta468 = 0u; int nB468 = 3;
   if constexpr (C468) {
-    switch (bReg) {
-      case 0: cfg468 = 0x491900211680200ull; meta468 = 0x02c2u; break;
-      case 1: cfg468 = 0x0239126922128c1ull; meta468 = 0x0747u; break;
-      case 2: cfg468 = 0x6d44942148c3443ull; meta468 = 0x038eu; break;
-      case 3: cfg468 = 0x915904226695215ull; meta468 = 0x0753u; break;
-      case 4: cfg468 = 0x917906697217686ull; meta468 = 0x039au; break;
-      case 5: cfg468 = 0x499908219688208ull; meta468 = 0x02e2u; break;
-      case 6: cfg468 = 0x02b91a69a21a8c9ull; meta468 = 0x0767u; break;
-      default: cfg468 = 0x6dc49c21c8cb44bull; meta468 = 0x03aeu; break;
+    if constexpr (C468_1112) {
+      if (QT == 11) {
+        nB468 = (bReg == 6) ? 1 : 2;
+        switch (bReg) {
+          case 0: cfg468 = 0x251011900680200ull; meta468 = 0x2c2u; break;
+          case 1: cfg468 = 0x6d2492901212681ull; meta468 = 0x386u; break;
+          case 2: cfg468 = 0x024913902693213ull; meta468 = 0x74bu; break;
+          case 3: cfg468 = 0x4952550158c4444ull; meta468 = 0x392u; break;
+          case 4: cfg468 = 0x9169056c5696216ull; meta468 = 0x396u; break;
+          case 5: cfg468 = 0x258018907687207ull; meta468 = 0x2deu; break;
+          case 6: cfg468 = 0x499259019908688ull; meta468 = 0x3a2u; break;
+          default: cfg468 = 0x91a9096c969a21aull; meta468 = 0x3a6u; break;
+        }
+      } else {
+        nB468 = 3 - (bReg & 1);
+        switch (bReg) {
+          case 0: cfg468 = 0x491900211680200ull; meta468 = 0x2c2u; break;
+          case 1: cfg468 = 0x9129016c1692212ull; meta468 = 0x386u; break;
+          case 2: cfg468 = 0x494903214683203ull; meta468 = 0x2ceu; break;
+          case 3: cfg468 = 0x9159046c4695215ull; meta468 = 0x392u; break;
+          case 4: cfg468 = 0x497906217686206ull; meta468 = 0x2dau; break;
+          case 5: cfg468 = 0x9189076c7698218ull; meta468 = 0x39eu; break;
+          case 6: cfg468 = 0x49a90921a689209ull; meta468 = 0x2e6u; break;
+          default: cfg468 = 0x91b90a6ca69b21bull; meta468 = 0x3aau; break;
+        }
+      }
+    } else {
+      switch (bReg) {
+        case 0: cfg468 = 0x491900211680200ull; meta468 = 0x02c2u; break;
+        case 1: cfg468 = 0x0239126922128c1ull; meta468 = 0x0747u; break;
+        case 2: cfg468 = 0x6d44942148c3443ull; meta468 = 0x038eu; break;
+        case 3: cfg468 = 0x915904226695215ull; meta468 = 0x0753u; break;
+        case 4: cfg468 = 0x917906697217686ull; meta468 = 0x039au; break;
+        case 5: cfg468 = 0x499908219688208ull; meta468 = 0x02e2u; break;
+        case 6: cfg468 = 0x02b91a69a21a8c9ull; meta468 = 0x0767u; break;
+        default: cfg468 = 0x6dc49c21c8cb44bull; meta468 = 0x03aeu; break;
+      }
     }
   }
   const int nBias468 = (int)(meta468 & 3u);
@@ -8317,13 +8346,13 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
           for (int j = 0; j < 4; ++j)
             tma3(gBase + (uint32_t)j * KV_B, &p.mg, g0Full, 3 * Wd + (baseH + j) * D, 12 * BQ, 4);
         } else {
-          barExpect(qFull, 8 * KV_B);
+          barExpect(qFull, (uint32_t)((5 + nB468) * KV_B));
 #pragma unroll
           for (int w = 0; w < 5; ++w) {
             const uint32_t e = (uint32_t)((cfg468 >> (12 * w)) & 0xfffu);
             const int qw = (int)(e & 15u), s0 = (int)((e >> 6) & 7u), s1 = (int)((e >> 9) & 7u);
             tma3(qg + (uint32_t)w * L::PLANE128, &p.mq, qFull, hReg * D, qw * BQ, s0);
-            if (w < 3)
+            if (w < nB468)
               tma3(qg + L::KV_SLOT + (uint32_t)w * L::PLANE128, &p.mq, qFull, hReg * D, qw * BQ, s1);
           }
           for (int t = 0; t < tiles; ++t) {
@@ -8353,12 +8382,14 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
           }
           advK();
           barWait(kvEmpty + ks, kph ^ 1u);
-          barExpect(g1Full, 3 * KV_B);
+          barExpect(g1Full, (uint32_t)(nB468 * KV_B));
           const uint32_t g1Base = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
 #pragma unroll
           for (int w = 0; w < 3; ++w) {
-            const uint32_t e = (uint32_t)((cfg468 >> (12 * w)) & 0xfffu);
-            tma3(g1Base + (uint32_t)w * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, (int)(e & 15u) * BQ, (int)((e >> 9) & 7u));
+            if (w < nB468) {
+              const uint32_t e = (uint32_t)((cfg468 >> (12 * w)) & 0xfffu);
+              tma3(g1Base + (uint32_t)w * KV_B, &p.mg, g1Full, 3 * Wd + hReg * D, (int)(e & 15u) * BQ, (int)((e >> 9) & 7u));
+            }
           }
         }
         return;
@@ -8435,7 +8466,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
   const uint32_t e468 = (uint32_t)((cfg468 >> (12 * wg)) & 0xfffu);
   const int qA468 = isSpill ? 12 : (int)(e468 & 15u);
-  const bool hasB468 = !isSpill && (wg < 3);
+  const bool hasB468 = !isSpill && (wg < nB468);
   const int bjA468 = isSpill ? 0 : (int)((e468 >> 4) & 3u);
   const uint32_t bOffA468 = isSpill ? ((wg < 3) ? ((uint32_t)wg * BIAS_B) : ((uint32_t)L::Q_OFF + 4u * L::PLANE128)) : ((uint32_t)bjA468 * BIAS_B);
   const int sA468 = isSpill ? 4 : (int)((e468 >> 6) & 7u);
@@ -11198,11 +11229,29 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   static const int tok5s2qGen = getenv("AF3_TOK_5S2Q_GEN") ? atoi(getenv("AF3_TOK_5S2Q_GEN")) : 1;
   const bool qt5s2qGen = tok5s2qGen > 0 && p.e8 == 0.f && tokApMode == 2 &&
                          (QT == 15 || ((QT == 11 || QT == 12 || QT == 14) && last <= 48));
+  static const int tok468Env = getenv("AF3_TOK_468") ? atoi(getenv("AF3_TOK_468")) : 1;
+  static const int tok468Qt1112 = getenv("AF3_TOK_468_QT1112") ? atoi(getenv("AF3_TOK_468_QT1112")) : 1;
+  if (tok468Env > 0 && tok468Qt1112 > 0 && tok5s2qEnv > 0 && rows == 5 && heads == 16 && (QT == 11 || QT == 12) && sms >= 128 && tokApMode == 2 && p.e8 == 0.f && usePvHacc) {
+    p.items = 128;
+    p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+    p.mq   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+    p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+    auto go468b = [&](auto lwTag) {
+      auto kernel = tok90_5s2qK<false, decltype(lwTag)::value, true, 5>;
+      static LF_TLS bool ready = false;
+      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2q::BYTES)); ready = true; }
+      pdlLaunch(kernel, dim3(128u), dim3(Lay5s2q::THREADS), (size_t)Lay5s2q::BYTES, p);
+    };
+    if (last <= 16)      go468b(std::integral_constant<int, 16>{});
+    else if (last <= 32) go468b(std::integral_constant<int, 32>{});
+    else if (last <= 48) go468b(std::integral_constant<int, 48>{});
+    else                 go468b(std::integral_constant<int, 64>{});
+    return;
+  }
   const bool use5s2q = tok5s2qEnv > 0 && rows == 5 && heads == 16 && sms >= 128 && usePvHacc &&
                        (tokApMode == 2 || tokApMode == 0) &&
                        (QT == 16 || (tok5s2q800 > 0 && QT == 13 && (tokApMode == 0 || tok5s2q800 >= 2)) || qt5s2qGen);
   if (use5s2q) {
-    static const int tok468Env = getenv("AF3_TOK_468") ? atoi(getenv("AF3_TOK_468")) : 1;
     if (tok468Env > 0 && QT == 13 && sms >= 132 && tokApMode == 2 && p.e8 == 0.f) {
       p.items = 132;
       p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
