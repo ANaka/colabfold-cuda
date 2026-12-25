@@ -108,11 +108,12 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   };
   static LF_TLS bool a0 = false, a1 = false, a1h = false, a2 = false, a3 = false, a3fh_pp = false, a4 = false, a5 = false, a6 = false;
   static const int gt3F16Env = -1;
-  const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500));
+  const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500)));
   if constexpr (!gridbias90::biased<PT>) {
     if (kind == 3 && p.hacc && useGt3F16) {
       PT p3 = p;
       p3.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      p3.narrow = gt3Narrow(p.tiles, sms);
       lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
       lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
       return;

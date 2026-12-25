@@ -391,6 +391,21 @@ struct LayT {
   static constexpr int SMEM = BAR_O + (2 + 4 + 2 * NSLOT + 1) * 8 + 16;
   static_assert(SMEM <= 232448, "goutTrans90K shared memory");
 };
+// (warp C272: with --approx on 132 SMs the three-warpgroup forms wherever two warpgroups need three waves or more - then three always
+// need fewer. The counts below were written before the narrow last round and left goutTrans90K at 209 to 384 tokens and in holes
+// above. --define=LF_GT3_ALWAYS=0: the counts alone; --define=LF_GT3_NARROW=0: no narrow last round)
+#ifndef LF_GT3_ALWAYS
+#define LF_GT3_ALWAYS 1
+#endif
+#ifndef LF_GT3_NARROW
+#define LF_GT3_NARROW 1
+#endif
+// (where the longest block loses at least one warpgroup's pass, and the card is not at its power limit)
+inline int gt3Narrow(int tiles, int sms) {
+  if (!LF_GT3_NARROW || tiles <= 0 || tiles >= 3000) return 0;
+  const int grid = std::min((tiles + 2) / 3, sms), rem = tiles % (3 * grid);
+  return rem > 0 && (rem + grid - 1) / grid <= 2 ? 1 : 0;
+}
 struct ParamsT {
   CUtensorMap mx, mp, mw, mwg, m1, m2;
   const float *ob, *qb, *gmG, *btG, *gmT, *btT, *b1, *b2;
@@ -398,6 +413,8 @@ struct ParamsT {
   float eps;
   bool tr;
   CUtensorMap m1e, m2e;      // (E8: W1 and W2 as e4m3, their k axes in the register fragment's order - packE8K)
+  bool three = false;        // (the caller asks for the 16-bit three-warpgroup form: gt3Always)
+  int narrow = 0;            // (goutTrans3K, goutTrans3F16K: the last, partial round dealt to every block as a narrower item - see tileAt)
   CUtensorMap m1p;           // (goutTrans3K AB: W1 again with each 64-row block 32 gate rows then the same 32 hidden's up rows)
   float inv1 = 0.f, inv2 = 0.f;
   bool pk = false;           // (packed f16x2 silu(a)*b in 16-bit SwiGLU path, AF3_TR_PK=0 off)
@@ -1969,7 +1986,25 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
-  const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;     // (p.pairs: triples of tiles here)
+  // (warp C272 39a8d5b0's narrow last round: with the triples dealt block, block + grid, ... the last, partial round runs on SOME
+  // blocks at full width while the others are done - 200 tokens: 650 tiles = 217 triples on 132 blocks. p.narrow: the tiles left after
+  // the rounds every block can fill go to ALL blocks as one narrower last item (0 to 3 tiles), whose idle warpgroups keep the
+  // barriers and skip the loads, products and store. The same tiles, each computed once by the same code: the same bytes)
+  constexpr bool NARROW_OK = GO_E8 && AB && W1H && W2RES;
+  const bool nar = NARROW_OK && p.narrow != 0;
+  const int narFull = nar ? p.tiles / (L::NCWG * stride) : 0;                          // (rounds of full triples on every block)
+  const int narRem = p.tiles - narFull * L::NCWG * stride, narBase = narRem / stride, narExtra = narRem - narBase * stride;
+  const int narLast = narBase + (first < narExtra ? 1 : 0);                            // (tiles of this block's last item)
+  const int narT0 = narFull * L::NCWG * stride + first * narBase + min(first, narExtra);
+  const int nIter = nar ? narFull + (narLast > 0 ? 1 : 0)
+                        : (first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0);     // (p.pairs: triples of tiles here)
+  // (the tile of item it, warpgroup c; valid = false: no tile - the last item of a block only)
+  auto tileAt = [&](int it, int c, bool& valid) __attribute__((always_inline)) {
+    int t;
+    if (nar && it >= narFull) { t = narT0 + c; valid = c < narLast; }
+    else { t = L::NCWG * (first + it * stride) + c; valid = t < p.tiles; }
+    return min(t, p.tiles - 1);
+  };
 
   const float actScT = W1H ? fminf(16.f, 8192.f * p.inv1) : 16.f;
   if (tid < gout90::C) {
@@ -2024,11 +2059,14 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     if (warp == 0 && lane == 0) {                       // the pair tiles: three a pass, once the previous three are read
       for (int it = 0; it < nIter; ++it) {
         if (it >= 1) barWait(pEmpty, (it - 1) & 1);
-        const int pr = first + it * stride;
-        barExpect(pFull, L::NCWG * L::HTILE);
+        bool pv[L::NCWG]; int pt[L::NCWG], nv = 0;
+#pragma unroll
+        for (int c = 0; c < L::NCWG; ++c) { pt[c] = tileAt(it, c, pv[c]); if (!nar) pv[c] = true; nv += pv[c] ? 1 : 0; }
+        barExpect(pFull, nv * L::HTILE);               // (narrow: a warpgroup without a tile has no pair slab to fill)
 #pragma unroll
         for (int c = 0; c < L::NCWG; ++c) {
-          const int t = min(L::NCWG * pr + c, p.tiles - 1);
+          if (!pv[c]) continue;
+          const int t = pt[c];
           const uint32_t dst = su(smem + L::P_O) + (uint32_t)(c * L::HTILE);
           bool isEdge; int ar = 0, b0 = 0;
           tileOf(t, isEdge, ar, b0);
@@ -2108,8 +2146,26 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   barWait(wRes, 0);
   uint32_t w = 0;
   for (int it = 0; it < nIter; ++it) {
-    const int pr = first + it * stride, tIdx = L::NCWG * pr + cw;
-    const bool valid = tIdx < p.tiles;
+    bool valid;
+    const int tIdx = tileAt(it, cw, valid);
+    if constexpr (NARROW_OK) {
+      if (nar && !valid) {
+        // (no tile in the block's last item: every wait and every arrival of the item below in its order, and nothing else)
+        barWait(pFull, it & 1);
+        __syncwarp();
+        if (lane == 0) barArrive(pEmpty);
+#pragma unroll 1
+        for (int j = 0; j < NHW; ++j) {
+          barWait(wFull + 0, (uint32_t)(j & 1));
+          if (it == 0 && j == 0) barWait(readyW2, 0);
+          barWait(wFull + 1, (uint32_t)(j & 1));
+          __syncwarp(); if (lane == 0) barArrive(wEmpty + 0);
+          __syncwarp(); if (lane == 0) barArrive(wEmpty + 1);
+        }
+        barSync(1 + cw);
+        continue;
+      }
+    }
     // (everything a lane derives from its coordinates is recomputed a tile, not held live through it)
     int wiw = warp & 3, ln = lane;
     asm volatile("" : "+r"(wiw), "+r"(ln));
@@ -2120,7 +2176,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
     const uint32_t uPw = su(sPw), uXw = su(sXw);
     if (elect) {                                       // the gathered tile into XY, once the last tile's store has read it
       bool isEdge; int ar = 0, b0 = 0;
-      tileOf(valid ? tIdx : (p.tiles - 1), isEdge, ar, b0);
+      tileOf(tIdx, isEdge, ar, b0);
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       barExpect(xFull + cw, X_E8 ? 8192u : (uint32_t)L::HTILE);
       bool done = false;
@@ -2644,7 +2700,25 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
-  const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
+  // (warp C272 39a8d5b0's narrow last round: with the triples dealt block, block + grid, ... the last, partial round runs on SOME
+  // blocks at full width while the others are done - 200 tokens: 650 tiles = 217 triples on 132 blocks. p.narrow: the tiles left after
+  // the rounds every block can fill go to ALL blocks as one narrower last item (0 to 3 tiles), whose idle warpgroups keep the
+  // barriers and skip the loads, products and store. The same tiles, each computed once by the same code: the same bytes)
+  constexpr bool NARROW_OK = PP3;
+  const bool nar = NARROW_OK && p.narrow != 0;
+  const int narFull = nar ? p.tiles / (L::NCWG * stride) : 0;                          // (rounds of full triples on every block)
+  const int narRem = p.tiles - narFull * L::NCWG * stride, narBase = narRem / stride, narExtra = narRem - narBase * stride;
+  const int narLast = narBase + (first < narExtra ? 1 : 0);                            // (tiles of this block's last item)
+  const int narT0 = narFull * L::NCWG * stride + first * narBase + min(first, narExtra);
+  const int nIter = nar ? narFull + (narLast > 0 ? 1 : 0)
+                        : (first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0);     // (p.pairs: triples of tiles here)
+  // (the tile of item it, warpgroup c; valid = false: no tile - the last item of a block only)
+  auto tileAt = [&](int it, int c, bool& valid) __attribute__((always_inline)) {
+    int t;
+    if (nar && it >= narFull) { t = narT0 + c; valid = c < narLast; }
+    else { t = L::NCWG * (first + it * stride) + c; valid = t < p.tiles; }
+    return min(t, p.tiles - 1);
+  };
 
   if (tid < gout90::C) { sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid]; }
   if (tid == 0) {
@@ -2688,11 +2762,14 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     if (warp == 0 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         if (it >= 1) barWait(pEmpty, (it - 1) & 1);
-        const int pr = first + it * stride;
-        barExpect(pFull, L::NCWG * L::HTILE);
+        bool pv[L::NCWG]; int pt[L::NCWG], nv = 0;
+#pragma unroll
+        for (int c = 0; c < L::NCWG; ++c) { pt[c] = tileAt(it, c, pv[c]); if (!nar) pv[c] = true; nv += pv[c] ? 1 : 0; }
+        barExpect(pFull, nv * L::HTILE);               // (narrow: a warpgroup without a tile has no pair slab to fill)
 #pragma unroll
         for (int c = 0; c < L::NCWG; ++c) {
-          const int t = min(L::NCWG * pr + c, p.tiles - 1);
+          if (!pv[c]) continue;
+          const int t = pt[c];
           const uint32_t dst = su(smem + L::P_O) + (uint32_t)(c * L::HTILE);
           bool isEdge; int ar = 0, b0 = 0;
           tileOf(t, isEdge, ar, b0);
@@ -2749,8 +2826,34 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
   barWait(wRes, 0);
   uint32_t w = 0;
   for (int it = 0; it < nIter; ++it) {
-    const int pr = first + it * stride, tIdx = L::NCWG * pr + cw;
-    const bool valid = tIdx < p.tiles;
+    bool valid;
+    const int tIdx = tileAt(it, cw, valid);
+    if constexpr (NARROW_OK) {
+      if (nar && !valid) {
+        // (no tile in the block's last item: every wait, turn and arrival of the item below in its order, and nothing else)
+        barWait(pFull, it & 1);
+        __syncwarp();
+        if (lane == 0) barArrive(pEmpty);
+        const int nextCwI = (cw == 2) ? 0 : (cw + 1);
+#pragma unroll 1
+        for (int j = 0; j < NHC; ++j) {
+          const int s1 = (int)(w % L::NSLOT), s2 = (int)((w + 1) % L::NSLOT), s3 = (int)((w + 2) % L::NSLOT);
+          barWait(wFull + s1, (w / L::NSLOT) & 1);
+          if (cw || j > 0) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(4 + cw) : "memory");
+          if (j > 0) { __syncwarp(); if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+          barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
+          if (cw != 2 || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 + nextCwI) : "memory");
+          __syncwarp();
+          if (lane == 0) { barArrive(wEmpty + s1); barArrive(wEmpty + s2); }
+          barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+          w += 3;
+        }
+        __syncwarp();
+        if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
+        barSync(1 + cw);
+        continue;
+      }
+    }
     int wiw = warp & 3, ln = lane;
     asm volatile("" : "+r"(wiw), "+r"(ln));
     const int q = ln & 3;
@@ -2760,7 +2863,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     const uint32_t uPw = su(sPw), uXw = su(sXw);
     if (elect) {
       bool isEdge; int ar = 0, b0 = 0;
-      tileOf(valid ? tIdx : (p.tiles - 1), isEdge, ar, b0);
+      tileOf(tIdx, isEdge, ar, b0);
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       barExpect(xFull + cw, L::HTILE);
       bool done = false;
@@ -3106,7 +3209,9 @@ void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool go
 // trunk -1.4 ms with AB over the n32 form; forced at 140, 2 passes against 2: +6.0 ms). AF3_GT3=0 / 1 forces it, AF3_GT3_AB=0
 // the n32 quarters.
 inline bool gt3Ab() { static const bool on = true; return on; }
+inline bool gt3Always(int tiles, int sms) { return LF_GT3_ALWAYS && sms == 132 && tiles >= 4 * sms + 1 && lfmath::allowApprox(); }
 inline bool gt3Use(int tiles, int sms) {
+  if (gt3Always(tiles, sms)) return true;
   static const int env = -1;
   if (env >= 0) return env != 0;
   const bool ap = lfmath::allowApprox();
@@ -3227,6 +3332,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.pk = pkOn;
     static const bool haccOn = haccAllowed();   // (opt-in: a sum held in f16 - awaiting the user's call)
     p.hacc = haccOn;
+    p.three = gt3Always(p.tiles, sms);
     static const bool prePairOn = true;
     p.prePair = prePairOn;
     p.xProp = goutL2Prop((goutL2Mask() & 1) ? 1 : 0);
@@ -3324,6 +3430,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         }
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
       launchTrans(true, true, gt3Ab(), useW1h, goE8, 0, nullptr, &p, sms, STREAM, usePdl, go.gatherE8);
     } else {
@@ -3394,6 +3501,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         }
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
       launchTrans(false, true, gt3Ab(), useW1h, goE8, 0, &p, nullptr, sms, STREAM, usePdl, go.gatherE8);
     } else {
