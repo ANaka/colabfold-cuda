@@ -332,6 +332,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | 7823c252, c897801e | CZ (#287, #288) | tools | Gates refuse an incomplete comparison; insertion codes kept in scoring. |
 | bbb241ce to 981e38c3 | AZML (#201 to #209) | training losses, tools | Bounds, NaN and empty-input guards; FoldBench scoring no longer reads stale files. |
 | af46d0f6 | CZ (colabfold-cpp #210 to #212, #214, #215, #218), CUBE (#216, #217); KITE's review | featurisers, output | Five samples' files written in 0.03 s instead of 0.17 (190 tokens) and 0.13 instead of 0.78 (a protein-DNA complex); alignments go to the features without being written out and read back (76 MB of them: Boltz-2 1.29 to 1.03 s). Boltz-2's affinity crop takes a modified residue's first atom, as Boltz does. Otherwise the same files over 1,500 featuriser runs of twelve models, AF2, BioEmu-2 and five real folds. |
+| (this commit) | NEON, after SanggeunParrk (#266) and KITE | Hopper, 16-bit, 193 to 208 tokens | The 16-bit triangle contraction on 193 to 208 rows runs in a 3-warpgroup ping-pong `m64n208k16` kernel (`LF_CTR16_PP`). Same bytes (13/13 exact across OpenBind-0, Boltz-2, RosettaFold3). Warm H100, OpenBind-0 R=10: 200 tokens -5.05 ms (-2.04%, 5/8) in 16a, -6.30 ms (-2.38%, 5/6) in 16d; kernel 19.62 -> 16.82 ms (-14.3%). |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
