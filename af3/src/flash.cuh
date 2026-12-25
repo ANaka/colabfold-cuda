@@ -1778,6 +1778,16 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#ifndef LF_FLASH8_NOSPILL
+#define LF_FLASH8_NOSPILL 1
+#endif
+__device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  float d1, d3;
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000};"
+               : "+f"(d0), "=f"(d1), "+f"(d2), "=f"(d3)
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t h) {    // two f16 -> two e4m3 in the low 16 bits (lo, hi)
   unsigned short d; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(d) : "r"(h)); return d;
 }
@@ -1867,8 +1877,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   auto vOff = [](int r, int c) { return r * VROW + ((c ^ ((r >> 1) & (BK / 16 - 1))) << 4); };
   const uint8_t* kRow = K8 + (rl * n) * (size_t)W + h * D;              // + key * W
   const uint8_t* vRow = Vt8 + ((rl * heads + h) * (size_t)D) * NK;      // + dim * NK + key
+#if !LF_FLASH8_NOSPILL
   const half* base = qkvg + (rl * n) * (size_t)(4 * W) + h * D;         // + pos * 4W: q, then (+3W) the gate
   const half* biasHead = bias + (size_t)h * n * biasStride;
+#endif
   auto issue = [&](int j0, int st) {
     uint8_t* Ks = Kst(st); uint8_t* Vs = Vst(st); half* Bs = Bst(st);
     for (int u = tr; u < BK * 2; u += NTR) {                          // K: BK rows x 2 chunks
@@ -1879,18 +1891,32 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
       int r = u / (BK / 16), c = u % (BK / 16);
       cpAsync16(Vs + vOff(r, c), vRow + (size_t)r * NK + j0 + c * 16, true);
     }
+#if LF_FLASH8_NOSPILL
+#pragma unroll 1
+    for (int u = threadIdx.x; u < BQ * (BK / 8); u += NT) {           // bias: BQ rows x BK/8 chunks (<=2 iters)
+      int qi = u / (BK / 8), c = (u % (BK / 8)) * 8, i = q0 + qi;
+      bool ok = i < n && j0 + c < n;
+      cpAsync16(Bs + qi * LDB + c, ok ? bias + ((size_t)h * n + i) * biasStride + j0 + c : bias, ok);
+    }
+#else
     for (int u = threadIdx.x; u < BQ * (BK / 8); u += NT) {           // bias: BQ rows x BK/8 chunks
       int qi = u / (BK / 8), c = (u % (BK / 8)) * 8, i = q0 + qi;
       bool ok = i < n && j0 + c < n;
       cpAsync16(Bs + qi * LDB + c, ok ? biasHead + (size_t)i * biasStride + j0 + c : bias, ok);
     }
+#endif
     cpCommit();
   };
   // Q fragments: a0 row g bytes 4tig.., a1 row g+8, a2 row g bytes 16+4tig.., a3 row g+8
   const float qs = scale * LOG2E;
   auto q4 = [&](int i, int e) -> uint32_t {
     if (i >= n) return 0u;
+#if LF_FLASH8_NOSPILL
+    const half* qBase = qkvg + (rl * n) * (size_t)(4 * W) + h * D;
+    const half* p = qBase + (size_t)i * (4 * W) + e;
+#else
     const half* p = base + (size_t)i * (4 * W) + e;
+#endif
     float2 a = __half22float2(*reinterpret_cast<const half2*>(p)), c = __half22float2(*reinterpret_cast<const half2*>(p + 2));
     if (qBias) { a.x += qBias[h * D + e]; a.y += qBias[h * D + e + 1]; c.x += qBias[h * D + e + 2]; c.y += qBias[h * D + e + 3]; }
     half2 lo = __floats2half2_rn(a.x * qs, a.y * qs), hi = __floats2half2_rn(c.x * qs, c.y * qs);
@@ -1902,7 +1928,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
     qa[mt][0] = q4(i0, 4 * tig); qa[mt][1] = q4(i1, 4 * tig); qa[mt][2] = q4(i0, 16 + 4 * tig); qa[mt][3] = q4(i1, 16 + 4 * tig);
   }
+#if LF_FLASH8_NOSPILL
+  float o[MT][D / 8][4] = {}, lsum[MT][2] = {};
+#else
   float o[MT][D / 8][4] = {}, lsum[MT][4] = {};
+#endif
   float mx[MT][2];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
@@ -1981,11 +2011,47 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         mx[mt][0] = n0; mx[mt][1] = n1;
   #pragma unroll
         for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+#if LF_FLASH8_NOSPILL
+        lsum[mt][0] *= c0; lsum[mt][1] *= c1;
+#else
         lsum[mt][0] *= c0; lsum[mt][1] *= c0; lsum[mt][2] *= c1; lsum[mt][3] *= c1;
+#endif
         hn[mt][0] = __float2half2_rn(n0 - 8.f); hn[mt][1] = __float2half2_rn(n1 - 8.f);
       }
     }
     // O += P V, 32 keys an MMA
+#if LF_FLASH8_NOSPILL
+    uint32_t paAll[BK / 32][MT][4];
+#pragma unroll
+    for (int t = 0; t < BK / 32; ++t) {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        auto e = [&](int nt, int hr) {
+          __half2 d = __hsub2(*reinterpret_cast<__half2*>(&sh[mt][nt][hr]), hn[mt][hr]);
+          return e4m3x2(ex2h2(*reinterpret_cast<uint32_t*>(&d)));
+        };
+        paAll[t][mt][0] = e(4 * t, 0) | (e(4 * t + 1, 0) << 16);
+        paAll[t][mt][1] = e(4 * t, 1) | (e(4 * t + 1, 1) << 16);
+        paAll[t][mt][2] = e(4 * t + 2, 0) | (e(4 * t + 3, 0) << 16);
+        paAll[t][mt][3] = e(4 * t + 2, 1) | (e(4 * t + 3, 1) << 16);
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < BK / 32; ++t) {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        mma8f_lsum(lsum[mt][0], lsum[mt][1], paAll[t][mt], 0x38383838u, 0x38383838u);  // (e4m3 1.0 = 0x38)
+      }
+#pragma unroll
+      for (int et = 0; et < D / 8; et += 2) {
+        uint32_t vb[4];
+        int qm = lane >> 3, dim = et * 8 + (qm >> 1) * 8 + (lane & 7);
+        ldsm4(vb, Vs + vOff(dim, t * 2 + (qm & 1)));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) { mma8f(o[mt][et], paAll[t][mt], vb[0], vb[1]); mma8f(o[mt][et + 1], paAll[t][mt], vb[2], vb[3]); }
+      }
+    }
+#else
 #pragma unroll
     for (int t = 0; t < BK / 32; ++t) {
       uint32_t pa[MT][4];
@@ -2010,10 +2076,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         for (int mt = 0; mt < MT; ++mt) { mma8f(o[mt][et], pa[mt], vb[0], vb[1]); mma8f(o[mt][et + 1], pa[mt], vb[2], vb[3]); }
       }
     }
+#endif
 #if !F8_STAGED
     __syncthreads();
 #endif
   }
+#if LF_FLASH8_NOSPILL
+  const half* base = qkvg + (rl * n) * (size_t)(4 * W) + h * D;
+#endif
 #if F8_STAGED
   __syncthreads();
   // out = O / l * sigmoid(gate): a warp stages its rows' O / l in the stages' memory (free after the last tile), then a
@@ -2023,7 +2093,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   uint8_t* Es = smem + (size_t)(threadIdx.x >> 5) * EW;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    float l0 = lsum[mt][0], l1 = lsum[mt][2];
+    float l0 = lsum[mt][0], l1 = lsum[mt][LF_FLASH8_NOSPILL ? 1 : 2];
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
@@ -2062,7 +2132,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
+#if LF_FLASH8_NOSPILL
+    float l0 = lsum[mt][0], l1 = lsum[mt][1];
+#else
     float l0 = lsum[mt][0], l1 = lsum[mt][2];
+#endif
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
