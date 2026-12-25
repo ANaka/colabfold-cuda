@@ -3469,7 +3469,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // e4m3 product at the same scales. Accuracy against stock at n=800: pLDDT 90.04 -> 90.02,
           // pTM 0.5161 -> 0.5172.
           //
-          // Off with --define=LF_GOUTW90=0.
+          // Off by default (goutw90.cuh); on with --define=LF_GOUTW90=1.
           // A card of 132 SMs or more, where it was timed, and launches of 360,000 rows and up (n = 600 whole): a chunk of a few
           // rows would pay for the resident weight over few tiles (KITE).
 #if LF_GOUTW90 && defined(LF_AF3_MAIN_TU)
