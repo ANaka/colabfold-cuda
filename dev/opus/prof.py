@@ -1,31 +1,92 @@
 #!/usr/bin/env python3
-"""Dev-only: a fold's kernels from an nsys trace, two views (no GUI, seconds).
+"""Two views of kernel intervals from an nsys trace.
 
   nsys profile -o /tmp/p --force-overwrite true --trace=cuda --cuda-graph-trace=node <cmd>
   nsys export --type sqlite -o /tmp/p.sqlite --force-overwrite true /tmp/p.nsys-rep
-  dev/opus/prof.py /tmp/p.sqlite                 # top kernels of the LAST fold (split at the biggest idle gap)
-  dev/opus/prof.py /tmp/p.sqlite --seq tok90K 30 # the sequence around a mid-run launch of a kernel: start/end and the
-                                                 # critical-path increment each kernel adds (+us) - PDL overlap shows
-Kernel durations overlap under PDL (a kernel's span starts at its launch, before its griddepcontrol.wait), so the top
-list over-counts; the +us column of --seq is what each kernel adds to the critical path.
+  dev/opus/prof.py /tmp/p.sqlite [N]             # top N kernels of the estimated last fold
+  dev/opus/prof.py /tmp/p.sqlite --seq tok90K 30 # start, end and newly covered time (+us)
+  dev/opus/prof.py /tmp/p.sqlite --window-ns START END  # use known trace timestamps instead
+
+The last fold is estimated from the largest gap in recorded kernel coverage (latest
+on ties, whole trace if none). An internal pause or unequal gaps can fool this heuristic.
+Summed durations count overlap. --seq reports only time uncovered by earlier rows,
+even those before the displayed sequence. --seq selects the middle match in the
+trace or the specified window. Use one GPU and process. All streams are pooled
+in start order (longest first on ties). This excludes idle gaps and cannot
+establish a critical path or predict the savings from removing a kernel.
 """
-import sqlite3, sys, collections
-db = sqlite3.connect(sys.argv[1])
-rows = db.execute("select k.start,k.end,s.value,k.gridX,k.gridY,k.gridZ from CUPTI_ACTIVITY_KIND_KERNEL k "
-                  "join StringIds s on k.shortName=s.id order by k.start").fetchall()
-if len(sys.argv) > 3 and sys.argv[2] == "--seq":
-    name, n = sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 30
+import argparse
+import collections
+import sqlite3
+import sys
+from pathlib import Path
+
+
+def coverage(rows):
+    # A shorter, nested kernel can end before an earlier one.
+    end = rows[0][0]
+    for i, r in enumerate(rows):
+        start, stop = r[0], r[1]
+        yield i, max(0, start - end), max(0, stop - max(start, end))
+        end = max(end, stop)
+
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("trace", type=Path)
+parser.add_argument("top", type=int, nargs="?", default=30)
+parser.add_argument("--seq", nargs="+", metavar="NAME", help="show a sequence around NAME (optional count after NAME)")
+parser.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
+                    help="clip intervals to [START, END) in trace nanoseconds and skip gap selection")
+args = parser.parse_args()
+if args.top < 1:
+    parser.error("expected a positive kernel count")
+query = " from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on k.shortName=s.id "
+limits = ()
+times = "k.start, k.end"
+if args.window_ns:
+    lo, hi = args.window_ns
+    if not 0 <= lo < hi < 2**63:
+        parser.error("expected 0 <= START < END in trace nanoseconds")
+    times = "max(k.start, ?), min(k.end, ?)"
+    query += "where k.end > ? and k.start < ? "
+    limits = (lo, hi, lo, hi)
+db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
+rows = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + query +
+                  "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits).fetchall()
+db.close()
+if not rows:
+    sys.exit("no kernel intervals found")
+if any(stop < start for start, stop, *_ in rows):
+    sys.exit("kernel end precedes start")
+if args.seq:
+    if len(args.seq) > 2 or (len(args.seq) == 2 and (not args.seq[1].isdecimal() or int(args.seq[1]) < 1)):
+        parser.error("expected --seq NAME [COUNT]")
+    name, n = args.seq[0], int(args.seq[1]) if len(args.seq) == 2 else 30
     idx = [i for i, r in enumerate(rows) if r[2] == name]
+    if not idx:
+        sys.exit("no kernel named " + name)
     i = idx[len(idx) // 2]
-    seg = rows[i - 2:i + n]; t0 = seg[0][0]; pe = seg[0][1]
-    for r in seg:
-        print("%9.1f %9.1f +%6.1f  %-34s %s" % ((r[0] - t0) / 1e3, (r[1] - t0) / 1e3, max(0, r[1] - pe) / 1e3, r[2][:34], r[3:]))
-        pe = max(pe, r[1])
+    first = max(0, i - 2)
+    t0 = rows[first][0]
+    for j, _, added in coverage(rows):
+        if j < first:
+            continue
+        if j >= i + n:
+            break
+        r = rows[j]
+        print("%9.1f %9.1f +%6.1f  %-34s %s" % (
+            (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2][:34], r[3:]))
     sys.exit()
-g, i = max((rows[k + 1][0] - rows[k][1], k) for k in range(len(rows) - 1))
-fold = rows[i + 1:]
+if args.window_ns:
+    fold = rows
+    label, reason = "window", "clipped to %d..%d ns" % (lo, hi)
+else:
+    gap, first = max(((g, i) for i, g, _ in coverage(rows) if g), default=(0, 0))
+    fold = rows[first:]
+    label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
 agg = collections.Counter(); cnt = collections.Counter()
 for a, b, nm, *_ in fold: agg[nm] += (b - a) / 1e6; cnt[nm] += 1
-print("last fold: span %.1f ms, kernel sum %.1f ms (sum > span: PDL overlap)" % ((fold[-1][1] - fold[0][0]) / 1e6, sum(agg.values())))
-for nm, v in agg.most_common(int(sys.argv[2]) if len(sys.argv) > 2 else 30):
+span = max(r[1] for r in fold) - fold[0][0]
+print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, span / 1e6, sum(agg.values()), reason))
+for nm, v in agg.most_common(args.top):
     print("%8.1f ms %7d  %8.2f us  %s" % (v, cnt[nm], v * 1e3 / cnt[nm], nm[:80]))
