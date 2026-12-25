@@ -1319,9 +1319,10 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
 // Fused dual parallel triangles (Chai-1): compute both outgoing and incoming contractions off src,
-// then fuse both gated outputs into one pass over src -> dst = src + out + in (100% bit-exact).
-inline void triangle256DualBf16(float* pair, const float* mask, int n, int np,
-                                const std::string& preOut, const std::string& preIn, float alpha, float* output) {
+// then fuse both gated outputs (and optionally the 512-wide pair transition) into one pass over src -> dst.
+inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
+                                const std::string& preOut, const std::string& preIn, float alpha, float* output,
+                                const std::string& preTrans = "") {
   constexpr int C = tri90::CZ;
   const size_t plane = (size_t)np * np;
   auto* a = scratch<__nv_bfloat16>("tri.abf", 2 * plane * C);
@@ -1341,7 +1342,9 @@ inline void triangle256DualBf16(float* pair, const float* mask, int n, int np,
   };
   contract(true, preOut, prod1);
   contract(false, preIn, prod2);
+  if (!preTrans.empty() && tri90::triOutDualTrans16(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".", preTrans + ".")) return true;
   tri90::triOutDual(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".");
+  return false;
 }
 inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
                             const std::string& preOut, const std::string& preIn, float* output,

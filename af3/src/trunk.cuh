@@ -4766,8 +4766,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
             didDualTriTrans = triangle256Dual(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
                                               B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
           } else {
-            triangle256DualBf16(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
-                                B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f, dst);
+            const std::string trPre = B + ".pairTransition";
+            const bool canFuseTr = triDualTransOn && t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C;
+            didDualTriTrans = triangle256DualBf16(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                                  B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f,
+                                                  dst, canFuseTr ? trPre : "");
           }
         } else if (fp8TriHopper()) {
           auto* prod = scratch<__nv_bfloat16>("tri.pbf", (size_t)np * np * t.C);
