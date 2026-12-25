@@ -1813,7 +1813,7 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 }
 // FP8 (e4m3) grid attention where the card has FP8 tensor instructions (fp8Tensor): the unmasked, dense 32-wide form
 // flashGrid2R takes, its Q K^T and P V in m16n8k32 e4m3 MMAs (half the f16 form's MMAs). Q is rounded to e4m3 as it is
-// loaded (scale, log2(e) and a query bias folded in first), K and V by the projection (gridInK's kv8) into K8 and V8
+// loaded (scale, log2(e) and a query bias folded in first; on small sm_120 cards by gridInK: GridQ8), K and V by the projection (gridInK's kv8) into K8 and V8
 // [row][pos][W], V then by fp8VtK into Vt8 [row][W][NK] - transposed, since there is no 8-bit ldmatrix.trans, each 32-key
 // group permuted (logical position p, r = p mod 16, t = r / 4, b = r mod 4, holds physical key 16 * (p / 16) + (b < 2 ?
 // 2t + b : 6 + 2t + b)) so a thread's P accumulators are already an m16n8k32 A fragment, the keys padded to 64 with zeros. P = 2^(s - m + 8), in
@@ -1956,7 +1956,7 @@ template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
 #endif
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
-    int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw) {
+    int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw, bool q8 = false) {   // q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE
   constexpr int D = 32, BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
   constexpr int KROW = D, VROW = BK;                                  // bytes: a key's row, a dim's row of the tile
@@ -2053,6 +2053,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   const float qs = scale * LOG2E;
   auto q4 = [&](int i, int e) -> uint32_t {
     if (i >= n) return 0u;
+#if LF_GRID_Q8_DEVICE
+    if (q8) return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i) * (size_t)(4 * W)) + h * D + e);
+#endif
 #if LF_FLASH8_NOSPILL
     const half* qBase = qkvg + (rl * n) * (size_t)(4 * W) + h * D;
     const half* p = qBase + (size_t)i * (4 * W) + e;
@@ -2753,7 +2756,7 @@ inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* 
 #endif
 inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
                       int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
-                      bool tc = true) {
+                      bool tc = true, bool q8 = false) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int BK = 64, RR = 3, BQ = 64;
@@ -2766,6 +2769,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     fp8VtK<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(V8, vt, n, NK, W);
     Vt8 = vt;
   }
+  if (q8 && (qBias || lfmath::allowApprox() || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias, under --approx or on tcgen05\n"); lfExit(1); }
   if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
   if (flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc)) return;
@@ -2781,7 +2785,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #else
     const bool nogate = false;
 #endif
-    if (flash8L2Sm12Try(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, useSpec, nogate, sw)) {
+    if (!q8 && flash8L2Sm12Try(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, useSpec, nogate, sw)) {
 #if LF_GATE_OUT_SM12
       if (nogate) go12::GATE_OUT12.att = true;
 #endif
@@ -2799,11 +2803,11 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
       if (spec > 0 || (spec < 0 && n >= 1024)) {
         static LF_TLS bool attrGS = false;
         if (!attrGS) { smemAttr((flash8<WARPS, BK, MT, RR, true, true>), bytes); attrGS = true; }
-        flash8<WARPS, BK, MT, RR, true, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+        flash8<WARPS, BK, MT, RR, true, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
       } else {
         static LF_TLS bool attrG = false;
         if (!attrG) { smemAttr((flash8<WARPS, BK, MT, RR, false, true>), bytes); attrG = true; }
-        flash8<WARPS, BK, MT, RR, false, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+        flash8<WARPS, BK, MT, RR, false, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
       }
       go12::GATE_OUT12.att = true;
       return;
@@ -2812,12 +2816,12 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     if (spec > 0 || (spec < 0 && n >= 1024)) {
       static LF_TLS bool attrS = false;
       if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
-      flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+      flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
       return;
     }
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
-    flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+    flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
   };
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if ((LF_FLASH8_2X2 & 1 && ccOf() == 89 && (sms > 70 || n >= 1024)) || (LF_FLASH8_2X2 & 2 && (ccOf() == 120 || ccOf() == 121))) go(std::integral_constant<int, 2>{});
