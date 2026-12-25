@@ -2044,6 +2044,10 @@ inline void replay(Trunk& t) {
 inline void reset(Trunk& t) { t.opm0Have = false; t.opm0NoRoom = false; }
 inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.opm0Later = pass < lastPass; }
 }  // namespace opm0
+#include "opmfused12.h"
+#if LF_OPM_FUSED_SM12 && defined(LF_AF3_MAIN_TU)
+#include "opmfused12host.cuh"
+#endif
 
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
@@ -2315,6 +2319,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     }
   }
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
+#if LF_OPM_FUSED_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    if (opm12::run(t, pre, L, R, norm, after, keep0, O)) return;
+  }
+#endif
   size_t per = (size_t)n * O * O;
   bool fusedOut90 = false;
   bool fusedOut80 = false;
