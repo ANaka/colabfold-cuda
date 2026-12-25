@@ -162,7 +162,7 @@ recipes = {
 PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK"}
 
 
-def check_atom_body(code, k):
+def check_single_body(code, k):
     # These routes extract one function ending at a closing brace in column one.
     # Reject a second definition hidden before that line. Skip comments and literals.
     if 'R"' in code or "\\\n" in code:
@@ -196,8 +196,8 @@ def span(s, k):
         == (2 if k in ("atomAttentionMMA1WH2", "atomAttentionTmaK") else 1)
     ):
         raise ValueError("unsupported signature or body of " + k)
-    if k.startswith(("atomFfn90Ln", "atomQkv90Ln")):
-        check_atom_body(s[m.end() - 1 : j], k)
+    if k.startswith(("atomFfn90Ln", "atomQkv90Ln", "atomFfnQkv90Ln", "upSwigluF16_")):
+        check_single_body(s[m.end() - 1 : j], k)
     return b, m.end() - 1, j
 
 
@@ -551,6 +551,13 @@ def heads(files, n, s, k):
         if n == "denoisegemm90" and "::sigmH(" in h:
             sig = block(get(files, "common"), "__device__ __forceinline__ float sigmH(", "\n}")
             h = h.replace("namespace dgemm90 {", sig + "namespace dgemm90 {", 1)
+        if n == "upswiglu90" and k.startswith("upSwigluF16_"):
+            # Extract the same SwiGLU defaults as the complete split, without its timing globals.
+            h += s[s.index("#ifndef UPSW_OPT") : s.index("#ifdef UPSW_TIME")]
+            if k == "upSwigluF16_Strip192_128WsPersistK":
+                h += block(s, "struct UpStrip16P {")
+            elif k == "upSwigluF16_Hyb192_256WsPersistK":
+                h += block(s, "struct UpHybP {")
         if n == "upswiglu90" and k == "upSwiglu2WgK":
             h += s[s.index("#ifndef UPSW_OPT") : span(s, k)[0]]
         if n == "denoisegemm90" and k.startswith("mixOneWave"):
@@ -784,7 +791,7 @@ def lift_up_launch(cache, tc, src, active, meta, initial, focus):
 
 
 def affn_header(files, n, s, k):
-    """Reproduce the non-transposed 64-row atom block compilation environment."""
+    """Reproduce the atom FFN, QKV and fused FFN/QKV compilation environment."""
     ef = files["ef2/src/atomffn90.cuh"].decode()
     tri = files["ef2/src/triin90.cuh"].decode()
     preamble = pre(files) + block(tri, "#if defined(__CUDA_ARCH_FEAT_SM90_ALL)", "#endif")
@@ -793,14 +800,28 @@ def affn_header(files, n, s, k):
     h = ef[a : ef.index("__global__ void packAtomQkvWK", a)]
     require(h.count("#endif") == 1 and h.count("namespace") == 1, "Not the expected atom helper layout")
     x = s.index("namespace affn90 {") + len("namespace affn90 {")
+    fused = ""
+    if k in ("atomFfnQkv90LnK", "atomFfnQkv90Ln2K"):
+        begin, brace, _ = span(s, k)
+        declaration = (
+            "template <bool ACT16_IN>\n__global__ void __launch_bounds__(384, 1) "
+            if k == "atomFfnQkv90LnK"
+            else "template <bool ACT16_IN, bool E8>\n__global__ void __launch_bounds__(256, 2) "
+        )
+        require(s[begin:brace].strip() == declaration + k + "(const __grid_constant__ LnQParams p)",
+                "Unexpected fused atom FFN/QKV signature")
+        record = "struct LnQParams : LnParams {"
+        require(s.count(record) == 1 and x < s.index(record) < begin, "Ambiguous fused atom parameters")
+        fused = block(s, record)
     extra = {
+        "atomFfnQkv90Ln2K": "Ln2Lay",
         "atomFfn90Ln2K": "Ln2Lay",
         "atomQkv90Ln2K": "Q2Lay",
         "atomFfn90Ln2EK": "Ln2Lay",
         "atomFfn90Ln2XK": "Ln2Lay",
     }.get(k)
     declarations = s[x : s.index("__global__ void packAtomQkv4WK", x)]
-    out = preamble + h + declarations
+    out = preamble + h + declarations + fused
     if extra:
         out += block(s, "struct " + extra + " {")
         if "void mmaQ128(" in s:
@@ -1775,11 +1796,18 @@ def no_flags(code, tag):
 
 SP_RECIPES = {
     "gout90": list(GT_KERNELS),
-    "atomffn90ln": ["atomQkv90LnK", "atomFfn90LnK"],
+    "atomffn90ln": ["atomQkv90LnK", "atomFfn90LnK", "atomFfnQkv90LnK", "atomFfnQkv90Ln2K"],
     "flash90": ["flash90K", "flash90K_q6Fold", "streamRows16_4x2K", "streamRows8_4x2K", "streamRows16_D16_4x2K"],
     "tout90": ["toutGin90K", "toutgTin90K8", "toutgTin90K8H"],
     "goutggin90": ["goutgGin90K"],
-    "upswiglu90": ["upSwiglu2WgK", UP_EXTRA, "upSwigluE8ZeroY128x256PersistK", "upSwigluE8ZeroYK"],
+    "upswiglu90": [
+        "upSwiglu2WgK", UP_EXTRA, "upSwigluE8ZeroY128x256PersistK", "upSwigluE8ZeroYK",
+        "upSwigluF16_2WgK", "upSwigluF16_2Wg192K",
+        "upSwigluF16_2Wg256K", "upSwigluF16_3Wg192K",
+        "upSwigluF16_3Wg192x256K", "upSwigluF16_192WsPersistK",
+        "upSwigluF16_192x256WsPersistK", "upSwigluF16_2Wg256WsPersistK",
+        "upSwigluF16_Hyb192_256WsPersistK", "upSwigluF16_Strip192_128WsPersistK",
+    ],
     "denoisegemm90": [
         "fp8ZeroYTileK",
         "fp8ZeroY2WgK",

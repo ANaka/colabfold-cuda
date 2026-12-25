@@ -5464,7 +5464,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const uint64_t qd0_0 = USE_BS16_3 ? 0ull : desc64(q0Addr), qd0_1 = USE_BS16_3 ? 0ull : desc64(q0Addr + 32u);
   uint32_t u = 0;
   int q0, row0, h; bool isPair;
-  constexpr bool USE_4P = USE_BS16 && ((P8 && LAST == 64) || QUAD_Q6);
+  constexpr bool USE_4P = USE_BS16 && ((P8 && LAST == 64) || QUAD_Q6 || (!P8 && !SPLIT && ROW_HEADS && LAST == 48 && P6));
   for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
     if constexpr (Q6) {
       if constexpr (QUAD_Q6) {
@@ -5476,6 +5476,18 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
     }
     else barWait(qFull, (uint32_t)(k & 1));
+    if constexpr (!P8 && !QUAD_Q6 && USE_4P) {
+      if (__shfl_sync(~0u, isPair && wg == 3, 0)) {
+        if (lane == 0) barArrive(qEmpty);
+#pragma unroll 1
+        for (int t = 0; t < tiles; ++t, ++u) {
+          const int s = (int)(u % NST); const uint32_t ph = (u / NST) & 1u;
+          barWait(full + s, ph);
+          if (lane == 0) barArrive(empty + s);
+        }
+        continue;
+      }
+    }
     auto scaleQTile = [&](uint32_t byteOff) __attribute__((always_inline)) {
       half* qp = reinterpret_cast<half*>(smem + byteOff);
 #pragma unroll
@@ -5494,7 +5506,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
     };
     if (!(FZ ? true : p.qPre)) {       // (QH)
-      if ((P8 || !isPair) && USE_BS16) {
+      if ((P8 || USE_4P || !isPair) && USE_BS16) {
         const uint32_t qBsOff = O_Q + (uint32_t)(wg + ((Q6 && wg < 2) ? 4 * (k & 1) : 0)) * Q_TILE;
         scaleQTile(qBsOff);
         scaleQTile(qBsOff + 4096u);
