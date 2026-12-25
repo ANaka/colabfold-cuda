@@ -1815,7 +1815,14 @@ inline void clusterLaunch2D(void (*k)(KA...), dim3 grid, dim3 block, size_t smem
     at[nAt].val.clusterDim.z = 1;
     ++nAt;
   }
-  if (usePdl && pdlOn()) {
+  // Weights packed just before are read ahead of the kernel's own wait (tmW's loads), so that launch does not overlap its
+  // predecessor. In af3 the unit's entry points have asked already (gPdl); where this header is compiled in, as in ef2, it asks here
+#if defined(LF_DENOISEGEMM90_TU)
+  const bool overlap = usePdl && pdlOn();
+#else
+  const bool overlap = usePdl && pdlUse();
+#endif
+  if (overlap) {
     at[nAt].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[nAt].val.programmaticStreamSerializationAllowed = 1;
     ++nAt;
