@@ -2042,7 +2042,8 @@ gatedAddAdaLnTokSmK(float* __restrict__ act, const half* y, const half* gate, in
 }
 
 // 8-adjacent-channel token-grid form of gatedAddAdaLnTokK (uint4 half/BF16 loads+stores, uint2 E4M3 stores).
-template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP = 0, bool A2 = false>
+// (SIG: the gate by sigm, as gatedAddAdaLnVecK has it, so its bytes are that kernel's)
+template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP = 0, bool A2 = false, bool SIG = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
@@ -2191,7 +2192,7 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const float gv = __half2float(gh[j]);
-    preG[j] = RAW ? sigm(gv) : sigmH(gv);
+    preG[j] = RAW || SIG ? sigm(gv) : sigmH(gv);
   }
   float4 vu[NS][2];
   float s[NS], ss[NS];
@@ -2434,6 +2435,11 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
 #ifndef LF_ADA_GB10
 #define LF_ADA_GB10 1
 #endif
+// sm_120 with fewer than 114 SMs: a token's five samples in one block too, the conditioning read and put through its sigmoids once
+// for the five, with gatedAddAdaLnVecK's bytes. --define=LF_ADA_TOK12=0: a row a block
+#ifndef LF_ADA_TOK12
+#define LF_ADA_TOK12 1
+#endif
 inline bool adaTokGrid(bool a16) {
   static const int cc = ccOf();
   return hopperKernels() || (LF_ADA_TOKGRID && cc >= 100) || (LF_ADA_TOKGRID > 1 && a16 && cc == 89);
@@ -2466,6 +2472,14 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               auto kernel = out2 ? gatedAddAdaLnSamples80K<R, true> : gatedAddAdaLnSamples80K<R, false>;
               kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
                                                          scale2, shift2, out2, y2, gate2);
+              return;
+            }
+          if constexpr (!R)
+            if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && rows == 5 * period && ccOf() == 120 &&
+                tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
+              auto kernel = ADALN_E8 > 0.f ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true>
+                                           : gatedAddAdaLnTokW8K<false, false, A16, false, 0, false, true>;
+              kernel<<<period, th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, 0, nullptr, nullptr);
               return;
             }
           static const bool adalnS8 = true;
