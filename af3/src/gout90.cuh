@@ -1996,6 +1996,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   __syncthreads();
   if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
 
+#ifndef LF_GOUT_RECIP
+#define LF_GOUT_RECIP 1
+#endif
   auto tileOf = [&](int t, bool& isEdge, int& ar, int& b0) {
     isEdge = false;
     if constexpr (EDGE) {
@@ -2007,7 +2010,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
         return;
       }
     }
-    ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    if constexpr (LF_GOUT_RECIP != 0) {
+      const uint32_t ut = (uint32_t)t, d = (uint32_t)p.tilesRow;
+      const uint32_t q = ut / d;
+      ar = (int)q; b0 = (int)(ut - q * d) * 64;
+    } else {
+      ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    }
   };
 
   if (wg == 0) {
@@ -2651,6 +2660,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
   __syncthreads();
   if (!p.prePair) { PDL_WAIT(); PDL_TRIGGER(); }
 
+#ifndef LF_GOUT_RECIP
+#define LF_GOUT_RECIP 1
+#endif
   auto tileOf = [&](int t, bool& isEdge, int& ar, int& b0) {
     isEdge = false;
     if constexpr (EDGE) {
@@ -2662,7 +2674,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         return;
       }
     }
-    ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    if constexpr (LF_GOUT_RECIP != 0) {
+      const uint32_t ut = (uint32_t)t, d = (uint32_t)p.tilesRow;
+      const uint32_t q = ut / d;
+      ar = (int)q; b0 = (int)(ut - q * d) * 64;
+    } else {
+      ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+    }
   };
 
   if (wg == 0) {
