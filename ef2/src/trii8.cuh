@@ -25,11 +25,11 @@ template <int C = 256, int WARPS = 4> constexpr size_t smem() { return Sz<C, WAR
 
 // ONE: a launch that writes one plane (a or b null - the blocked triangle's): Wq is that plane's own tiles (packOne: a tile's
 // 16 columns sixteen of ITS channels, column 2c channel 16 j + c and 2c + 1 channel 16 j + 8 + c), half the a/b steps
-template <class PT, class TA, int C = 256, int WARPS = 4, bool ONE = false>
+template <class PT, class TA, int C = 256, int WARPS = 4, bool ONE = false, bool LIVE = false>
 __global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : C <= 384 ? 3 : 2)      // (512: the rows' fragments alone are 128 registers; 320 / 384 at three: -13% / -6% of the kernel, four and 448 at three behind)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
-         half* __restrict__ t2, int n, int np, size_t cs, RectMap rm) {
+         half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C) {
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(CH * R / 8 == NTH, "a 16-byte piece of a and b a thread");
@@ -47,7 +47,9 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
   };
   constexpr int abSteps = ONE ? C / NC : C / CH;
   TA* const one = a ? a : b;
-  const int steps = t2 ? abSteps + C / NC / 2 : abSteps;          // (no t2: the gating linear's steps are not run)
+  const int steps = t2 ? abSteps + C / NC / 2 : (LIVE ? (ONE ? (K >> 4) : (K >> 3)) : abSteps);   // (no t2: the gating linear's steps are not run)
+  // (K % 32 == 0 => K/16, K/8 and abSteps are all even, preserving j & 1 across the jump; K read from cmem keeps 0 spills at C=384/512)
+  auto nextOf = [&](int cur) { const int nxt = cur + 1; return (LIVE && nxt == (ONE ? (K >> 4) : (K >> 3))) ? abSteps : nxt; };
   // step j's two tiles: a/b's projection columns and their gate's, or two of the gating linear's
   auto issue = [&](int j, int st) {
     const int tp = j < abSteps ? j : 2 * abSteps + 2 * (j - abSteps), tq = j < abSteps ? j + abSteps : tp + 1;
@@ -104,12 +106,12 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
     m0[mt] = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f; m1[mt] = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
   }
-  for (int j = 0; j < steps; ++j) {
+  for (int j = 0; j < steps; j = nextOf(j)) {
     const int st = j & 1;
-    const bool gating = j >= abSteps;
     cpWait<0>();
     __syncthreads();
-    if (j + 1 < steps) issue(j + 1, st ^ 1);
+    const int jNext = nextOf(j);
+    if (jNext < steps) issue(jNext, st ^ 1);
     const unsigned char* P = smem + st * STAGE;
     const unsigned char* Q = P + TSM;
     int pI[MT][NC / 8][4] = {}, qI[MT][NC / 8][4] = {};
@@ -142,7 +144,7 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         }
       }
     }
-    if (gating) {
+    if (j >= abSteps) {
       // (triIn256K's: a warp's 16 x 32 tile staged swizzled, 16-byte stores)
       const int c0 = 2 * (j - abSteps) * NC;
       half* Ys = reinterpret_cast<half*>(smem + 2 * STAGE) + warp * 16 * 32;
@@ -246,27 +248,42 @@ inline bool wavesFilled512(size_t pp) {
 }
 template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
-                TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}, const unsigned char* WqOne = nullptr) {
+                TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}, const unsigned char* WqOne = nullptr, int K = C) {
   // WqOne: packOne's tiles of the one plane this launch writes (a or b null); without it such a launch runs both planes' columns
   static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
   const size_t pp = rm.J ? rm.size : (size_t)np * np;
   if (rm.J) cs = rm.size;
+  const int kLive = (K > 0 && K < C && K % 32 == 0) ? K : C;
   auto launch = [&](auto w) {
     constexpr int W = decltype(w)::value;
-    static LF_TLS bool attr = false;
     constexpr int bytes = (int)Sz<C, W>::smem;
-    if (!attr) { smemAttr((triInI8K<PT, TA, C, W>), bytes); attr = true; }
-    triInI8K<PT, TA, C, W><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
-      pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs, rm);
+    if (kLive < C) {
+      static LF_TLS bool attrL = false;
+      if (!attrL) { smemAttr((triInI8K<PT, TA, C, W, false, true>), bytes); attrL = true; }
+      triInI8K<PT, TA, C, W, false, true><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
+        pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs, rm, kLive);
+    } else {
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttr((triInI8K<PT, TA, C, W, false, false>), bytes); attr = true; }
+      triInI8K<PT, TA, C, W, false, false><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
+        pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs, rm, C);
+    }
   };
   // a pair whose 128-row blocks would not fill the card (to ~1.25 an SM: 128 residues on an A100) in 64-row blocks -
   // 0.095 -> 0.086 ms at 128 residues, 0.073 -> 0.063 at 96; from 160 the 128-row form is ahead (0.099 against 0.118)
   if (WqOne && (!a || !b)) {
-    static LF_TLS bool attr1 = false;
     constexpr int bytes = (int)Sz<C, 4>::smem;
-    if (!attr1) { smemAttr((triInI8K<PT, TA, C, 4, true>), bytes); attr1 = true; }
-    triInI8K<PT, TA, C, 4, true><<<(unsigned)((pp + Sz<C, 4>::R - 1) / Sz<C, 4>::R), Sz<C, 4>::NTH, bytes, STREAM>>>(
-      pair, mask, lnScale, lnOffset, WqOne, a, b, t2, n, np, cs, rm);
+    if (kLive < C) {
+      static LF_TLS bool attr1L = false;
+      if (!attr1L) { smemAttr((triInI8K<PT, TA, C, 4, true, true>), bytes); attr1L = true; }
+      triInI8K<PT, TA, C, 4, true, true><<<(unsigned)((pp + Sz<C, 4>::R - 1) / Sz<C, 4>::R), Sz<C, 4>::NTH, bytes, STREAM>>>(
+        pair, mask, lnScale, lnOffset, WqOne, a, b, t2, n, np, cs, rm, kLive);
+    } else {
+      static LF_TLS bool attr1 = false;
+      if (!attr1) { smemAttr((triInI8K<PT, TA, C, 4, true, false>), bytes); attr1 = true; }
+      triInI8K<PT, TA, C, 4, true, false><<<(unsigned)((pp + Sz<C, 4>::R - 1) / Sz<C, 4>::R), Sz<C, 4>::NTH, bytes, STREAM>>>(
+        pair, mask, lnScale, lnOffset, WqOne, a, b, t2, n, np, cs, rm, C);
+    }
     return;
   }
   if ((pp + 127) / 128 * 4 <= (size_t)sms * 5) launch(std::integral_constant<int, 2>{});

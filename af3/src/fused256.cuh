@@ -395,7 +395,7 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
           int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
-          class T2 = half, bool VST = false>
+          class T2 = half, bool VST = false, bool LIVE = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4) ? 2 : 1)
 #else
@@ -403,7 +403,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const T2* __restrict__ t2,
-    float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}) {   // ob: AF2's output bias
+    float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}, int K = C) {   // ob: AF2's output bias
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
   // PADDED pair space, so eight consecutive rows are 16 contiguous, aligned bytes of a channel and the tile
@@ -411,7 +411,10 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   // scoreboard 41% of the kernel's stalls, on those loads); a padding row computes and stores nothing
   constexpr bool VEC = sizeof(TT) == 2 && sizeof(TP) == 2;
   static_assert(!VEC || std::is_same_v<TT, TP>, "the tile takes the product's bytes as they are");
+  static_assert(!LIVE || VEC, "LIVE dead-plane skipping uses VEC (16-bit product)");
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + (VEC ? 8 : 0), KS = C / 16;
+  const int kLim = LIVE ? K : C;
+  const int ksLim = LIVE ? (K >> 4) : KS;
   static_assert(VEC || (R & 31) == 0, "the unpadded tile's XOR swizzle permutes 32-row banks");
   constexpr size_t STAGE = (size_t)C * NC * 2;
   // (VST: nothing staged behind the stages, which then fit the tile's own bytes at 32 columns as well)
@@ -423,7 +426,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   // the centre norm's scale and offset, staged once for VEC (when !VEC, Ps is 32.0 KB at C=128 so two blocks fit a 64 KB T4 SM)
   float* nsc = VEC ? stat + 2 * R : nullptr;                  // [C] scale, [C] offset
   if constexpr (VEC) {
-    for (int c = threadIdx.x; c < C; c += NTH) { nsc[c] = cnScale[c]; nsc[C + c] = cnOffset[c]; }
+    for (int c = threadIdx.x; c < kLim; c += NTH) { nsc[c] = cnScale[c]; nsc[C + c] = cnOffset[c]; }
   }
   auto pIdx = [&](int c, int r) { return c * LDP + (VEC ? r : (r ^ (c & 31))); };
   auto Ws = [&](int s) { return (half*)(smem + s * STAGE); };
@@ -442,11 +445,19 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   };
   auto paddedAt = [&](size_t row) -> size_t { if constexpr (VEC) return row; else return padded(row); };
   if constexpr (VEC) {
+    if constexpr (LIVE) {
+      for (int t0_ = 0; t0_ < kLim * (R / 8); t0_ += NTH) {
+        int t = t0_ + (int)threadIdx.x, c = t / (R / 8), r = (t % (R / 8)) * 8;
+        size_t row = row0 + r;
+        cpAsync16(Ps + c * LDP + r, prod + (size_t)c * stride + (row < plane ? row : 0), row < plane);
+      }
+    } else {
 #pragma unroll
-    for (int t0_ = 0; t0_ < C * (R / 8); t0_ += NTH) {
-      int t = t0_ + (int)threadIdx.x, c = t / (R / 8), r = (t % (R / 8)) * 8;
-      size_t row = row0 + r;
-      cpAsync16(Ps + c * LDP + r, prod + (size_t)c * stride + (row < plane ? row : 0), row < plane);
+      for (int t0_ = 0; t0_ < C * (R / 8); t0_ += NTH) {
+        int t = t0_ + (int)threadIdx.x, c = t / (R / 8), r = (t % (R / 8)) * 8;
+        size_t row = row0 + r;
+        cpAsync16(Ps + c * LDP + r, prod + (size_t)c * stride + (row < plane ? row : 0), row < plane);
+      }
     }
     cpCommit(); cpWait<0>();
   } else {
@@ -477,6 +488,97 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   int ra = warp * 16 + g, rb = ra + 8;
   float ma = 0.f, ia = 0.f, mb = 0.f, ib = 0.f;
   if constexpr (VEC) {
+    if constexpr (LIVE) {
+      // K < C (liveunits.cuh): planes [K, C) are identically zero with cnScale=cnOffset=0.
+      // Preserve the exact 4-bucket STATS8 and rowStats reduction trees (0-ULP identical to LIVE=false)
+      // while streaming Ps directly (zero words[][] array -> zero spills) and skipping dead loads.
+      const int k32Lim = kLim >> 5;
+#if ((defined(LF_EF2_STATS8) && LF_EF2_STATS8) || (!defined(LF_EF2_STATS8) && LF_AF3_STATS8)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+      if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#elif LF_TRIOUT_VST12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+      if constexpr ((C == 128 || C == 256) && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#else
+      if constexpr (false) {
+#endif
+        constexpr int W = 8, G = 32 / W;
+        auto reduce = [&](float (&s)[G]) {
+#pragma unroll
+          for (int d = G / 2; d; d >>= 1)
+#pragma unroll
+            for (int j = 0; j < d; ++j) s[j] += s[j + d];
+          float v = s[0];
+#pragma unroll
+          for (int d = W / 2; d; d >>= 1) v += __shfl_xor_sync(~0u, v, d, W);
+          return v;
+        };
+        const int cBase = lane % W;
+        for (int base = 0; base < R; base += 2 * WARPS * G) {
+          const int r = base + 2 * (warp * G + lane / W);
+          float sum0[G] = {}, sum1[G] = {};
+          for (int k = 0; k < k32Lim; ++k) {
+#pragma unroll
+            for (int j = 0; j < G; ++j) {
+              uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (cBase + W * j + 32 * k) * LDP + r);
+              sum0[j] += (float)reinterpret_cast<const TT*>(&w)[0];
+              sum1[j] += (float)reinterpret_cast<const TT*>(&w)[1];
+            }
+          }
+          const float mean0 = reduce(sum0) / C;
+          const float mean1 = reduce(sum1) / C;
+          float sq0[G] = {}, sq1[G] = {};
+          for (int k = 0; k < k32Lim; ++k) {
+#pragma unroll
+            for (int j = 0; j < G; ++j) {
+              uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (cBase + W * j + 32 * k) * LDP + r);
+              float x0 = (float)reinterpret_cast<const TT*>(&w)[0] - mean0;
+              float x1 = (float)reinterpret_cast<const TT*>(&w)[1] - mean1;
+              sq0[j] = fmaf(x0, x0, sq0[j]);
+              sq1[j] = fmaf(x1, x1, sq1[j]);
+            }
+          }
+          for (int k = k32Lim; k < C / 32; ++k) {
+#pragma unroll
+            for (int j = 0; j < G; ++j) {
+              sq0[j] = fmaf(mean0, mean0, sq0[j]);
+              sq1[j] = fmaf(mean1, mean1, sq1[j]);
+            }
+          }
+          const float var0 = reduce(sq0) / C;
+          const float var1 = reduce(sq1) / C;
+          if (cBase == 0) {
+            stat[r] = mean0; stat[R + r] = rsqrtf(var0 + 1e-5f);
+            stat[r + 1] = mean1; stat[R + r + 1] = rsqrtf(var1 + 1e-5f);
+          }
+        }
+      } else {
+        for (int r = 2 * warp; r < R; r += 2 * WARPS) {
+          float sa = 0.f, sb = 0.f;
+          for (int k = 0; k < k32Lim; ++k) {
+            uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (lane + 32 * k) * LDP + r);
+            sa += (float)reinterpret_cast<const TT*>(&w)[0]; sb += (float)reinterpret_cast<const TT*>(&w)[1];
+          }
+          for (int o = 16; o; o >>= 1) { sa += __shfl_xor_sync(~0u, sa, o); sb += __shfl_xor_sync(~0u, sb, o); }
+          const float m0 = sa / C, m1 = sb / C;
+          float qa = 0.f, qb = 0.f;
+          for (int k = 0; k < k32Lim; ++k) {
+            uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (lane + 32 * k) * LDP + r);
+            float d0 = (float)reinterpret_cast<const TT*>(&w)[0] - m0;
+            float d1 = (float)reinterpret_cast<const TT*>(&w)[1] - m1;
+            qa = fmaf(d0, d0, qa); qb = fmaf(d1, d1, qb);
+          }
+          for (int k = k32Lim; k < C / 32; ++k) {
+            qa = fmaf(m0, m0, qa); qb = fmaf(m1, m1, qb);
+          }
+          for (int o = 16; o; o >>= 1) { qa += __shfl_xor_sync(~0u, qa, o); qb += __shfl_xor_sync(~0u, qb, o); }
+          if (lane == 0) {
+            stat[r] = m0; stat[R + r] = rsqrtf(qa / C + 1e-5f);
+            stat[r + 1] = m1; stat[R + r + 1] = rsqrtf(qb / C + 1e-5f);
+          }
+        }
+      }
+      __syncthreads();
+      ma = stat[ra]; ia = stat[R + ra]; mb = stat[rb]; ib = stat[R + rb];
+    } else {
     // (VST too: its tile is the 16-column form's, and it is the form cf-ef2 launches for a bf16 pair)
 #if ((defined(LF_EF2_STATS8) && LF_EF2_STATS8) || (!defined(LF_EF2_STATS8) && LF_AF3_STATS8)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
     if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
@@ -538,6 +640,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     }
     __syncthreads();
     ma = stat[ra]; ia = stat[R + ra]; mb = stat[rb]; ib = stat[R + rb];
+    }
   } else {
     for (int m = 0; m < 16; ++m) {
       int r = warp * 16 + m;
@@ -568,6 +671,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   uint32_t xa[KS][4];
 #pragma unroll
   for (int ks0 = 0; ks0 < KS; ks0 += 8) {
+    if constexpr (LIVE) { if (ks0 >= ksLim) break; }
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
       if (ks0 + d >= KS) break;           // (a last group short of 8 - 64, 320 and 448 channels: xa and the tile end at KS)
@@ -575,6 +679,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       // (a width that is not a multiple of 128 - Mol-1's 320 and 448 - ends inside a group of eight: past KS is past the
       // fragments and past the channels; compile-time after the unroll, so the 128-multiples' code is unchanged)
       if (ks >= KS) break;
+      if constexpr (LIVE) { if (ks >= ksLim) break; }
       xa[ks][0] = pack2(nrm(ra, ma, ia, k), nrm(ra, ma, ia, k + 1));
       xa[ks][1] = pack2(nrm(rb, mb, ib, k), nrm(rb, mb, ib, k + 1));
       xa[ks][2] = pack2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9));
@@ -588,10 +693,17 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   auto stage = [&](int n, int st, auto&& op) {
     half* w = Ws(st) + sw0;
     const half* s = Woutt + ((size_t)n * C + k0) * NC + c0_;
+    if constexpr (LIVE) {
+      constexpr int kStep = NTH / (NC / 8);    // 64 for NC=16, 32 for NC=32 (exact divisors of K % 64 == 0)
+      const int iters = kLim / kStep;
+      for (int it = 0; it < iters; ++it)
+        op(it, w + it * kStep * NC, s + (size_t)it * kStep * NC);
+    } else {
 #pragma unroll
-    for (int it = 0; it < ITER; ++it) {
-      if ((C * (NC / 8)) % NTH != 0 && it * NTH + (int)threadIdx.x >= C * (NC / 8)) break;
-      op(it, w + it * (NTH / (NC / 8)) * NC, s + (size_t)it * (NTH / (NC / 8)) * NC);
+      for (int it = 0; it < ITER; ++it) {
+        if ((C * (NC / 8)) % NTH != 0 && it * NTH + (int)threadIdx.x >= C * (NC / 8)) break;
+        op(it, w + it * (NTH / (NC / 8)) * NC, s + (size_t)it * (NTH / (NC / 8)) * NC);
+      }
     }
   };
   auto issue = [&](int n, int st) { stage(n, st, [](int, half* d, const half* s) { cpAsync16(d, s, true); }); cpCommit(); };
@@ -630,8 +742,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       ldsm4t(fb[0], w + stageSw<NC>(kl, cl));
 #pragma unroll
       for (int s = 0; s < 2 * KS; ++s) {
+        if constexpr (LIVE) { if (s >= 2 * ksLim) break; }
         const int cur = s & 1, m = 2 * (s & 1);
-        if (s + 1 < 2 * KS) ldsm4t(fb[cur ^ 1], w + stageSw<NC>(((s + 1) >> 1) * 16 + kl, ((s + 1) & 1) * 16 + cl));
+        if (s + 1 < 2 * ksLim) ldsm4t(fb[cur ^ 1], w + stageSw<NC>(((s + 1) >> 1) * 16 + kl, ((s + 1) & 1) * 16 + cl));
         mma16816(acc[m], xa[s >> 1], fb[cur][0], fb[cur][1]);
         mma16816(acc[m + 1], xa[s >> 1], fb[cur][2], fb[cur][3]);
       }
@@ -720,8 +833,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       f0 = fb[0]; f1 = fb[1]; f2 = fb[2]; f3 = fb[3];
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
+        if constexpr (LIVE) { if (ks >= ksLim) break; }
         mma16816(acc[0], xa[ks], f0, f1);
-        if (ks + 1 < KS) {
+        if (ks + 1 < ksLim) {
           ldsm4t(fb, w + stageSw<NC>((ks + 1) * 16 + kl, cl));
           f0 = fb[0]; f1 = fb[1];
         }
@@ -733,8 +847,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       ldsm4t(fb[0], w + stageSw<NC>(kl, cl));
 #pragma unroll
       for (int s = 0; s < STEPS; ++s) {
+        if constexpr (LIVE) { if (s >= ksLim * N2) break; }
         const int cur = s & 1, ks = s / N2, n2 = s % N2;
-        if (s + 1 < STEPS) {
+        if (s + 1 < ksLim * N2) {
           const int nks = (s + 1) / N2, nn2 = (s + 1) % N2;
           ldsm4t(fb[cur ^ 1], w + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl));
         }
@@ -1383,14 +1498,16 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   if constexpr ((C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !ob && Wout && toutw90::run<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, K)) return;
   // (K: the planes contracted, the rest idle - liveunits.cuh. The forms below read all C)
-  if constexpr (std::is_same_v<TP, __nv_bfloat16>) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), (size_t)Lp * Lp, K, C);
+  // (LIVE forms below skip planes [K, C) without zeroPlanes; non-LIVE fallback paths still zero them)
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
+  const bool useLive = std::is_same_v<TP, __nv_bfloat16> && C >= 256 && K < C && K > 0 && (K % 64 == 0);
   // (and at 512 channels - IntelliFold-2 - two blocks an SM: 1.21x of the f16 form at 256 tokens, 1.33x at 512, 1.40x at 1,024)
   // (and at 384 - OpenDDE - and Mol-1's 320 and 448)
   if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16>)
-    if (tc && !rm.T && (!rm.J || !rm.stride || rm.stride == rm.size) && !wtIn && !ob && to8::run<T2, C>(prod, sc, of, Wout, t2, pair, L, Lp, rm)) return;
+    if (tc && !rm.T && (!rm.J || !rm.stride || rm.stride == rm.size) && !wtIn && !ob && (K == C || useLive) &&
+        to8::run<T2, C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
   constexpr int R = 16 * WARPS;
 #if LF_TRIOUT_VST12 && !LF_REG_STAGES
   if constexpr ((C == 128 || C == 256 || C == 320 || C == 384 || C == 448) &&
@@ -1398,8 +1515,26 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
     if (PAIR16 && !ob && !wtIn && Wout && (ccOf() == 120 || ccOf() == 121)) {
       constexpr int MB12 = C == 128 ? 4 : C <= 320 ? 2 : 1;
-      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true>;
       constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
+      if constexpr (C >= 256) {
+        if (useLive) {
+          constexpr auto kernL = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, true>;
+          static LF_TLS const int ptxL = [] {
+            cudaFuncAttributes a{};
+            CK(cudaFuncGetAttributes(&a, kernL));
+            if (a.ptxVersion >= 80) smemAttrNamed(kernL, bytes, "triangleOutK<VST,LIVE>");
+            return a.ptxVersion;
+          }();
+          if (ptxL >= 80) {
+            kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+            return;
+          }
+        }
+      }
+      if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, false>;
       static LF_TLS const int ptx = [] {
         cudaFuncAttributes a{};
         CK(cudaFuncGetAttributes(&a, kern));
@@ -1407,9 +1542,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         return a.ptxVersion;
       }();
       if (ptx >= 80) {
-        const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm);
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
         return;
       }
     }
@@ -1420,8 +1554,27 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
     if (PAIR16 && !ob && !wtIn && Wout && ccOf() == 80) {
       constexpr int MB_VST = (C <= 128) ? 4 : (C == 256) ? 3 : 2;
-      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_VST, half, true>;
       constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
+      if constexpr (C >= 256) {
+        if (useLive) {
+          constexpr auto kernL = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_VST, half, true, true>;
+          static LF_TLS int ptxL = 0;
+          if (!ptxL) {
+            cudaFuncAttributes a{};
+            CK(cudaFuncGetAttributes(&a, kernL));
+            ptxL = a.ptxVersion;
+            if (ptxL >= 80 && fitsSmem(bytes)) smemAttrNamed(kernL, bytes, "triangleOutK<VST,LIVE>");
+          }
+          if (ptxL >= 80 && fitsSmem(bytes)) {
+            kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+            return;
+          }
+        }
+      }
+      if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_VST, half, true, false>;
       static LF_TLS int ptx = 0;
       if (!ptx) {
         cudaFuncAttributes a{};
@@ -1430,9 +1583,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         if (ptx >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
       }
       if (ptx >= 80 && fitsSmem(bytes)) {
-        const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm);
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
         return;
       }
     }
@@ -1442,6 +1594,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);
   if constexpr (C <= 128) {
     if (ob) {
+      if constexpr (std::is_same_v<TP, __nv_bfloat16>)
+        toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
       // AF2's output bias - and its f32 product kept f32 in the tile, as AF2's own kernels keep it (the bf16 tile
       // read the triangle's update 2e-3 off theirs; a float tile at 128 channels is ~34 KB, inside a T4)
       if constexpr (sizeof(TP) == 4 && !std::is_same_v<T2, half>) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 product\n"); lfExit(1); }
@@ -1475,6 +1629,24 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C == 64 && WARPS == 4) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
     const half* wtG = NCO == 16 ? wt : triangleOutTiles(Wout, C, NCO);
     size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
+#if !LF_REG_STAGES
+    if constexpr (C >= 256 && WARPS == 4 && std::is_same_v<TP, __nv_bfloat16>) {
+      if (useLive) {
+        if (PAIR16) {
+          static LF_TLS bool attrL16 = false;
+          if (!attrL16) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true>), (int)smem); attrL16 = true; }
+          triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm, K);
+        } else {
+          static LF_TLS bool attrL32 = false;
+          if (!attrL32) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true>), (int)smem); attrL32 = true; }
+          triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm, K);
+        }
+        return;
+      }
+    }
+#endif
+    if constexpr (std::is_same_v<TP, __nv_bfloat16>)
+      toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, TP, false, PT, MB, T2>), (int)smem); attr = true; }

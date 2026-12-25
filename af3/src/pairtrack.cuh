@@ -1032,20 +1032,21 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
                               bool divideByLength) {
   using B16 = __nv_bfloat16; using TQ = __nv_fp8_e4m3;
   const int np = (n + 15) / 16 * 16; const size_t cs = (size_t)np * np;
+  const int K = live::planes(pre, C);
   const float alpha = divideByLength ? 1.f / n : 1.f;
   const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
-  TQ* b = scratch<TQ>("trib.bq", cs * C);
+  TQ* b = scratch<TQ>("trib.bq", cs * K);
   int width = (int)std::max<size_t>(16, std::min<size_t>(np, (CHUNK / C) / np / 16 * 16));
   {
-    const size_t perRow = (size_t)np * C * (sizeof(TQ) + 4);   // a, the product, t2
+    const size_t perRow = (size_t)np * ((size_t)K * (sizeof(TQ) + 2) + (size_t)C * 2);   // a, the product (K planes), t2 (C)
     width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 16), false) / 16 * 16));
   }
-  TQ* a = scratch<TQ>("trib.aq", (size_t)width * np * C);
-  B16* prod = scratch<B16>("trib.pbf", (size_t)width * np * C);
+  TQ* a = scratch<TQ>("trib.aq", (size_t)width * np * K);
+  B16* prod = scratch<B16>("trib.pbf", (size_t)width * np * K);
   half* t2 = scratch<half>("trib.t2", (size_t)width * np * C);
   const float* lnS = W(pre + ".leftNormInputScale"); const float* lnO = W(pre + ".leftNormInputOffset");
   auto gemm = [&](int m, int nn, const TQ* A, int lda, long long sA, const TQ* B, long long sB, int ldc, long long sC) {
-    fp8GemmTN(m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, C);
+    fp8GemmTN(m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, K);
   };
   wideWidth(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
@@ -1059,7 +1060,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
           kern<<<(unsigned)((rows + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
             pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm);
         };
-        RectMap whole; whole.T = !outgoing;
+        RectMap whole; whole.T = !outgoing; if (K < C) whole.ab1 = K / 8;
         in(whole, cs, nullptr, b, nullptr);
         int lo, hi; mg::myShare(pair, np, 16, lo, hi);       // (multi-GPU: this rank's blocks)
         for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
@@ -1067,18 +1068,18 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
           const size_t rs = (size_t)w * np;
           if (outgoing) {
             // p[i][j] (i in the block) = sum_k a[i][k] b[j][k]
-            RectMap rm{k0, np, 0, rs};
+            RectMap rm{k0, np, 0, rs}; if (K < C) rm.ab1 = K / 8;
             in(rm, rs, a, nullptr, t2);
             gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
             triangleOutRun<CC, WO, B16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                        Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm);
+                                        Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
           } else {
             // p[i][j] (j in the block) = sum_k a[k][j] b[k][i] = sum_k a'[j][k] b'[i][k], a' z^T's rows j (z's columns)
-            RectMap rin{k0, np, 0, rs}; rin.T = true;
+            RectMap rin{k0, np, 0, rs}; rin.T = true; if (K < C) rin.ab1 = K / 8;
             in(rin, rs, a, nullptr, t2);
             gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
             triangleOutRun<CC, WO, B16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                        Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, RectMap{0, w, k0, rs});
+                                        Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
           }
         }
       );
@@ -1092,16 +1093,17 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   if (fp8Tensor()) { triangleBlockedTN(pair, mask, n, C, pre, outgoing, divideByLength); return; }
   using B16 = __nv_bfloat16;
   const size_t cs = (size_t)np * np;
+  const int K = live::planes(pre, C);
   const float alpha = divideByLength ? 1.f / n : 1.f;
   const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
-  B16* b = scratch<B16>("trib.bbf", cs * C);
+  B16* b = scratch<B16>("trib.bbf", cs * K);
   // as wide a block as fits beside b (a, its gating rows and the product, 6 bytes a channel a pair; up to 1024 rows):
   // every block re-reads the whole of b. (Beside b, a 64th of the card kept - b is made and nothing else is asked for
   // before the blocks' buffers are given back: with a 16th kept, 8,300 tokens on 40 GB ran 100-row blocks, the GEMMs on
   // cuBLAS's small tiles, 238.7 s of them a pass against 60.5 at 7,800)
   int width = (int)std::max<size_t>(8, std::min<size_t>(np, (CHUNK / C) / np / 8 * 8));
   {
-    const size_t perRow = (size_t)np * C * 6;
+    const size_t perRow = (size_t)np * (2 * (size_t)C + 4 * (size_t)K);
     width = (int)std::max<size_t>(width, std::min<size_t>(np, leverRows("tri.blockRows", perRow, 1024, spareKept(cardBytes(), 64), false) / 8 * 8));
   }
   // ...and narrower where the card refuses that: the free memory counts the pool's idle pages, and pages idle among a
@@ -1110,8 +1112,8 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   B16 *a, *prod; half* t2;
   for (;; width = std::max(8, width / 2 / 8 * 8)) {
     const bool last = width == 8;
-    a = scratch<B16>("trib.abf", (size_t)width * np * C, last);
-    prod = a ? scratch<B16>("trib.pbf", (size_t)width * np * C, last) : nullptr;
+    a = scratch<B16>("trib.abf", (size_t)width * np * K, last);
+    prod = a ? scratch<B16>("trib.pbf", (size_t)width * np * K, last) : nullptr;
     t2 = prod ? scratch<half>("trib.t2", (size_t)width * np * C, last) : nullptr;
     if (t2) break;
     releaseScratch({ "trib.abf", "trib.pbf", "trib.t2" });
@@ -1129,16 +1131,18 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
           kern<<<(unsigned)((rows + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
             pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm);
         };
-        in(RectMap{}, cs, nullptr, b, nullptr);
+        RectMap rmWhole{}; if (K < C) rmWhole.ab1 = K / 8;
+        in(rmWhole, cs, nullptr, b, nullptr);
         int lo, hi; mg::myShare(pair, np, 8, lo, hi);        // (multi-GPU: this rank's blocks)
         for (int k0 = lo; k0 < std::min(hi, n); k0 += width) {
           int w = std::min(width, hi - k0);
           RectMap rm = outgoing ? RectMap{k0, np, 0, (size_t)w * np} : RectMap{0, w, k0, (size_t)np * w};
-          in(rm, rm.size, a, nullptr, t2);
-          if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, alpha, b, np, cs, a, np, rm.size, prod, np, rm.size, C);
-          else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, np, np, alpha, a, w, rm.size, b, np, cs, prod, w, rm.size, C);
+          RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
+          in(rmIn, rm.size, a, nullptr, t2);
+          if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, alpha, b, np, cs, a, np, rm.size, prod, np, rm.size, K);
+          else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, np, np, alpha, a, w, rm.size, b, np, cs, prod, w, rm.size, K);
           triangleOutRun<CC, WO, B16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm);
+                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
         }
       );
     });
@@ -1559,9 +1563,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
+          const int K = live::planes(pre, C);
           if (!tcIn && !tcWide && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+            RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
               WITH_PAIR_T(
@@ -1569,11 +1575,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 constexpr auto kern = triIn256For<CC, WI, F8, PT>();
                 if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
                 kern<<<(unsigned)((cs8 + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rm));
+                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rmIn));
             });
           }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
-          const int K = live::planes(pre, C);
           if (outgoing) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
           if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
@@ -1619,6 +1624,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
+          const int K = live::planes(pre, C);
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
@@ -1627,7 +1633,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (C == CC && PAIR16 && int8Asked() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
-            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
             i8In = true;
           }
           if (i8In) {} else
@@ -1637,20 +1643,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
-              tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+              tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
             } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
+              RectMap rmIn{}; if (K < C) rmIn.ab1 = K / 8;
               WITH_PAIR_T(
                 static LF_TLS bool attr = false;
                 constexpr auto kern = triIn256For<CC, WI, __nv_bfloat16, PT>();
                 if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
                 kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, RectMap{}));
+                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, rmIn));
             });
           }
-          const int K = live::planes(pre, C);
           triContractBf16(outgoing, np, cs, K, alpha, ab, bb, pb);
           triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                 Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
