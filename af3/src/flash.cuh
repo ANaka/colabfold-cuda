@@ -2832,6 +2832,8 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
       (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
       (((uintptr_t)bias | (uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)K8 | (uintptr_t)Vt8) & 15))
     return false;
+  // (an RTX 4500 Ada, 60 SMs, 800 tokens: flash8 with four warps of one tile is 5.5% ahead of this kernel, the trunk -1.5%, QWEN3)
+  if (ccOf() == 89 && gemm16Sms() <= 70 && n < 1024) return false;
   constexpr int W12 = 2, MT12 = 2, RR12 = 4, BQ12 = 16 * MT12 * W12;
   constexpr int B12 = 2 * (BQ12 * 64 * 2 + 2 * RR12 * 64 * 32);        // 48 KB -> 2 blk/SM (16 warps/SM)
   static LF_TLS int ptx12 = -1;
