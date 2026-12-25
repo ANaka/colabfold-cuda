@@ -1478,7 +1478,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   pack16 |= sms == 132 && 4 * edgeWaves <= 3 * fullWaves;
 #endif
   if (edgeOutOn && !dst && !output && pack16 && L > 192 && rem > 0 && rem <= 16 &&
-      Lp == (L / BJ) * BJ + 16 && edgeWaves < fullWaves) {
+      Lp >= (L / BJ) * BJ + 16 && edgeWaves < fullWaves) {
     GEdgeParams e = edgeParams();
     static bool attr16 = false;
     if (!attr16) { smemAttrNamed((triOutG90K<0, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<bf16,edge>"); attr16 = true; }
