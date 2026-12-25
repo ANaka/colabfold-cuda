@@ -1004,6 +1004,9 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
   static LF_TLS int major = ccMajor();
   return major >= 8;
 }
+#if defined(LF_AF3_MAIN_TU)
+#include "triinh16host.cuh"
+#endif
 
 #include "tricontract.cuh"
 #if LF_TRICONTRACT_H16_SM12
@@ -1936,6 +1939,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (h16sc) {
               half* ah = reinterpret_cast<half*>(ab);
               half* bh = reinterpret_cast<half*>(bb);
+#if LF_TRIIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
+              if (triinh16::runImpl<half>(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), h16sc,
+                                          ah, bh, t2, n, np, cs, K, h16ovf)) {
+                th16::run(outgoing, np, cs, K, alpha, ah, bh, pb, h16sc, C, h16ovf);
+                triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
+                return;
+              }
+#endif
               const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
               constexpr size_t smIn = wideTriInSmemW(128, TRIIN_TWO_TILES);
               const unsigned nbIn = (unsigned)((cs + triInRowsOf(TRIIN_TWO_TILES) - 1) / triInRowsOf(TRIIN_TWO_TILES));
@@ -1987,6 +2000,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
             } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
+#if LF_TRIIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
+            if (!(CC == 128 && C == 128 && HW == C && n <= 640 &&
+                  triinh16::runImpl<__nv_bfloat16>(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                   Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), nullptr,
+                                                   ab, bb, t2, n, np, cs, K, nullptr)))
+#endif
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
               RectMap rmIn{}; if (K < C) rmIn.ab1 = K / 8;
