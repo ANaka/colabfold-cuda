@@ -193,7 +193,7 @@ if ! PATH="$SB3/bin:/usr/bin:/bin" timeout 10 bash "$SB3/build.sh" --archs=90a a
   exit 1
 fi
 
-# 4. --incremental: per-object stamps must rebuild exactly the units an edit reaches, and nothing else.
+# 10. --incremental: per-object stamps must rebuild exactly the units an edit reaches, and nothing else.
 #    The stub nvcc honours -MD, so the dependency list under test is the compiler's own, not a guess.
 SB4="$TMP/sb4"
 make_sandbox "$SB4"
@@ -209,38 +209,49 @@ touch "$SB4/af3/src/a.h" \
 cp "$SB1/bin/g++" "$SB4/bin/g++"
 cat > "$SB4/bin/nvcc" <<'EOF'
 #!/usr/bin/env bash
+set -eu
 if [ "${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
 echo "NVCC_ARGS: $*" >> "$(dirname "$0")/nvcc.log"
-out=""; src=""; mf=""; a=("$@"); i=0
-while [ $i -lt ${#a[@]} ]; do
-  case "${a[$i]}" in
-    -o)  i=$((i+1)); out="${a[$i]}" ;;
-    -c)  i=$((i+1)); src="${a[$i]}" ;;
-    -MF) i=$((i+1)); mf="${a[$i]}" ;;
+out="" src="" mf="" mt="" dep="" link="" hdr="" has_b=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -DB=2) has_b=1 ;;
+    -o) out="$2"; shift ;;
+    -c) src="$2"; shift ;;
+    -M) dep=1; src="$2"; shift ;;
+    -MF) mf="$2"; shift ;;
+    -MT) mt="$2"; shift ;;
+    *cf-af3.tu_one.o) link="$1" ;;
   esac
-  i=$((i+1))
+  shift
 done
-# a compile the test asked to fail: no object, no depfile, nonzero status - as an interrupted one looks
-if [ -n "${NVCC_STUB_FAIL:-}" ] && [ "$(basename "${src:-}")" = "$NVCC_STUB_FAIL" ]; then
-  # a real compiler that fails partway has usually already created its -o file
-  [ -n "$out" ] && printf 'partial\n' > "$out"
-  echo "simulated compile failure" >&2; exit 1
+if [ -n "$link" ]; then cat "$link" > "$out"; chmod +x "$out"; exit 0; fi
+if [ -z "$dep" ] && [ "${src##*/}" = "${NVCC_STUB_FAIL:-none}" ]; then
+  printf 'partial\n' > "$out"; exit 1
 fi
-if [ -n "$mf" ] && [ -n "$src" ]; then
-  { printf '%s : %s' "$out" "$src"
+if grep -q '^#include <overlay.cuh>' "$src"; then
+  hdr="${CPATH%%:*}/overlay.cuh"
+  [ -f "$hdr" ] || hdr="${CPATH#*:}/overlay.cuh"
+fi
+if [ -n "$dep" ] && [ "${src##*/}" = "${STUB_PROBE_FAIL:-none}" ]; then exit 1; fi
+if [ -n "$mf" ] && { [ -n "$dep" ] || [ "${src##*/}" != "${STUB_NO_MD:-none}" ]; }; then
+  { printf '%s : %s' "${mt:-$out}" "$src"
     d="$(dirname "$src")"
     sed -n 's/^#include "\([^"]*\)".*/\1/p' "$src" | while IFS= read -r h; do
       [ -f "$d/$h" ] && printf ' \\\n  %s' "$d/$h"
     done
+    if [ -n "$hdr" ]; then printf ' \\\n  %s' "$hdr"; fi
     printf '\n'
   } > "$mf"
 fi
-[ -n "$out" ] && { printf 'obj %s\n' "$src" > "$out"; chmod +x "$out"; }
-exit 0
+if [ -z "$dep" ]; then
+  if [ -n "$has_b" ]; then echo has-b > "$out"
+  elif [ -n "$hdr" ]; then cat "$hdr" > "$out"; else printf 'obj %s\n' "$src" > "$out"; fi
+fi
 EOF
 chmod +x "$SB4/bin/nvcc"
 
-run4() { : > "$SB4/bin/nvcc.log"; PATH="$SB4/bin:/usr/bin:/bin" bash "$SB4/build.sh" "$@" af3 >/dev/null 2>&1; }
+run4() { : > "$SB4/bin/nvcc.log"; PATH="$SB4/bin:/usr/bin:/bin" bash "$SB4/build.sh" --archs=80 "$@" af3 >/dev/null 2>&1; }
 ncomp() { grep -oE -- "-c [^ ]*$1 " "$SB4/bin/nvcc.log" | wc -l | tr -d ' '; }
 want4() { # want4 <label> <af3.cu> <tu_one.cu> <tu_two.cu>
   local got="$(ncomp af3.cu)/$(ncomp tu_one.cu)/$(ncomp tu_two.cu)"
@@ -267,16 +278,15 @@ want4 "edit to a header every unit includes" 1 1 1
 run4 --incremental --define=LF_X=1      || { echo "FAIL: incremental build with a define failed" >&2; exit 1; }
 want4 "a --define the sources did not change" 1 1 1
 
-# a header ADDED beside the sources can shadow one reached through -I while every recorded dependency
-# still hashes the same, so the directory listing is part of the stamp and this must rebuild (WARP's case)
+# An unrelated file is absent from the compiler's dependency list.
 printf '// new neighbour\n' > "$SB4/af3/src/zz_new.cuh"
-run4 --incremental --define=LF_X=1      || { echo "FAIL: incremental build after adding a header failed" >&2; exit 1; }
-want4 "a header added beside the sources" 1 1 1
+run4 --incremental --define=LF_X=1
+want4 "an unused header added beside the sources" 0 0 0
 
 # an interrupted or failed compile must leave no stamp that would validate its half-written object
 printf '// shared, edited twice\n' > "$SB4/af3/src/shared.cuh"
 : > "$SB4/bin/nvcc.log"
-if NVCC_STUB_FAIL=tu_two.cu PATH="$SB4/bin:/usr/bin:/bin" bash "$SB4/build.sh" --incremental af3 >/dev/null 2>&1; then
+if NVCC_STUB_FAIL=tu_two.cu PATH="$SB4/bin:/usr/bin:/bin" bash "$SB4/build.sh" --archs=80 --incremental af3 >/dev/null 2>&1; then
   echo "FAIL: a failed compile did not fail the build" >&2; exit 1
 fi
 [ -f "$SB4/cf-af3.tu_two.o.stamp" ] && { echo "FAIL: a failed compile left a stamp behind" >&2; exit 1; }
@@ -284,13 +294,71 @@ fi
 run4 --incremental                      || { echo "FAIL: rebuild after a failed compile failed" >&2; exit 1; }
 want4 "retry after one unit failed" 0 0 1
 
-# and the default is unchanged: a clean build every time, objects removed once they are linked
-rm -f "$SB4"/cf-af3*.o "$SB4"/cf-af3*.o.d "$SB4"/cf-af3*.o.stamp "$SB4/cf-af3" "$SB4/cf-af3.arch"
+# and the default is unchanged: clean object builds, objects removed once they are linked
+STUB_PROBE_FAIL=tu_two.cu run4 --incremental
+want4 "failed dependency probe" 0 0 1
+STUB_PROBE_FAIL=tu_two.cu STUB_NO_MD=tu_two.cu run4 --incremental
+want4 "compiler omitted its dependency file" 0 0 1
+[ ! -e "$SB4/cf-af3.tu_two.o.stamp" ] || { echo "FAIL: stamp without dependencies" >&2; exit 1; }
+run4 --incremental
+want4 "retry after missing dependency file" 0 0 1
+
+# Switch modes with a ready executable and all stamps still present.
 run4                                    || { echo "FAIL: default build failed" >&2; exit 1; }
 want4 "default build" 1 1 1
+for f in "$SB4"/cf-af3*.o.stamp; do
+  [ ! -e "$f" ] || { echo "FAIL: default build left $f" >&2; exit 1; }
+done
 [ -f "$SB4/cf-af3.o" ] && { echo "FAIL: the default build kept its objects" >&2; exit 1; }
 printf '// shared, edited three times\n' > "$SB4/af3/src/shared.cuh"
 run4                                    || { echo "FAIL: default rebuild failed" >&2; exit 1; }
 want4 "default rebuild after an edit" 1 1 1
+
+if grep -Eq ' -M(D)? ' "$SB4/bin/nvcc.log"; then echo "FAIL: default dependency pass" >&2; exit 1; fi
+run4
+[ ! -s "$SB4/bin/nvcc.log" ] || { echo "FAIL: unchanged default build ran nvcc" >&2; exit 1; }
+
+# 11. A new header earlier on CPATH changes just one object even with a ready binary.
+(
+  mkdir "$TMP/first" "$TMP/second"
+  cp "$SB4/af3/src/tu_one.cu" "$TMP/unshadowed.cu"
+  export CPATH="$TMP/first:$TMP/second"
+  printf '#include <overlay.cuh>\n' >> "$SB4/af3/src/tu_one.cu"
+  printf 'second\n' > "$TMP/second/overlay.cuh"
+  run4 --incremental
+  want4 "external include" 1 1 1
+  [ -x "$SB4/cf-af3" ] && [ -s "$SB4/cf-af3.arch" ] && grep -qx second "$SB4/cf-af3" ||
+    { echo "FAIL: expected a stamped executable using second" >&2; exit 1; }
+  # Keep the executable, its .arch, the source, CPATH and every prior dependency intact.
+  printf 'first\n' > "$TMP/first/overlay.cuh"
+  run4 --incremental
+  want4 "earlier CPATH header appeared" 0 1 0
+  grep -qx first "$SB4/cf-af3" || { echo "FAIL: stale executable after CPATH shadow" >&2; exit 1; }
+  run4 --incremental
+  want4 "unchanged CPATH overlay" 0 0 0
+  printf 'other\n' > "$TMP/first/overlay.cuh"
+  run4 --incremental
+  want4 "same-size external header edit" 0 1 0
+  grep -qx other "$SB4/cf-af3" || { echo "FAIL: stale external literal" >&2; exit 1; }
+  rm "$TMP/first/overlay.cuh"
+  if NVCC_STUB_FAIL=tu_one.cu run4 --incremental; then
+    echo "FAIL: shadow removal hid a failed recompilation" >&2; exit 1
+  fi
+  grep -qx other "$SB4/cf-af3" || { echo "FAIL: replaced executable on failed build" >&2; exit 1; }
+  run4 --incremental
+  want4 "retry after shadow removal" 0 1 0
+  grep -qx second "$SB4/cf-af3" || { echo "FAIL: stale executable after retry" >&2; exit 1; }
+  mv "$TMP/unshadowed.cu" "$SB4/af3/src/tu_one.cu"
+)
+
+# 12. Joined command strings collide across different --define boundaries.
+for mode in --incremental ""; do
+  run4 ${mode:+"$mode"} '--define=A=1 -DB=2'
+  want4 "one definition" 1 1 1
+  if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: B present after one definition" >&2; exit 1; fi
+  run4 ${mode:+"$mode"} --define=A=1 --define=B=2
+  want4 "two definitions" 1 1 1
+  grep -qx has-b "$SB4/cf-af3" || { echo "FAIL: stale output after changing arguments" >&2; exit 1; }
+done
 
 echo "PASS test_build_sh"

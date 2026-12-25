@@ -19,7 +19,9 @@
 #   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
-# No environment variable is read: every setting is one of these flags.
+# --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
+# Keep the toolchain and build environment fixed. Use a fresh build after changing system headers,
+# conditional header availability or compilers. Do not edit sources or run two builds concurrently.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
@@ -189,81 +191,71 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
 
 
-# --- per-object stamps, opt-in with --incremental ------------------------------------------------
-# The stamp above is one hash of every source in the tree, so touching any header recompiles all ~23
-# units even though almost none of them include it. Measured here: a three-line edit to
-# af3/src/pairtrack.cuh costs 1,753 s, of which flash90_4x4_tu.cu is ~20 minutes and depends on none
-# of it. With --incremental each object instead carries its own stamp, built from:
-#
-#   * the exact compile command, so two --define variants in one tree never share an object;
-#   * the compiler's own identity, so a toolkit change rebuilds;
-#   * build.sh itself, so changing these rules rebuilds;
-#   * the content of every file the COMPILER says it read (nvcc -MD), not what a grep guessed -
-#     this is what catches headers reached through -I, which the quoted-include walk above misses
-#     (cpp/relax/pipeline.h and lbfgs/lbfgs.cpp via -Icpp/relax);
-#   * and a listing of each directory those files live in, because ADDING a nearer header changes
-#     which file is resolved while every previously recorded dependency still hashes identically.
-#
-# A missing or unreadable depfile means rebuild. The object is written under a temporary name and
-# renamed before its stamp is written, and the old stamp is removed first, so a compile that is
-# interrupted or fails can never leave a stamp that validates a partial object.
-# The outer per-binary stamp is unchanged and still decides whether the executable is relinked.
-nvcc_id="$("$nvcc_bin" --version 2>/dev/null | tr '\n' ' ')"
-self_id="$(sha256sum "$0" 2>/dev/null | cut -c1-32)"
+# Opt-in developer builds keep objects. The list of dependencies is an output of
+# the current compiler, not a cache. In particular, adding a header earlier on
+# CPATH can change the result while every file in the old list still matches.
+if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
+  nvcc_id="$("$nvcc_bin" --version)" && self_id="$(sha256sum -- "$0")" || { wait; exit 1; }
+fi
 
-objdeps() {                       # the files nvcc recorded, one a line
-  local dep="$1"
-  [ -r "$dep" ] || return 1
-  # real nvcc writes "<target> : <dep> \" - with a space before the colon, so the target is its own
-  # token and does NOT end in ':'. Drop everything up to the first colon instead of filtering tokens,
-  # or the target ("<obj>.building", already renamed away by stamp time) is taken for a dependency and
-  # every stamp fails the existence check.
-  tr '\\\n' '  ' < "$dep" | sed -e 's|^[^:]*:||' | tr -s ' ' '\n' | sed -e '/^$/d' | sort -u
-}
-
-objstamp() {                      # objstamp <obj> <command string>  ->  stamp on stdout, or fail
-  local obj="$1" cmd="$2" f d
-  local -a deps
-  mapfile -t deps < <(objdeps "$obj.d") || return 1
-  [ ${#deps[@]} -gt 0 ] || return 1
-  for f in "${deps[@]}"; do [ -f "$f" ] || return 1; done
+objstamp() {
+  local obj="$1" src="$2" dep="$3" text f found=""
+  shift 3
+  [ -s "$dep" ] && [ -s "$obj" ] || return 1
+  # nvcc writes "target : src ...", including a space before the colon.
+  # Fall back to compiling on an unknown format (including escaped paths).
+  text="$(cat "$dep")" || return 1
+  text=${text//$'\\\n'/ }
+  [[ "$text" =~ ^qb-unit[[:space:]]*: && "$text" != *$'\n'* && "$text" != *\\* ]] || return 1
+  local -a files
+  read -r -a files <<< "${text#*:}" || return 1
+  for f in "${files[@]}"; do
+    [ -f "$f" ] || return 1
+    [ "$src" -ef "$f" ] && found=1
+  done
+  [ -n "$found" ] || return 1
   {
-    printf 'CMD %s\nCC %s\nSELF %s\n' "$cmd" "$nvcc_id" "$self_id"
-    for f in "${deps[@]}"; do printf '%s %s\n' "$(sha256sum "$f" | cut -d" " -f1)" "$f"; done
-    printf '%s\n' "${deps[@]}" | sed 's|/[^/]*$||' | sort -u | while IFS= read -r d; do
-      [ -d "$d" ] || continue
-      printf 'DIR %s %s\n' "$d" "$(ls -1a "$d" | sort | sha256sum | cut -d" " -f1)"
-    done
-  } | sha256sum | cut -c1-32
+    printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "$src" "$@" &&
+    sha256sum -- "$obj" "${files[@]}"
+  } | sha256sum | cut -d' ' -f1
 }
 
-# compile_obj <object> <source> <argv...>   - honours --incremental, always leaves a sound object
 compile_obj() {
-  local obj="$1" src="$2"; shift 2
-  local cmd="$*"
-  if [ -n "$incremental" ] && [ -f "$obj" ]; then
-    local have want
-    have="$(cat "$obj.stamp" 2>/dev/null || true)"
-    want="$(objstamp "$obj" "$cmd" 2>/dev/null || true)"
-    if [ -n "$want" ] && [ "$have" = "$want" ]; then
-      echo "up to date: $obj" >> "$log"; return 0
-    fi
+  local obj="$1" src="$2" dep="$1.d.building" sig
+  shift 2
+  if [ -z "$incremental" ]; then
+    # Never validate a default build's output with an old incremental stamp.
+    rm -f "$obj.stamp" && "$@" -c "$src" -o "$obj"
+    return
   fi
-  rm -f "$obj.stamp"
-  "$@" -MD -MF "$obj.d.building" -c "$src" -o "$obj.building" >> "$log" 2>&1 \
-    || { rm -f "$obj.building" "$obj.d.building"; return 1; }
-  # A compiler that ignores -MD leaves no depfile; that is not a failure, it only means this object
-  # can never be reused - so drop any older depfile rather than let it validate the new object.
-  mv -f "$obj.d.building" "$obj.d" 2>/dev/null || rm -f "$obj.d"
+  rm -f "$dep" "$obj.building" "$obj.stamp.building" || return 1
+  if [ -s "$obj.stamp" ] && [ -s "$obj" ] &&
+     "$@" -M "$src" -MT qb-unit -MF "$dep" &&
+     sig="$(objstamp "$obj" "$src" "$dep" "$@")" && [ "$sig" = "$(cat "$obj.stamp")" ]; then
+    rm -f "$dep" || return 1
+    echo "up to date: $obj"
+    return 0
+  fi
+  rm -f "$obj.stamp" "$dep" || return 1
+  if ! "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building"; then
+    rm -f "$obj.building" "$dep"
+    return 1
+  fi
   mv -f "$obj.building" "$obj" || return 1
-  if [ -n "$incremental" ] && objstamp "$obj" "$cmd" > "$obj.stamp.building" 2>/dev/null; then
-    mv -f "$obj.stamp.building" "$obj.stamp"
+  if sig="$(objstamp "$obj" "$src" "$dep" "$@")"; then
+    printf '%s\n' "$sig" > "$obj.stamp.building" && mv -f "$obj.stamp.building" "$obj.stamp" || return 1
   else
-    rm -f "$obj.stamp.building"
+    echo "Not caching $obj (no usable dependencies)"
   fi
-  return 0
+  rm -f "$dep"
 }
 
+
+# Preserve argument boundaries. One quoted definition can contain spaces and -D.
+define_key=""
+if [ ${#defines[@]} -gt 0 ]; then
+  define_key="$(printf '%s\0' "${defines[@]}" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
+fi
 building=(); ready=()
 for port in "${ports[@]}"; do
   case "$port" in featurise) continue ;; af3|af2) fast=--use_fast_math ;; plm|ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
@@ -300,9 +292,12 @@ for port in "${ports[@]}"; do
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp split$nvccsplit $rpath_dir ${cupti[*]+${cupti[*]}} $define_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
-  if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
+  # A header found via -I or CPATH can change outside the quoted-include walk above.
+  # An incremental binary must not satisfy a subsequent ordinary build's ready check.
+  [ -z "$incremental" ] || stamp="incremental $stamp"
+  if [ -z "$incremental" ] && [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
   building+=("./cf-$port")
@@ -325,7 +320,7 @@ for port in "${ports[@]}"; do
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
       compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} \
         --split-compile $nvccsplit --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-        ${defines[@]+"${defines[@]}"} & subpids+=($!)
+        ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 & subpids+=($!)
       for x in ${others[@]+"${others[@]}"}; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
@@ -333,7 +328,7 @@ for port in "${ports[@]}"; do
         case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; esac
         compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc -O1 -std=c++17 $archflags \
           ${ptxsplit[@]+"${ptxsplit[@]}"} --split-compile $nvccsplit --default-stream per-thread $fast \
-          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} & subpids+=($!)
+          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 & subpids+=($!)
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
     } \
@@ -346,7 +341,7 @@ for port in "${ports[@]}"; do
          fi
          sleep 1; done \
     && nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
-    && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out".o.d "$out".*.o.d "$out".o.stamp "$out".*.o.stamp; } \
+    && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \
     && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
