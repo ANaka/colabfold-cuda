@@ -2902,7 +2902,7 @@ inline int gridBiasStride(int n) {
 // FP8 grid attention's rows in one chunk (they split from 725 tokens): from where it wins. OpenBind-0's trunk, the same bytes: an
 // RTX 5090 at every such length (Azuromalachite, #135); a B200 level at 730, then -2.1% at 800, -3.6% at 1,000, -5.7% at 1,400; an
 // L40S and an RTX PRO 6000 +0.9% at 730, +0.7% at 800, -1.3% at 1,000, -2% at 1,200 and 1,400; an Ada card of 60 SMs -0.8% at 800
-// already, -0.26% at 730 and -0.27% at 760 (QWEN3, eight pairs each, every pair the same way)
+// already, about -0.15% at 730 and -0.13% at 760 (QWEN3, order effect taken out)
 #ifndef LF_GRID_CHAIN_F8_SM89
 #define LF_GRID_CHAIN_F8_SM89 0
 #endif
