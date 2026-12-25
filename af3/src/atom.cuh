@@ -1011,6 +1011,9 @@ inline bool atomU4On() {
   static const bool on = true;
   return on;
 }
+#ifndef LF_ATOM_H2_KM
+#define LF_ATOM_H2_KM 1
+#endif
 inline bool atomAttH2On() {
   static const bool on = [] {
     if (!hopperKernels()) return false;
@@ -1663,7 +1666,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           useQ4 = (w12 < w8) && ((long long)w8 * 80 > (long long)w12 * 132);
         }
       }
-      if (atomAttH2On() && !st.keyMasked) {
+      if (atomAttH2On() && (LF_ATOM_H2_KM || !st.keyMasked)) {
         const half* plH = reinterpret_cast<const half*>(bc.pairLogits) + (size_t)(part ? ATOM_S0 : 0) * heads * sh.queries * sh.keys;
         static const int atomWgmmaEnv = 1;
         const bool packedOnTop = atomU4On() && sh.subsets <= 1024;
@@ -2414,9 +2417,12 @@ __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const fl
   float2 km = __ldg(reinterpret_cast<const float2*>(kMask + (size_t)ss * 128 + nkey));
   float qm0 = __ldg(qMask + (size_t)ss * 32 + r0), qm1 = __ldg(qMask + (size_t)ss * 32 + r1);
   auto mb = [&](float qm, float k) {
-    return keyMasked ? -1e9f * ((1.f - qm) + (1.f - k)) : 1e9f * (qm - 1.f) * (k - 1.f);
+    return keyMasked ? -1e9f * (1.f - k) : 1e9f * (qm - 1.f) * (k - 1.f);
   };
-  auto cl = [](float v) { return fmaxf(-30000.f, fminf(30000.f, v * LOG2E)); };
+  auto cl = [&](float v) {
+    const float lo = keyMasked ? -16384.f : -30000.f;
+    return fmaxf(lo, fminf(30000.f, v * LOG2E));
+  };
   out[idx] = make_uint2(pack2(cl(b0.x + mb(qm0, km.x)), cl(b0.y + mb(qm0, km.y))),
                         pack2(cl(b1.x + mb(qm1, km.x)), cl(b1.y + mb(qm1, km.y))));
 }
@@ -2443,7 +2449,7 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
-  if (atomAttH2On() && !keyMasked) {
+  if (atomAttH2On() && (LF_ATOM_H2_KM || !keyMasked)) {
     const bool packIds = atomU4On() && subsets <= 1024;
     Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
     const size_t copyBytes = per * sizeof(half) + (packIds ? ((size_t)subsets * 128 * sizeof(uint16_t) + (size_t)subsets * sizeof(int)) : 0);
