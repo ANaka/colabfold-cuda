@@ -1631,6 +1631,18 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
   static_assert(L::O_ONES < (1 << 18), "flash90 O_ONES must fit 14-bit WGMMA LDO");
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  // (#960) K8, D == 32 forms: this thread's four ldmatrix offsets into a bias tile do not change with the key tile. Held in
+  // registers, the stage loop adds them to the tile base instead of rebuilding them from the thread id every 64 keys
+  // (15 -> 5 integer instructions a stage, same addresses). Not elsewhere: on CUDA 13 some 16-bit-key forms spill with it
+  // and the D == 64 K8 forms go from 96 to 99 registers.
+  uint32_t bOff[4] = {0u, 0u, 0u, 0u};
+  if constexpr (K8 && D == 32) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      bOff[i] = (uint32_t)(brow * 128 + ((((2 * i + bkb) ^ (brow & 7))) << 4));
+      asm volatile("" : "+r"(bOff[i]));
+    }
+  }
   OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
   constexpr bool BROAD_KV = MIXED || LONG_BIAS || L::STREAM_HALF || (D == 64 && ROW_HEADS);
   constexpr int bankStride = compactKV ? (2 * NST) : (2 * L::SLOTS);
@@ -1840,7 +1852,11 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
 #pragma unroll
           for (int nb = 0; nb < N / 8; nb += 2) {
             uint32_t r4[4];
-            ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+            if constexpr (K8 && D == 32) {
+              ldsm4x(r4, bt + bOff[nb >> 1]);
+            } else {
+              ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+            }
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
         }
@@ -2148,7 +2164,11 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
 #pragma unroll
           for (int nb = 0; nb < N / 8; nb += 2) {
             uint32_t r4[4];
-            ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+            if constexpr (K8 && D == 32) {
+              ldsm4x(r4, bt + bOff[nb >> 1]);
+            } else {
+              ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+            }
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
         }
@@ -3179,6 +3199,12 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
   // ---- Consumer WGs 0..3: exact flash90K HACC_PV + PIPE + EREL + EF24 (static 96 regs, 0 setmaxnreg!) ----
   const int wr = wg & 1, wq = wg >> 1;
   const int brow = wiw * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  uint32_t q6bOff[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    q6bOff[i] = (uint32_t)(brow * 128u + ((((2 * i + bkb) ^ (brow & 7))) << 4));
+    asm volatile("" : "+r"(q6bOff[i]));
+  }
   const uint32_t kvOff = __shfl_sync(~0u, (uint32_t)(wr * KV_ROW), 0);
   const uint32_t k0Stage = __shfl_sync(~0u, su(smem) + kvOff, 0);
   const uint32_t v0Stage = k0Stage + KV_B;
@@ -3242,7 +3268,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 #pragma unroll
       for (int nb = 0; nb < N / 8; nb += 2) {
         uint32_t r4[4];
-        ldsm4x(r4, bt + brow * 128u + ((((nb + bkb) ^ (brow & 7))) << 4));
+        ldsm4x(r4, bt + q6bOff[nb >> 1]);
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
       barWait(full + s, phIn & 1u);
@@ -3299,6 +3325,9 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         peaks = cNew;
       }
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
+      constexpr uint32_t VD_DN = (64u << 16) - 64u;
+      const uint32_t vMin = (start - (uint32_t)(N / 16 - 1) * VD_DN) & 0x3fffffffu;
+      const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
       fenceAcc();
       const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
       auto doExpP = [&](auto kkTag) {
@@ -3310,7 +3339,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
       };
       auto issueOLP = [&](int kk) {
-        const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+        const uint64_t vd = vdMin + (uint64_t)((uint32_t)(N / 16 - 1 - kk) * VD_DN);
         mmaOLH(lh, oh, S + 4 * kk, vd);
       };
       doExpP(std::integral_constant<int, 0>{});

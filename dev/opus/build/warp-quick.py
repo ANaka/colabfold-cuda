@@ -159,7 +159,7 @@ recipes = {
     "upswiglu90": ["upSwigluE8ZeroYK", "upSwiglu2WgK"],
     "atom": ["atomAttentionMMA1WH2", "atomAttentionMMA5SDB", "atomAttentionTmaK"],
 }
-PLAIN = {"atomAttentionMMA5SDB"}
+PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK"}
 
 
 def check_atom_body(code, k):
@@ -286,6 +286,11 @@ def gather_specs(obj, active):
     names = {k: n for n, ks in active.items() for k in ks}
     specs = {k: set() for k in names}
     for line in raw.splitlines():
+        if "tok90R400_128ctaK" in names and line.split() == [
+            "U", "tk90::tok90R400_128ctaK(tk90::R2TailParams)"
+        ]:
+            specs["tok90R400_128ctaK"].add("tok90R400_128ctaK")
+            continue
         plain = re.fullmatch(r"\s*U (?:void )?(\w+)\(.*\)", line)
         if plain and plain[1] in PLAIN and plain[1] in names:
             specs[plain[1]].add(plain[1])
@@ -1569,12 +1574,54 @@ def gmma_summary(assembly):
     )
 
 
-def sass_summary(obj, symbol):
-    """Count static instructions, including predicated code, in one device function."""
+# These SM90a token kernels keep one producer warpgroup and all consumers
+# live together. A clean ptxas log does not rule out a blocked setmaxnreg.inc.
+TOKEN_CONSUMERS = {
+    "tok90_2x2K": 4,  # Only PIPE emits a register exchange.
+    "tok90_5wgK": 5, "tok90_5wg_pv8tK": 5, "tok90_5s2qK": 5,
+    "tok90_5s3qK": 5, "tok90_5s3q_pv8tK": 5,
+    "tok90_6wgK": 6, "tok90_6wg_pv8tK": 6,
+    "tok90_6wg2qK": 6, "tok90_6wg2q_pv8tK": 6,
+}
+
+
+def token_pool_error(label, regs, body):
+    """Check only the known single-exchange layout, not arbitrary control flow."""
+    count = TOKEN_CONSUMERS.get(label.partition("<")[0])
+    if not count:
+        return ""
+    ops = re.findall(r"\bUSETMAXREG\.(\w+)\.CTAPOOL\s+([^;]+);", body)
+    if sorted(op for op, _ in ops) != ["DEALLOC", "TRY_ALLOC"]:
+        return ""
+    roles = {op: int(args.rsplit(",", 1)[-1].strip(), 0) for op, args in ops}
+    # The initial CTA grant is rounded to a multiple of eight registers per
+    # thread. In particular, 768 x 80 grants 61,440 of the SM's 65,536.
+    grant = (count + 1) * 128 * ((regs + 7) // 8 * 8)
+    need = 128 * (count * roles["TRY_ALLOC"] + roles["DEALLOC"])
+    if need <= grant:
+        return ""
+    return (
+        f"{label} would request {need} registers from a CTA grant of {grant} "
+        f"({count} x {roles['TRY_ALLOC']} + {roles['DEALLOC']} per warpgroup lane). "
+        "setmaxnreg.inc can block. Check producer and consumer register limits."
+    )
+
+
+def inspect_sass(obj, symbol, label, regs, summary, *, probe=False):
+    """Read the selected function once, including on an object-cache hit."""
+    if not summary and label.partition("<")[0] not in TOKEN_CONSUMERS:
+        return ""
     text = capture(["cuobjdump", "-sass", str(obj)])
     blocks = re.split(r"(?m)^\s*Function\s*:\s*", text)
     selected = [s for s in blocks[1:] if s.split(None, 1)[0] == symbol]
     require(len(selected) == 1, "Cannot identify the probe in SASS")
+    error = token_pool_error(label, regs, selected[0])
+    if error:
+        if not probe:
+            raise ValueError(error)
+        print("WARNING", error, file=sys.stderr)
+    if not summary:
+        return ""
     ops = re.findall(
         r"(?m)^[ \t]*/\*[\da-fA-F]+\*/[ \t]+(?:@!?U?P\w+[ \t]+)?([A-Z][A-Z0-9._]*)\b", selected[0]
     )
@@ -1692,8 +1739,9 @@ def probe(args):
             if args.pin_names and label.split("<")[0] not in PLAIN:
                 require(re.fullmatch(r"_Z[A-Za-z0-9_]+", names[0]), "Unexpected kernel name for split")
                 extra += "\nPIN " + names[0]
-            if args.sass:
-                extra += "\n" + sass_summary(out, names[0])
+            detail_sass = inspect_sass(out, names[0], label, regs, args.sass, probe=True)
+            if detail_sass:
+                extra += "\n" + detail_sass
             return (
                 f"{label}  {elapsed:.3f} s  REG {regs} STACK {stack} static SHARED {shared} LOCAL {local}"
                 + extra
@@ -2705,7 +2753,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         src += proto + " {warp_stage_runR4OneWave(qkvg,bias,stride,out,n,heads,rows,scale,qBias);}\n}\n"
         clean = files.copy()
         decl = fun.partition("{")[0] + ";\n"
-        clean["af3/src/tok90.cuh"] = (s[:j] + s[z:]).replace(fun, decl, 1).encode()
+        edited = (s[:j] + s[z:]).replace(fun, decl, 1)
+        clean["af3/src/tok90.cuh"] = tok_pv_signature(edited).encode()
         return src, fp(clean)
     if short:
         # Strong replacement restricted to the seven-tile specialization. Retain the
@@ -2719,7 +2768,7 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         require(h + fun in s and s.count(fun) == 1 and proto.count("(") == 1, "Unknown short dispatcher")
         src += tok_epi_decl(s, fun)
         if "tok90R400_128ctaK" in fun:
-            # This dispatcher edits the R3 templates only. Keep the 400-token kernel in the base.
+            # tok3 retains the original R400 kernels. tok400 uses the same launcher and replaces them.
             signature = "__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p)"
             require(s.count("\n" + signature + " {") == 1 and "tok90R400_128ctaK<" not in fun,
                     "Expected the C209 single-instance 400-token kernel")
@@ -2799,6 +2848,13 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
 
 def tok_headers(files, n, s, k):
     t = heads(files, n, s, k)
+    if k in ("tok90R400_128ctaK", "tok90R400_128E8K"):
+        for pack in ("r400PackA", "r400PackB"):
+            t += block(s, "__host__ __device__ constexpr uint32_t " + pack + "(", "\n}")
+    if k == "tok90R400_128ctaK":
+        t += block(s, "struct LayR400_128 {")
+    if k == "tok90R400_128E8K":
+        t += block(s, "template <bool B8>\nstruct LayR400_128E8 {")
     if k == "tok90_2x2K":
         t += block(s, "template <bool PIPE = false>\nstruct Lay2x2 {")
     if k in ("tok90R3OneWaveK", "tok90R3FullK"):
@@ -2813,6 +2869,8 @@ def tok_headers(files, n, s, k):
         "tok90_6wgK",
         "tok90_7wg600K",
         "tok90R4_128ctaK",
+        "tok90R400_128ctaK",
+        "tok90R400_128E8K",
         "tok90R3OneWaveK",
         "tok90R3FullK",
         "tok90_2x2K",
@@ -3883,6 +3941,7 @@ STAGE_ROUTES = {
     "tok4": ("tok90", "tk90", ["runR4OneWave"], ["tok90R4_128ctaK"]),
     "tok3vt": ("tok90", "tk90", ["launchR3Pv8t"], ["tok90R3_pv8tK"]),
     "tok3f": ("tok90", "tk90", ["runR3Full"], ["tok90R3FullK"]),
+    "tok400": ("tok90", "tk90", ["runR3OneWave"], ["tok90R400_128ctaK", "tok90R400_128E8K"]),
     "tok3": ("tok90", "tk90", ["runR3OneWave"], ["tok90R3OneWaveK"]),
     "zy16all": ("denoisegemm90", "dgemm90", ["runF16OutZy", "runF16DownZy"], ZY16_ALL),
     "tok90": (
@@ -3917,11 +3976,41 @@ STAGE_ROUTES = {
 }
 
 
+TOKEN_DISPATCHERS = ("tok90", "tok3", "tok3f", "tok3vt", "tok4", "tok400")
+
+
+def tok_pv_body(s):
+    anchor = "FL90_DEVI void tokSoftmaxPV192s("
+    require(s.count(anchor) == 1, "Expected one short token PV helper")
+    fun = block(s, anchor, "\n}")
+    require("{" in fun and "__global__" not in fun, "Unknown short token PV helper body")
+    return fun
+
+
+def tok_pv_signature(s):
+    fun = tok_pv_body(s)
+    return s.replace(fun, fun.partition("{")[0] + ";\n", 1)
+
+
+def tok400_expand(files):
+    """Use the stock seven-tile launcher. Only its 128-CTA kernels see local body edits."""
+    host, _ = tok_expand(files, short=True)
+    s = get(files, "tok90")
+    for k in STAGE_ROUTES["tok400"][3]:
+        _, start, end = span(s, k)
+        s = s[:start] + ";" + s[end:]
+    clean = files.copy()
+    clean["af3/src/tok90.cuh"] = tok_pv_signature(s).encode()
+    return host, fp(clean)
+
+
 def stage_dispatch(files, route):
     """Extract one complete out-of-line dispatch unit. Include edited host helpers, declare kernel dependencies."""
     if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3"):
         return flash_expand(files, route)
-    if route in ("tok90", "tok3", "tok3f", "tok3vt", "tok4"):
+    if route == "tok400":
+        return tok400_expand(files)
+    if route in TOKEN_DISPATCHERS:
         return tok_expand(files, route == "tok3", route == "tok3vt", route == "tok4", route == "tok3f")
     if route == "tin":
         return tin90_expand(files)
@@ -4313,6 +4402,10 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     s = get(inp, n)
     orig = get(base, n)
     changed = {k for k in families if k + "(" not in orig or kernel(s, k) != kernel(orig, k)}
+    if route in ("tok400", "tok4") and tok_pv_body(s) != tok_pv_body(orig):
+        # The helper is shared by other families. Only these launch targets see the new code.
+        changed.update(families)
+        log("Short PV helper changed. Only kernels selected for " + route + " will use the edit.")
     if route == "gg" and gg_changed(base,inp):
         changed.add("goutgGin90K")
     if route == "flash8":
@@ -4343,7 +4436,7 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         prefix = f"_ZN{len(ns)}{ns}{len(fn)}{fn}E"
         if route == "qmix":
             prefix = prefix[:-1] + ("ILi" if mix_bm and not mix_bridge else "ILi4EEE")
-        if route == "tok3":
+        if route in ("tok3", "tok400"):
             prefix = prefix[:-1] + "ILi7EEE"
         if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3"):
             names = {
@@ -4380,12 +4473,20 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     undefined = [x for x in capture(["nm", "-u", str(obj)]).split() if x.startswith("_Z")]
     symbols = {}
     for k, m in zip(undefined, capture(["c++filt", *undefined]).splitlines()):
+        if route == "tok400" and m == "tk90::tok90R400_128ctaK(tk90::R2TailParams)":
+            symbols["tok90R400_128ctaK"] = k
         if m.startswith("void " + ns + "::") and "<" in m:
             label = m.split("::", 1)[1].split("(")[0].replace(" ", "")
             if label.split("<")[0] in families:
                 symbols[label] = k
     labels = {signature(x) for vs in specs.values() for x in vs}
     require(set(symbols) == labels, "Could not enumerate launch references")
+    if route == "tok400":
+        require(
+            labels == {"tok90R400_128ctaK", "tok90R400_128E8K<false>", "tok90R400_128E8K<true>"}
+            and all(name in resources for name in symbols.values()),
+            "Expected the three R400 controls in this split",
+        )
     missing = {k for k, v in symbols.items() if v not in resources}
     body = {v for v in labels if v.split("<")[0] in changed}
     selected = missing | (set() if args.new_only else body)
@@ -4666,11 +4767,7 @@ def relink(args):
             "flash16x2",
             "flash16x3",
             "flash8x3",
-            "tok90",
-            "tok3",
-            "tok3f",
-            "tok3vt",
-            "tok4",
+            *TOKEN_DISPATCHERS,
         )
         proj = not args.dispatcher and any(k.split('<')[0] in GT_KERNELS for k in group)
         if args.flashk:
@@ -4680,7 +4777,7 @@ def relink(args):
             require(all(k.split('<')[0] in GT_KERNELS for k in group), 'Keep gate projections in a separate relink run')
             shared_ovf = True
         tags = [bind for code, bind in group.values() if bind and shared_ovf]
-        if tags and args.dispatcher not in ("tok90", "tok3", "tok3f", "tok3vt", "tok4"):
+        if tags and args.dispatcher not in TOKEN_DISPATCHERS:
             require(
                 all(
                     "qb_ptr.mask" not in code and "qb_ptr.peak" not in code for code, bind in group.values()
@@ -4724,8 +4821,9 @@ def relink(args):
                 spill_stores=max([int(a) for a, b in spills], default=None),
                 spill_loads=max([int(b) for a, b in spills], default=None),
             )
-            if args.sass:
-                stats["sass"] = sass_summary(out, sym)
+            detail_sass = inspect_sass(out, sym, label, res[sym][0], args.sass)
+            if detail_sass:
+                stats["sass"] = detail_sass
             return out, dict(
                 label=label,
                 old=orig,
@@ -4741,7 +4839,7 @@ def relink(args):
         with ThreadPoolExecutor(args.jobs) as pool:
             startup = (
                 pool.submit(
-                    split_flag_driver, wd, p0, flags, tags, inp, args.dispatcher in ("tok90", "tok3", "tok3f", "tok3vt", "tok4")
+                    split_flag_driver, wd, p0, flags, tags, inp, args.dispatcher in TOKEN_DISPATCHERS
                 )
                 if tags
                 else None
@@ -4766,7 +4864,7 @@ def relink(args):
             if startup and not (proj or args.flashk):
                 dispatch["shared_flags"] = ["LF_FL_PVOVF"] + (
                     ["TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"]
-                    if args.dispatcher in ("tok90", "tok3", "tok3f", "tok3vt", "tok4")
+                    if args.dispatcher in TOKEN_DISPATCHERS
                     else []
                 )
                 log("Bound split overflow flag. This test binary needs exactly one visible GPU.")

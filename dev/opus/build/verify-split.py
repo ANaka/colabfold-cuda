@@ -288,18 +288,39 @@ void launch(Param a) {
         if "13 template declarations" not in call("--replay", changed):
             raise RuntimeError("New specialization was skipped")
 
-        def extra_global(c):
-            return code.replace("C==3", f"C==3 || C=={c}")
+        # CRC32 assigns demo<8> and <9> to one part and <10> to the other.
+        for label, added, expected in [
+            ("same-name", (8,), 2),
+            ("one-side", (8, 9), 2),
+            ("two-sides", (8, 10), 3),
+        ]:
+            condition = " || ".join(f"C=={k}" for k in (3, *added))
+            (p / "af3.cu").write_text(code.replace("C==3", condition))
+            extra = tmp / label
+            out = call(*fast, "--slot", extra, "--jobs", "2")
+            print(out)
+            if "Overlapped inventory verified" not in out or out.count("Repeating with") != 1:
+                raise RuntimeError("Expected one retry after an unchanged assignment")
+            pins = (extra / ".sp-pin").read_text()
+            if any(f"demoILi{k}E" not in pins for k in added):
+                raise RuntimeError("Missing new device-global pin")
+            print(call("--replay", extra))
+            changed_parts = set()
+            for i in range(3):
+                for ext in ("inc", "syms"):
+                    name = f".sp/part{i}.{ext}"
+                    if (extra / name).read_bytes() != (base / name).read_bytes():
+                        changed_parts.add(i)
+            rebuilt = {i for i in range(3) if (extra / f".sp/pass1.p{i}.csv").exists()}
+            if len(changed_parts) != expected or rebuilt != changed_parts or out.count("Compiled part") != 3 + expected:
+                raise RuntimeError(f"Retry changed {changed_parts} but recompiled {rebuilt}")
+            # With the settled pins a new slot builds all three parts in a single pass.
+            control = tmp / (label + "-settled")
+            print(call(*opts, "--slot", control, "--previous", extra))
+            print(call("--replay", control))
+            if (control / ".sp/pass1.p0.csv").exists() or instructions(extra) != instructions(control):
+                raise RuntimeError("Retry and fresh compilation disagree")
 
-        (p / "af3.cu").write_text(extra_global(8))
-        extra = tmp / "same-name"
-        out = call(*fast, "--slot", extra, "--jobs", "2")
-        print(out)
-        if "Overlapped inventory verified" not in out or "Repeating with" not in out:
-            raise RuntimeError("Expected the final global-reference scan to require a second pass")
-        if "demoILi8E" not in (extra / ".sp-pin").read_text():
-            raise RuntimeError("Missing new device-global pin")
-        print(call("--replay", extra))
         (p / "af3.cu").write_text("this input should fail compilation\n" + code)
         invalid = tmp / "invalid"
         call(*fast, "--slot", invalid, expected=False)
