@@ -22,15 +22,17 @@ template <int C> struct Sz {
 };
 template <int C = 256> constexpr size_t smem() { return Sz<C>::smem; }
 
-template <class PT, class T2, int C = 256>
+template <class PT, class T2, int C = 256, bool LIVE = false>
 __global__ void __launch_bounds__(NTH, C <= 256 ? 3 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
-          const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm) {
+          const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm, int K = C) {
   constexpr int LDW = Sz<C>::LDW;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(sizeof(PT) == 2, "a 16-bit pair");
   static_assert(C % 32 == 0 && (C * (XR / 8)) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole pieces a thread");
   using B16 = __nv_bfloat16;
+  const int kLim = LIVE ? K : C;
+  const int ksLim = LIVE ? (K >> 5) : (C / 32);
   extern __shared__ __align__(16) unsigned char smem[];
   B16* Ps = (B16*)smem;                                       // [C][LDP]: a round's 64 rows, channel-major
   float* stat = (float*)(smem + Sz<C>::MAIN);                 // [XR] mean, [XR] 1/sd, [XR] |max| of the normed row
@@ -38,7 +40,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, m = lane >> 3;
   const size_t plane = rm.J ? rm.size : (size_t)Lp * Lp, row0 = (size_t)blockIdx.x * R;
   const unsigned Jr = rm.J ? (unsigned)rm.J : (unsigned)Lp;
-  for (int c = threadIdx.x; c < C; c += NTH) { nsc[c] = cnScale[c]; nsc[C + c] = cnOffset[c]; }
+  for (int c = threadIdx.x; c < kLim; c += NTH) { nsc[c] = cnScale[c]; nsc[C + c] = cnOffset[c]; }
   unsigned* prs = (unsigned*)(nsc + 2 * C);                   // [R] a row's pair, ~0 for padding
   for (int r = threadIdx.x; r < R; r += NTH) {
     size_t row = row0 + r;
@@ -51,10 +53,17 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     for (int h = 0; h < 2; ++h) {
       const unsigned char* src = Wq + (size_t)(2 * j + h) * TILE;
       unsigned char* d = dst + h * TSM;
+      if constexpr (LIVE) {
+        // NTH = 128 = 16 rows * 8 lanes/row; kLim is a multiple of 64 -> kLim/16 is a multiple of 4 (no div/mod)
+        const int row = threadIdx.x >> 3, cLane = threadIdx.x & 7, k16 = kLim >> 4;
+        for (int c16 = cLane; c16 < k16; c16 += 8)
+          cpAsync16(d + row * LDW + c16 * 16, src + (size_t)row * C + c16 * 16, true);
+      } else {
 #pragma unroll
-      for (int it = 0; it < (NC * C / 16 + NTH - 1) / NTH; ++it) {    // (320, 448 channels: a part-round of pieces)
-        int piece = it * NTH + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
-        if ((NC * C / 16) % NTH == 0 || piece < NC * C / 16) cpAsync16(d + row * LDW + col, src + (size_t)row * C + col, true);
+        for (int it = 0; it < (NC * C / 16 + NTH - 1) / NTH; ++it) {    // (320, 448 channels: a part-round of pieces)
+          int piece = it * NTH + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
+          if ((NC * C / 16) % NTH == 0 || piece < NC * C / 16) cpAsync16(d + row * LDW + col, src + (size_t)row * C + col, true);
+        }
       }
       if (threadIdx.x < NC * 4 / 16) cpAsync16(d + NC * LDW + threadIdx.x * 16, src + (size_t)NC * C + threadIdx.x * 16, true);
     }
@@ -66,11 +75,19 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     // the round's rows: tile row p 8 + i is the block's row ((p / 2) MT + mt) 16 + (p % 2) 8 + i - 16 bytes of a channel
+    if constexpr (LIVE) {
+      for (int t0_ = 0; t0_ < kLim * (XR / 8); t0_ += NTH) {
+        int t = t0_ + (int)threadIdx.x, c = t / (XR / 8), p = t % (XR / 8);
+        size_t row = row0 + ((p >> 1) * MT + mt) * 16 + (p & 1) * 8;
+        cpAsync16(Ps + c * LDP + p * 8, prod + (size_t)c * plane + (row < plane ? row : 0), row < plane);
+      }
+    } else {
 #pragma unroll
-    for (int t0_ = 0; t0_ < C * (XR / 8); t0_ += NTH) {
-      int t = t0_ + (int)threadIdx.x, c = t / (XR / 8), p = t % (XR / 8);
-      size_t row = row0 + ((p >> 1) * MT + mt) * 16 + (p & 1) * 8;
-      cpAsync16(Ps + c * LDP + p * 8, prod + (size_t)c * plane + (row < plane ? row : 0), row < plane);
+      for (int t0_ = 0; t0_ < C * (XR / 8); t0_ += NTH) {
+        int t = t0_ + (int)threadIdx.x, c = t / (XR / 8), p = t % (XR / 8);
+        size_t row = row0 + ((p >> 1) * MT + mt) * 16 + (p & 1) * 8;
+        cpAsync16(Ps + c * LDP + p * 8, prod + (size_t)c * plane + (row < plane ? row : 0), row < plane);
+      }
     }
     cpCommit(); cpWait<0>();
     __syncthreads();
@@ -80,28 +97,78 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     // where a row pair a whole warp read channel lane + 32 k - eight banks, four lanes each; wider, two lanes a bank.
     constexpr int GW = C <= 256 ? 8 : 16, GP = 32 / GW, NV = C / GW;
     static_assert(C % GW == 0 && NV <= 32 && XR % (2 * GP * WARPS) == 0, "whole groups, 64 values a lane");
-    for (int it = 0; it < XR / (2 * GP * WARPS); ++it) {
-      const int r = 2 * (it * GP * WARPS + warp * GP + lane / GW), c0 = lane % GW;
-      float v[2][NV], s[2] = {0.f, 0.f};
+    if constexpr (LIVE) {
+      // K < C: planes [K, C) are identically zero with cnScale=cnOffset=0 (liveunits.cuh).
+      // Preserve the exact per-lane variance summation order (0-ULP identical to LIVE=false) while skipping dead loads.
+      const int nvLim = kLim / GW;
+      for (int it = 0; it < XR / (2 * GP * WARPS); ++it) {
+        const int r = 2 * (it * GP * WARPS + warp * GP + lane / GW), c0 = lane % GW;
+        float s[2] = {0.f, 0.f};
+        for (int k = 0; k < nvLim; ++k) {
+          uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (c0 + GW * k) * LDP + r);
+          s[0] += (float)reinterpret_cast<const B16*>(&w)[0]; s[1] += (float)reinterpret_cast<const B16*>(&w)[1];
+        }
+        float mean[2], q[2] = {0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < NV; ++k) {
-        uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (c0 + GW * k) * LDP + r);
-        v[0][k] = (float)reinterpret_cast<const B16*>(&w)[0]; v[1][k] = (float)reinterpret_cast<const B16*>(&w)[1];
-        s[0] += v[0][k]; s[1] += v[1][k];
+        for (int e = 0; e < 2; ++e) {
+          float sum = s[e];
+          for (int o = GW / 2; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+          mean[e] = sum / C;
+        }
+        for (int k = 0; k < nvLim; ++k) {
+          uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (c0 + GW * k) * LDP + r);
+          float d0 = (float)reinterpret_cast<const B16*>(&w)[0] - mean[0];
+          float d1 = (float)reinterpret_cast<const B16*>(&w)[1] - mean[1];
+          q[0] = fmaf(d0, d0, q[0]); q[1] = fmaf(d1, d1, q[1]);
+        }
+        for (int k = nvLim; k < NV; ++k) {
+          q[0] = fmaf(mean[0], mean[0], q[0]); q[1] = fmaf(mean[1], mean[1], q[1]);
+        }
+        float inv[2], mx[2] = {0.f, 0.f};
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float qs = q[e];
+          for (int o = GW / 2; o; o >>= 1) qs += __shfl_xor_sync(~0u, qs, o);
+          inv[e] = rsqrtf(qs / C + 1e-5f);
+        }
+        for (int k = 0; k < nvLim; ++k) {
+          const int ch = c0 + GW * k;
+          uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + ch * LDP + r);
+          const float scv = nsc[ch], ofv = nsc[C + ch];
+          mx[0] = fmaxf(mx[0], fabsf(((float)reinterpret_cast<const B16*>(&w)[0] - mean[0]) * inv[0] * scv + ofv));
+          mx[1] = fmaxf(mx[1], fabsf(((float)reinterpret_cast<const B16*>(&w)[1] - mean[1]) * inv[1] * scv + ofv));
+        }
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float mv = mx[e];
+          for (int o = GW / 2; o; o >>= 1) mv = fmaxf(mv, __shfl_xor_sync(~0u, mv, o));
+          if (c0 == 0) { stat[r + e] = mean[e]; stat[XR + r + e] = inv[e]; stat[2 * XR + r + e] = mv; }
+        }
       }
+    } else {
+      for (int it = 0; it < XR / (2 * GP * WARPS); ++it) {
+        const int r = 2 * (it * GP * WARPS + warp * GP + lane / GW), c0 = lane % GW;
+        float v[2][NV], s[2] = {0.f, 0.f};
 #pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        float sum = s[e];
-        for (int o = GW / 2; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
-        float mean = sum / C, q = 0.f;
+        for (int k = 0; k < NV; ++k) {
+          uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (c0 + GW * k) * LDP + r);
+          v[0][k] = (float)reinterpret_cast<const B16*>(&w)[0]; v[1][k] = (float)reinterpret_cast<const B16*>(&w)[1];
+          s[0] += v[0][k]; s[1] += v[1][k];
+        }
 #pragma unroll
-        for (int k = 0; k < NV; ++k) { float d = v[e][k] - mean; q += d * d; }
-        for (int o = GW / 2; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-        float inv = rsqrtf(q / C + 1e-5f), mx = 0.f;
+        for (int e = 0; e < 2; ++e) {
+          float sum = s[e];
+          for (int o = GW / 2; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+          float mean = sum / C, q = 0.f;
 #pragma unroll
-        for (int k = 0; k < NV; ++k) mx = fmaxf(mx, fabsf((v[e][k] - mean) * inv * nsc[c0 + GW * k] + nsc[C + c0 + GW * k]));
-        for (int o = GW / 2; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-        if (c0 == 0) { stat[r + e] = mean; stat[XR + r + e] = inv; stat[2 * XR + r + e] = mx; }
+          for (int k = 0; k < NV; ++k) { float d = v[e][k] - mean; q += d * d; }
+          for (int o = GW / 2; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+          float inv = rsqrtf(q / C + 1e-5f), mx = 0.f;
+#pragma unroll
+          for (int k = 0; k < NV; ++k) mx = fmaxf(mx, fabsf((v[e][k] - mean) * inv * nsc[c0 + GW * k] + nsc[C + c0 + GW * k]));
+          for (int o = GW / 2; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+          if (c0 == 0) { stat[r + e] = mean; stat[XR + r + e] = inv; stat[2 * XR + r + e] = mx; }
+        }
       }
     }
     __syncthreads();
@@ -119,6 +186,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     };
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
+      if constexpr (LIVE) { if (ks >= ksLim) break; }
       int k = ks * 32 + tig * 4;
       xa[mt][ks][0] = q4(ra, ma, ia, sa, k); xa[mt][ks][1] = q4(rb, mb, ib, sb, k);
       xa[mt][ks][2] = q4(ra, ma, ia, sa, k + 16); xa[mt][ks][3] = q4(rb, mb, ib, sb, k + 16);
@@ -154,6 +222,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     int pI[MT][NC / 8][4] = {}, qI[MT][NC / 8][4] = {};
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
+      if constexpr (LIVE) { if (ks >= ksLim) break; }
       const int off = ((m >> 1) * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
       uint32_t f[4], h[4];
       ldsm4(f, reinterpret_cast<const half*>(P + off));
@@ -228,7 +297,7 @@ template <int C> inline const unsigned char* packed(const half* Wout) {
 }
 // true where it ran: an Ampere card (int8Asked) whose SM holds three blocks, a bf16 pair
 template <class T2, int C = 256>
-inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair, int L, int Lp, RectMap rm = {}) {
+inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair, int L, int Lp, RectMap rm = {}, int K = C) {
   static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
   constexpr int bytes = (int)Sz<C>::smem;
   const size_t plane = rm.J ? rm.size : (size_t)Lp * Lp;
@@ -236,10 +305,15 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   // (from 1.5 blocks an SM: the f16 form's 64-row blocks are ahead below it - 0.87x at 128 tokens, 0.99x at 144, 1.38x at 160)
   // (512 channels from half a block an SM: 1.11x at 96 tokens, 1.38x at 128, where the f16 form is 0.188 ms)
   if (!PAIR16 || !int8Asked() || (size_t)perSm < (C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
-  using PT = P16;
+  if (K < C && K > 0 && K % 64 == 0) {
+    static LF_TLS bool attrL = false;
+    if (!attrL) { smemAttr((triOutI8K<P16, T2, C, true>), bytes); attrL = true; }
+    triOutI8K<P16, T2, C, true><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (P16*)pair, L, Lp, rm, K);
+    return true;
+  }
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((triOutI8K<PT, T2, C>), bytes); attr = true; }
-  triOutI8K<PT, T2, C><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (PT*)pair, L, Lp, rm);
+  if (!attr) { smemAttr((triOutI8K<P16, T2, C, false>), bytes); attr = true; }
+  triOutI8K<P16, T2, C, false><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (P16*)pair, L, Lp, rm, C);
   return true;
 }
 }  // namespace to8

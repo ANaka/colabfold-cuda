@@ -267,16 +267,18 @@ __device__ __forceinline__ void tgMain(const half* __restrict__ X, const half* _
 template <int C, class TA, bool TR = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
-    half* __restrict__ t2, int n, int np, size_t cs) {
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
-  constexpr int KC = C / 32, NAB = C / 32, NT = NAB + (C + 127) / 128, LDT = sizeof(TA) == 1 ? 80 : 72;
+  constexpr int KC = C / 32, NAB = C / 32, LDT = sizeof(TA) == 1 ? 80 : 72;
+  const int ntLive = liveAb + (C + 127) / 128;
   extern __shared__ __align__(16) unsigned char smem[];
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   int wm = warp & 1, wn = warp >> 1;
-  const int t = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % NT);   // the column tile (fastest: a row tile's run together)
-  const size_t pp = (size_t)np * np, row0 = (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / NT)) * 128;
+  const int ti = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % ntLive);   // the column tile (fastest: a row tile's run together)
+  const int t = ti < liveAb ? ti : NAB + (ti - liveAb);
+  const size_t pp = (size_t)np * np, row0 = (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / ntLive)) * 128;
   const half* Wt = Wg + (size_t)t * C * 128;
   // the thread's eight rows' masks, read before the main loop (issued under the pipeline's fill)
   float msk[4][2];
@@ -427,20 +429,22 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   if (!wide90 && (C < 384 || C % 128 != 0)) return false;
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
-  constexpr int NT = C / 32 + (C + 127) / 128;
-  dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
+  const int K = live::planes(pre, C);
+  const int liveAb = (K > 0 && K < C && K % 32 == 0) ? (K / 32) : (C / 32);
+  const int ntLive = liveAb + (C + 127) / 128;
+  dim3 grid = rowTiles <= 65535 ? dim3((unsigned)ntLive, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * ntLive), 1);
   if (tr) {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = -1;
       static const bool fp8_256 = true;
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
-                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, live::planes(pre, C));
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K);
         return true;
       }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, true, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
-        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1);
+        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1, nullptr, nullptr, nullptr, K);
         return true;
       }
     }
@@ -448,19 +452,19 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
-    triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
+    triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb);
   } else {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = -1;
       static const bool fp8_256 = true;
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
-                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, live::planes(pre, C));
+                       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K);
         return true;
       }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, false, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
-        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1);
+        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1, nullptr, nullptr, nullptr, K);
         return true;
       }
     }
@@ -468,7 +472,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
-    triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
+    triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb);
   }
   return true;
 }
