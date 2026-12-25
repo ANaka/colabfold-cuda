@@ -100,6 +100,9 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
   if (T == 0) {
     static LF_TLS int* zi = nullptr; static LF_TLS float* zp = nullptr; static LF_TLS float* zm = nullptr; static LF_TLS int zl = 0;
     if (zl < L) {
+      if (zi) { CK(lfFree(zi)); zi = nullptr; }
+      if (zp) { CK(lfFree(zp)); zp = nullptr; }
+      if (zm) { CK(lfFree(zm)); zm = nullptr; }
       zi = dallocT<int>(L); zp = dalloc((size_t)L * 37 * 3); zm = dalloc((size_t)L * 37);
       CK(cudaMemset(zi, 0, L * 4)); CK(cudaMemset(zp, 0, (size_t)L * 37 * 3 * 4)); CK(cudaMemset(zm, 0, (size_t)L * 37 * 4));
       zl = L;

@@ -2072,6 +2072,17 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
 // node, so no gather, no scatter and no LN'd copy of the pair. One pass where the q/k/v/gate are a 32nd of
 // the card (the bias written by the same kernel); else the bias first (LN + projection, chunked), then the
 // rows a chunk at a time.
+inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
+  size_t biasN = (size_t)H * L * stride;
+  static LF_TLS half* zeroedBias = nullptr; static LF_TLS size_t zeroedBiasN = 0;
+  static LF_TLS int zeroedBiasL = 0; static LF_TLS uint64_t zeroedBiasRel = 0;
+  const bool sharedBias = SHARED_SLOT.count("fbias.bias") != 0;
+  if (stride != L && (sharedBias || bias != zeroedBias || biasN > zeroedBiasN || L != zeroedBiasL || SCRATCH_RELEASES != zeroedBiasRel)) {
+    // padding columns [L, stride): once per private buffer/length, and at every use once aliased to a shared slot
+    CK(cudaMemset2DAsync(bias + L, (size_t)stride * sizeof(half), 0, (size_t)(stride - L) * sizeof(half), (size_t)H * L, STREAM));
+    zeroedBias = sharedBias ? nullptr : bias; zeroedBiasN = biasN; zeroedBiasL = L; zeroedBiasRel = SCRATCH_RELEASES;
+  }
+}
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
                                   bool starting, bool pairOnes, float* dst) {
@@ -2084,11 +2095,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   const half* Wb = paddedFeat2dWeight(P(A + "/feat_2d_weights", blk), C, H);
   size_t biasN = (size_t)H * L * stride;
   half* bias = scratch<half>("fbias.bias", biasN);
-  static LF_TLS half* zeroedBias = nullptr; static LF_TLS size_t zeroedBiasN = 0;
-  if (stride != L && (bias != zeroedBias || biasN > zeroedBiasN)) {
-    CK(cudaMemsetAsync(bias, 0, biasN * 2, STREAM));                // the padding columns (once per buffer)
-    zeroedBias = bias; zeroedBiasN = biasN;
-  }
+  zeroTriangleBiasPadding(bias, H, L, stride);
   const float* mask = pairOnes ? nullptr : pairMask;
   float scale = 1.f / sqrtf((float)w.D);
   // FP8 attention where the card has it (af3's flash8Run): k and v written e4m3 by the projection

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdarg>
+#include <cctype>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -213,10 +214,10 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
 static inline std::vector<float> contactsChunked(const float* pair, int L);   // (below)
 static inline void distogramChunked(const float* pair, int L, const std::string& path);   // (below)
 static LF_TLS bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, the head's probabilities, as cf-af3's
-void writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
-                             const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
-                             const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
-                             double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
+int writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
+                     const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
+                     const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
+                     double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
   std::string stem = pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
   size_t pairs = (size_t)L * L;
   std::vector<float> centres(64);
@@ -234,7 +235,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     contact = download(cp, pairs);
   }
   if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
-    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
+    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
     distogramChunked(pair, L, stem + "_distogram.npy");
   }
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
@@ -299,6 +300,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   fprintf(f, "\"ptm\": %.4f, \"iptm\": %s, \"mean_plddt\": %.2f}\n", ptm,
           std::isfinite(iptm) ? std::to_string(iptm).c_str() : "null", mean);
   closeOut(f, stem + "_summary_confidences.json");
+  return 0;
 }
 
 // --frames=DIR: each pass streamed as the page shows a local AF2 fold's - its structure (superposed onto
@@ -438,6 +440,21 @@ static double caPairChange(const std::vector<float>& a, const std::vector<float>
 // <stem>_relaxed.pdb - natively, on this GPU (omm/relax/relax_lib.cu)
 namespace omm_relax { std::string relaxPdbText(const std::string& pdb, int maxOuter, int maxIterations, unsigned seed, std::string& summary); }
 static LF_TLS bool RELAX = false;
+static bool parseTolerance(const char* s, double& out) {
+  if (!s || !*s || std::isspace((unsigned char)*s)) {
+    fprintf(stderr, "Error: invalid --tolerance=%s (expected a finite non-negative number)\n", s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  double v = std::strtod(s, &end);
+  if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v) || v < 0.0 || std::signbit(v)) {
+    fprintf(stderr, "Error: invalid --tolerance=%s (expected a finite non-negative number)\n", s);
+    return false;
+  }
+  out = v;
+  return true;
+}
 struct DropoutOptions {
   bool enabled = false;
   long long seed = -1;    // prepared input's seed, else zero
@@ -475,6 +492,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   bool monomerTemplates = !multimer && templates > 0 && M.has("w/evoformer/template_embedding/attention/query_w");
   if (!multimer && templates > 0 && !monomerTemplates) {
     fprintf(stderr, "this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template\n");
+    return 1;
+  }
+  if (!warm && RELAX && cifPath(out)) {
+    fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str());
     return 1;
   }
   // Template torsions become extra MSA rows when the checkpoint carries the single embedder.
@@ -946,6 +967,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (RAW_CONFIDENCES) {
     if (AF2_TIGHT || paeLogits == nullptr) {
       fprintf(stderr, "--raw-confidences needs the PAE head's logits whole, which a card this short of room never holds\n");
+      release();
       return 1;
     }
     const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
@@ -1020,20 +1042,34 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   fprintf(f, "END\n"); closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
-  writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
-                   chainScores, chainLayout);
+  if (writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
+                       chainScores, chainLayout)) { release(); return 1; }
   printf("mean pLDDT %.2f  pTM %.4f", mean, ptm);
   if (chains) printf("  ipTM %.4f", iptm);
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   if (RELAX) {
+    if (cifPath(out)) { fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str()); release(); return 1; }
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); release(); return 1; }
     const auto r0 = std::chrono::steady_clock::now();
-    std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
+    std::string text;
+    {
+      FILE* rf = fopen(out.c_str(), "rb");
+      if (!rf) { fprintf(stderr, "Error: cannot read %s for --relax: %s\n", out.c_str(), strerror(errno)); release(); return 1; }
+      char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf);
+    }
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
     // --multi thread's capture)
-    std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
-    const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
+    std::string summary, relaxed;
+    try {
+      std::lock_guard<std::recursive_mutex> l(CAPTURE_MU);
+      relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "Error: --relax failed: %s\n", e.what());
+      release();
+      return 1;
+    }
+    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
     { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
@@ -1065,7 +1101,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!dropout.setSeed(argv[i] + 7)) return 1; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
-    else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
+    else if (!strncmp(argv[i], "--tolerance=", 12)) { if (!parseTolerance(argv[i] + 12, TOLERANCE)) return 1; }
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
     else if (!strcmp(argv[i], "--relax")) RELAX = true;
@@ -1080,6 +1116,10 @@ static int foldMain(int argc, char** argv) {
   if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
+    return 1;
+  }
+  if (serveDir.empty() && RELAX && cifPath(out)) {
+    fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str());
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
@@ -1144,7 +1184,7 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
-        else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
+        else if (!f.compare(0, 12, "--tolerance=")) { if (!parseTolerance(f.c_str() + 12, TOLERANCE)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--use-dropout") jobDropout.enabled = true;
         else if (!f.compare(0, 7, "--seed=")) { if (!jobDropout.setSeed(f.c_str() + 7)) return 1; }
