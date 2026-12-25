@@ -450,7 +450,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   if (tight) releaseScratch();
   t0 = std::chrono::steady_clock::now();
   // --profile times the trunk's kernels
-  if (profile) { prof::init(); prof::start(); }
+  prof::Window trace;
+  if (profile) { prof::init(); trace.start(); }
   const int passes = resolveTrunkPasses(
       o.passes, !oracle.empty(), warm, M.has("meta/loops"),
       M.has("meta/loops") ? (int)M.meta("meta/loops") : 0, parcaeRecycle());
@@ -468,7 +469,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
                       opts.lmDropout);   // (an oracle check: zero start, no dropout)
   EF2_PASS_MSA = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
-  if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
+  if (profile) { CK(cudaStreamSynchronize(STREAM)); trace.stop(25); }
   CK(cudaStreamSynchronize(STREAM));
   say("trunk %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   mem("trunk");

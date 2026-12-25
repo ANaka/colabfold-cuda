@@ -737,6 +737,7 @@ static int foldMain(int argc, char** argv) {
   // GPUs (the ranks leave after the trunk), --frames (streamed as the steps run) and --embeddings-only (no samples) keep f32 accumulators from the start.
   fl90::resetJobPvHacc();
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
+  prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
@@ -773,7 +774,7 @@ static int foldMain(int argc, char** argv) {
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     size_t pairs = (size_t)t.n * t.n;
     const bool profiling = profile;
-    if (profiling && gi == 0) prof::start();
+    if (profiling && gi == 0) trace.start();
     ++SCORE_ATOMS_GEN;                                // (this fold's input: its atoms are read once, scores.cuh)
     // Each seed group needs fresh counters and a new time origin, including in --serve.
     if (STAGES) { STAGE_MS.clear(); stage(nullptr); }
@@ -1042,7 +1043,7 @@ static int foldMain(int argc, char** argv) {
     }
     // Downloads above have synchronized the trunk. The batch loop owns the trunk and input segments.
     if (embeddingsOnly) {
-      if (profiling) prof::stop(40);
+      if (profiling) trace.stop(40);
       releaseScratch();
       return 0;
     }
@@ -1743,7 +1744,7 @@ static int foldMain(int argc, char** argv) {
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3),
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
-    if (profiling) prof::stop(40);
+    if (profiling) trace.stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
