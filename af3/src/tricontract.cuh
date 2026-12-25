@@ -55,7 +55,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
   const float zero = 0.f;
   const int tile = bf16Tile(m, nn, k);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
-    struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; bool ok; };
+    struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
     static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int>, Plan> plans;
     if (!lt) CB(cublasLtCreate(&lt));
@@ -99,11 +99,15 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       }
       CB(cublasLtMatmulPreferenceDestroy(pref));
       cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
+      const cublasLtMatmulAlgoCapAttributes_t cap[4] = { CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
+                                                         CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES };
+      size_t sz;
+      if (pl.ok) for (int i = 0; i < 4; ++i) CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
       it = plans.emplace(key, pl).first;
     }
-    const bool aligned = (((uintptr_t)A | (uintptr_t)B | (uintptr_t)Cm) & 15) == 0;     // (every plan's need; cuBLAS's own pick takes any)
-    if (it->second.ok && aligned) {          // (no candidate valid over the batch: cuBLAS's own pick, below)
-      const Plan& pl = it->second;
+    const Plan& pl = it->second;
+    const auto on = [](const void* p, uint32_t al) { return !al || (uintptr_t)p % al == 0; };
+    if (pl.ok && on(A, pl.al[0]) && on(B, pl.al[1]) && on(Cm, pl.al[2]) && on(Cm, pl.al[3])) {     // (else cuBLAS's own pick, below)
       CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &zero, Cm, pl.lc, Cm, pl.lc, &pl.algo, nullptr, 0, STREAM));
       return;
     }
