@@ -2654,6 +2654,9 @@ inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* 
   // below n=1536 (measured crossover: L=533 +16.4 ms, L=600 -3.3 ms, L=1400 -78.0 ms; 0-ulp bit-exact on both sides).
   const int q64 = (n + 63) >> 6;
   if (n < 768 || ((q64 & 1) && n < 1536)) return false;
+  // (an RTX PRO 4000, 70 SMs: this form is level with the stock one, 0.0 / +0.1% of a fold at 1,000 / 1,400 tokens, and flash8 is
+  // ahead of both with its last tile apart - LF_F8_LAST, the same bytes)
+  if (LF_F8_LAST && gemm16Sms() < 150) return false;
   if ((stride & 7) != 0 || (NK & 63) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
   if (((rows + f8l2::RR - 1) / f8l2::RR) * (size_t)heads > 65535) return false;
