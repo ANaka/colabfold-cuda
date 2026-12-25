@@ -196,4 +196,231 @@ inline bool run16(bool pair16, const float* x, const float* scale, const float* 
 inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias) {
   return run(pair16, x, scale, offset, W, out, rows, rowBias, 0);
 }
+
+#ifndef LF_LNH90_WIDE
+#define LF_LNH90_WIDE 1
+#endif
+#if LF_LNH90_WIDE
+struct ParamsW {
+  CUtensorMap mp;            // the pair bf16 [rows][CW]: dims {CW, rows, 1}, box {64, 64, 1}, 128B swizzle
+  CUtensorMap mw;            // W K-major f16 [16 (n)][CW (k)]: dims {CW, 16, 1}, box {64, 16, 1}, 128B swizzle
+  const float* gamma; const float* beta; float* out;
+  long long rows; int tiles, heads;
+};
+
+template <int CW, int RW, int NST> struct LayW {
+  static constexpr int NSL = CW / 64, SLAB = 8192, STG = NSL * SLAB, YS = 4096;
+  static constexpr int NTHR = RW * 128;
+  static constexpr int Y_O = RW * NST * STG;
+  static constexpr int W_O = Y_O + RW * YS;
+  static constexpr int GB_O = W_O + NSL * 2048;
+  static constexpr int BAR_O = GB_O + 2 * CW * 4;
+  static constexpr int SMEM = BAR_O + (RW * NST + 1) * 8 + 1024;
+};
+
+template <int CW, int RW, int NST>
+__global__ void __launch_bounds__(RW * 128, 1) lnh90WK(const __grid_constant__ ParamsW p) {
+#if LF_GIN90
+  using namespace tr90;
+  using L = LayW<CW, RW, NST>;
+  constexpr int NSL = L::NSL, STG = L::STG, NTHR = L::NTHR;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
+  uint8_t* sW = smem + L::W_O;
+  float* sG = reinterpret_cast<float*>(smem + L::GB_O);
+  float* sB = sG + CW;
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
+  uint64_t* wBar = full + RW * NST;
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  for (int i = tid; i < CW; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
+  if (tid == 0) {
+    for (int s = 0; s < RW * NST; ++s) barInit(full + s, 1);
+    barInit(wBar, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    barExpect(wBar, NSL * 2048);
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) tma3(su(sW) + sl * 2048, &p.mw, wBar, 64 * sl, 0);
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const int stride = (int)gridDim.x * RW, first = (int)blockIdx.x * RW + wg;
+  const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  const bool issuer = wiw == 0 && lane == 0;
+  auto issue = [&](int k) {
+    const int t = first + k * stride;
+    const int s = wg * NST + (NST == 2 ? (k & 1) : 0);
+    const uint32_t st = su(smem) + s * STG;
+    barExpect(full + s, STG);
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) tma3(st + sl * 8192, &p.mp, full + s, 64 * sl, t * 64);
+  };
+  if (issuer) { if (nIter > 0) issue(0); if constexpr (NST == 2) { if (nIter > 1) issue(1); } }
+  barWait(wBar, 0);
+  const uint64_t dw = desc(su(sW));
+  const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
+  float* Ys = reinterpret_cast<float*>(smem + L::Y_O + wg * L::YS);
+  const int m = lane >> 3, r8 = lane & 7;
+  const uint32_t rowLd = 16u * wiw + 8u * (m & 1) + r8;
+  const int rl = 16 * wiw + g;
+  for (int k = 0; k < nIter; ++k) {
+    const int t = first + k * stride;
+    const int s = wg * NST + (NST == 2 ? (k & 1) : 0);
+    const int ph = (NST == 2) ? ((k >> 1) & 1) : (k & 1);
+    const uint32_t st = su(smem) + s * STG;
+    barWait(full + s, ph);
+    // Pass 1a: mean across all NSL 64-channel slabs
+    float sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) {
+      const uint32_t slabBase = st + (uint32_t)sl * 8192u + rowLd * 128u;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t chunk = (uint32_t)(2 * ks + (m >> 1));
+        uint32_t x0, x1, x2, x3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(slabBase + ((chunk ^ (rowLd & 7u)) << 4)) : "memory");
+        sa += (bflo(x0) + bfhi(x0)) + (bflo(x2) + bfhi(x2));
+        sb += (bflo(x1) + bfhi(x1)) + (bflo(x3) + bfhi(x3));
+      }
+    }
+    sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+    sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+    constexpr float invC = 1.f / (float)CW;
+    const float meanA = sa * invC, meanB = sb * invC;
+    // Pass 1b: centered variance across all NSL slabs
+    float va = 0.f, vb = 0.f;
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) {
+      const uint32_t slabBase = st + (uint32_t)sl * 8192u + rowLd * 128u;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t chunk = (uint32_t)(2 * ks + (m >> 1));
+        uint32_t x0, x1, x2, x3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(slabBase + ((chunk ^ (rowLd & 7u)) << 4)) : "memory");
+        float d;
+        d = bflo(x0) - meanA; va = fmaf(d, d, va); d = bfhi(x0) - meanA; va = fmaf(d, d, va);
+        d = bflo(x2) - meanA; va = fmaf(d, d, va); d = bfhi(x2) - meanA; va = fmaf(d, d, va);
+        d = bflo(x1) - meanB; vb = fmaf(d, d, vb); d = bfhi(x1) - meanB; vb = fmaf(d, d, vb);
+        d = bflo(x3) - meanB; vb = fmaf(d, d, vb); d = bfhi(x3) - meanB; vb = fmaf(d, d, vb);
+      }
+    }
+    va += __shfl_xor_sync(~0u, va, 1); va += __shfl_xor_sync(~0u, va, 2);
+    vb += __shfl_xor_sync(~0u, vb, 1); vb += __shfl_xor_sync(~0u, vb, 2);
+    const float rA = rsqrtf(va * invC + 1e-5f), rB = rsqrtf(vb * invC + 1e-5f);
+
+    // Pass 2: double-buffered register A-fragments + pipelined wgmma.m64n16k16
+    float acc[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = 0.f;
+    fenceF(acc);
+    uint32_t fa[2][4][4];
+#pragma unroll
+    for (int sl = 0; sl < NSL; ++sl) {
+      const int b = sl & 1;
+      if (sl >= 2) {
+        wgWait1();
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) fenceR4(fa[b][ks]);
+      }
+      const uint32_t slabBase = st + (uint32_t)sl * 8192u + rowLd * 128u;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t chunk = (uint32_t)(2 * ks + (m >> 1));
+        uint32_t x0, x1, x2, x3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3) : "r"(slabBase + ((chunk ^ (rowLd & 7u)) << 4)) : "memory");
+        const int k0 = sl * 64 + 16 * ks + 2 * q;
+        const float2 g0 = *reinterpret_cast<const float2*>(sG + k0), c0 = *reinterpret_cast<const float2*>(sB + k0);
+        const float2 g1 = *reinterpret_cast<const float2*>(sG + k0 + 8), c1 = *reinterpret_cast<const float2*>(sB + k0 + 8);
+        fa[b][ks][0] = packH(fmaf((bflo(x0) - meanA) * rA, g0.x, c0.x), fmaf((bfhi(x0) - meanA) * rA, g0.y, c0.y));
+        fa[b][ks][1] = packH(fmaf((bflo(x1) - meanB) * rB, g0.x, c0.x), fmaf((bfhi(x1) - meanB) * rB, g0.y, c0.y));
+        fa[b][ks][2] = packH(fmaf((bflo(x2) - meanA) * rA, g1.x, c1.x), fmaf((bfhi(x2) - meanA) * rA, g1.y, c1.y));
+        fa[b][ks][3] = packH(fmaf((bflo(x3) - meanB) * rB, g1.x, c1.x), fmaf((bfhi(x3) - meanB) * rB, g1.y, c1.y));
+        fenceR4(fa[b][ks]);
+      }
+      wgFence();
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t off = (uint32_t)(sl * 2048 + ks * 32) >> 4;
+        asm volatile("{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %12, %14;\nmov.b64 ds, {l, %13};\n"
+                     "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, ds, 1, 1, 1, 0;\n}\n"
+                     : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]), "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+                     : "r"(fa[b][ks][0]), "r"(fa[b][ks][1]), "r"(fa[b][ks][2]), "r"(fa[b][ks][3]), "r"(wlo), "r"(whi), "r"(off));
+      }
+      wgCommit();
+    }
+    if (k + NST < nIter) {
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      barSync(1 + wg);
+      if (issuer) issue(k + NST);
+    }
+    wgWait0();
+    fenceF(acc);
+#pragma unroll
+    for (int b = 0; b < 2; ++b)
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) fenceR4(fa[b][ks]);
+    barSync(1 + wg);
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int h = 8 * nb + 2 * q;
+      Ys[h * 64 + rl]           = acc[4 * nb];
+      Ys[(h + 1) * 64 + rl]     = acc[4 * nb + 1];
+      Ys[h * 64 + rl + 8]       = acc[4 * nb + 2];
+      Ys[(h + 1) * 64 + rl + 8] = acc[4 * nb + 3];
+    }
+    barSync(1 + wg);
+    const long long r0 = (long long)t * 64 + lane, r1 = r0 + 32;
+    for (int h = wiw; h < p.heads; h += 4) {
+      if (r0 < p.rows) p.out[(size_t)h * p.rows + r0] = Ys[h * 64 + lane];
+      if (r1 < p.rows) p.out[(size_t)h * p.rows + r1] = Ys[h * 64 + lane + 32];
+    }
+  }
+#endif
+}
+
+template <int CW>
+inline bool runWideImpl(const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads) {
+  constexpr int RW = 2, NST = (CW <= 384) ? 2 : 1;
+  using L = LayW<CW, RW, NST>;
+  static_assert(L::SMEM <= 232448, "lnh90WK shared memory");
+  ParamsW p{};
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)CW, rows, 1 }, { (uint64_t)CW * 2, rows * CW * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W, CW, 16), { (uint64_t)CW, 16, 1 }, { (uint64_t)CW * 2, (uint64_t)16 * CW * 2 },
+                    { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.gamma = scale; p.beta = offset; p.out = out; p.rows = (long long)rows; p.tiles = (int)((rows + 63) / 64); p.heads = heads;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((lnh90WK<CW, RW, NST>), (size_t)L::SMEM, "lnh90::lnh90WK"); attr = true; }
+  trunkPdlLaunch<6>((lnh90WK<CW, RW, NST>), dim3((unsigned)std::min((p.tiles + RW - 1) / RW, sms)), dim3(L::NTHR), (size_t)L::SMEM, p);
+  return true;
+}
+
+inline bool canRunWide(bool pair16, int CW, const float* x, size_t rows, int heads) {
+  static const bool hopper = hopperKernels();
+  if (CW != 256 && CW != 320 && CW != 384 && CW != 448 && CW != 512) return false;
+  if (!hopper || !pair16 || LF_PAIR_FP16 || heads <= 0 || heads > 16 || rows < (size_t)h90Min() * h90Min() || (rows >> 31) ||
+      rows > ((1ULL << 40) - 1) / (2ULL * (uint64_t)CW) || (((uintptr_t)x & 15) != 0))
+    return false;
+  return true;
+}
+
+inline bool runWide(bool pair16, int CW, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads) {
+  if (!canRunWide(pair16, CW, x, rows, heads)) return false;
+  switch (CW) {
+    case 256: return runWideImpl<256>(x, scale, offset, W, out, rows, heads);
+    case 320: return runWideImpl<320>(x, scale, offset, W, out, rows, heads);
+    case 384: return runWideImpl<384>(x, scale, offset, W, out, rows, heads);
+    case 448: return runWideImpl<448>(x, scale, offset, W, out, rows, heads);
+    case 512: return runWideImpl<512>(x, scale, offset, W, out, rows, heads);
+    default: return false;
+  }
+}
+#else
+inline bool canRunWide(bool, int, const float*, size_t, int) { return false; }
+inline bool runWide(bool, int, const float*, const float*, const float*, const half*, float*, size_t, int) { return false; }
+#endif
+
 }  // namespace lnh90
