@@ -2779,6 +2779,24 @@ inline bool flashNarrow(const float* mask) { return !mask && !flashRegStaged(); 
 #ifndef LF_GRID_DIRECT
 #define LF_GRID_DIRECT 1
 #endif
+// Minimum chunk rows for which flashGrid2RDirect takes an unmasked direct kernel on this device (SIZE_MAX if none).
+inline size_t flashGrid2RDirectMinRows(int n, int heads, int D) {
+  if (flashRegStaged() || FLASH_QHI) return SIZE_MAX;
+  if (D == 16) {
+    if (fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) return 32;
+    return fl90::use(n, 64) ? 64 : SIZE_MAX;
+  }
+  if (D == 32) {
+    if (fitsSmem(2 * fa2Stage<32, 2, 48, 2, 2>()))
+      return (n <= 192 && heads * ((n + 63) / 64) < 4 * 108) ? 2 : 1;
+    return fl90::use(n, 64) ? 64 : SIZE_MAX;
+  }
+  if (D == 64) {
+    if (fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>()) || (n >= 768 && fitsSmem(2 * fa2Stage<64, 4, 32, 2, 1>()))) return 16;
+    return fl90::use(n, 64) ? 64 : SIZE_MAX;
+  }
+  return SIZE_MAX;
+}
 template <class OT>
 inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, const float* mask, OT* out,
                               int n, int heads, int D, size_t rows, float scale, bool trOut = false,
