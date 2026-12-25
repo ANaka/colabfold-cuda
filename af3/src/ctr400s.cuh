@@ -10,6 +10,9 @@
 #ifndef LF_CTR400S
 #define LF_CTR400S 1
 #endif
+#ifndef LF_CTR400S_ROT
+#define LF_CTR400S_ROT 1
+#endif
 
 namespace ctr4s {
 using namespace tc8;
@@ -83,6 +86,7 @@ inline bool applies(int np, int ldA, size_t csA, int ldC, size_t csC,
          ldA >= np && ldC >= np && p != x && p != y && hopperKernels();
 }
 
+template <int LAST_KS>
 __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Params p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -98,12 +102,27 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
   PDL_WAIT();
   if (p.trig == 1) { PDL_TRIGGER(); }
   const int per = p.MT * p.NT;
+  auto decodeTile = [&](int t, int& c, int& mt, int& nt) __attribute__((always_inline)) {
+    if constexpr (LF_CTR400S_ROT) {
+      // M-fast tile order with rotated M per plane (WARP/KITE): adjacent CTAs share 208-row B tiles,
+      // and mt==3 rotates across passes so the alternating tail owner balances both consumer WGs.
+      c = t >> 3;
+      const int r = t & 7;
+      nt = (r >> 2) & 1;
+      mt = (r & 3) ^ (nt << 1) ^ (c & 1);
+    } else {
+      c = t / per;
+      const int r = t % per;
+      mt = r / p.NT;
+      nt = r % p.NT;
+    }
+  };
   if (wg == 2) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid == 256) {
       int slot = 0, lap = 0, cnt = 0;
       for (int t = blockIdx.x; t < p.tiles; t += gridDim.x) {
-        const int c = t / per, r = t % per, mt = r / p.NT, nt = r % p.NT;
+        int c, mt, nt; decodeTile(t, c, mt, nt);
         for (int kt = 0; kt < p.kt; ++kt) {
           if (cnt >= NST) barWait(empty + slot, (uint32_t)((lap - 1) & 1));
           const uint32_t st = su(smem) + (uint32_t)(slot * STAGE);
@@ -121,15 +140,28 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
   const bool lead = wiw == 0 && lane == 0;
   uint8_t* stg = smem + OFF_C + w * (64 * BN * 2);
   const float al = p.alpha;
-  int slot = 0, lap = 0;
+  int slot = 0, lap = 0, pass = 0;
   bool stored = false;
-  for (int t = blockIdx.x; t < p.tiles; t += gridDim.x) {
-    const int c = t / per, r = t % per, mt = r / p.NT, nt = r % p.NT;
+  for (int t = blockIdx.x; t < p.tiles; t += gridDim.x, ++pass) {
+    int c, mt, nt; decodeTile(t, c, mt, nt);
+    if constexpr (LF_CTR400S_ROT) {
+      // On mt == 3 (rows 384..447, at most 32 valid rows for np <= 416), rows 448..511 are empty.
+      // Alternate which physical WG owns the valid half every 4 passes (KITE); the idle WG skips wgmma+epilogue.
+      if (mt == 3 && w != ((pass >> 2) & 1)) {
+        for (int kt = 0; kt < p.kt; ++kt) {
+          barWait(full + slot, (uint32_t)(lap & 1));
+          if (lead) barArrive(empty + slot);
+          slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
+        }
+        continue;
+      }
+    }
+    const int logicalW = (LF_CTR400S_ROT && mt == 3) ? 0 : w;
     float d[BN / 2];
     {
       barWait(full + slot, (uint32_t)(lap & 1));
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      const uint32_t a0 = su(smem) + (uint32_t)(slot * STAGE) + (uint32_t)(w * 64 * 128);
+      const uint32_t a0 = su(smem) + (uint32_t)(slot * STAGE) + (uint32_t)(logicalW * 64 * 128);
       const uint32_t b0 = su(smem) + (uint32_t)(slot * STAGE + A_T);
       s208_0(d, desc128(a0),      desc128(b0));
       s208_1(d, desc128(a0 + 32), desc128(b0 + 32));
@@ -138,13 +170,26 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
     }
-    for (int kt = 1; kt < p.kt; ++kt) {
+    for (int kt = 1; kt < p.kt - 1; ++kt) {
       barWait(full + slot, (uint32_t)(lap & 1));
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      const uint32_t a0 = su(smem) + (uint32_t)(slot * STAGE) + (uint32_t)(w * 64 * 128);
+      const uint32_t a0 = su(smem) + (uint32_t)(slot * STAGE) + (uint32_t)(logicalW * 64 * 128);
       const uint32_t b0 = su(smem) + (uint32_t)(slot * STAGE + A_T);
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) s208_1(d, desc128(a0 + ks * 32), desc128(b0 + ks * 32));
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+      if (lead) barArrive(empty + (slot == 0 ? NST - 1 : slot - 1));
+      slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
+    }
+    {
+      // Last K group (k = 384..np-1): only LAST_KS k16 sub-steps are non-zero (1 for 400, 2 for 416).
+      barWait(full + slot, (uint32_t)(lap & 1));
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      const uint32_t a0 = su(smem) + (uint32_t)(slot * STAGE) + (uint32_t)(logicalW * 64 * 128);
+      const uint32_t b0 = su(smem) + (uint32_t)(slot * STAGE + A_T);
+#pragma unroll
+      for (int ks = 0; ks < LAST_KS; ++ks) s208_1(d, desc128(a0 + ks * 32), desc128(b0 + ks * 32));
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
       if (lead) barArrive(empty + (slot == 0 ? NST - 1 : slot - 1));
@@ -169,7 +214,7 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
     if (lead) {
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                   :: "l"(&p.mp), "r"(su(stg)), "r"(nt * BN), "r"(mt * BM + 64 * w), "r"(c) : "memory");
+                   :: "l"(&p.mp), "r"(su(stg)), "r"(nt * BN), "r"(mt * BM + 64 * logicalW), "r"(c) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
     stored = true;
@@ -192,9 +237,21 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   q.MT = (np + BM - 1) / BM; q.NT = (np + BN - 1) / BN; q.tiles = C * q.MT * q.NT; q.kt = (np + 63) / 64;
   q.trig = 0; q.alpha = alpha;
   static const int sms = [] { int dev = 0, k = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&k, cudaDevAttrMultiProcessorCount, dev)); return k; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(contract4sK, (size_t)SMEM, "ctr4s::contract4sK"); attr = true; }
-  pdlLaunch(contract4sK, dim3((unsigned)std::min(q.tiles, sms)), dim3(384), (size_t)SMEM, q);
+  if constexpr (LF_CTR400S_ROT) {
+    if (np == 400) {
+      static LF_TLS bool a1 = false;
+      if (!a1) { smemAttrNamed(contract4sK<1>, (size_t)SMEM, "ctr4s::contract4sK<1>"); a1 = true; }
+      pdlLaunch(contract4sK<1>, dim3((unsigned)std::min(q.tiles, sms)), dim3(384), (size_t)SMEM, q);
+    } else {
+      static LF_TLS bool a2 = false;
+      if (!a2) { smemAttrNamed(contract4sK<2>, (size_t)SMEM, "ctr4s::contract4sK<2>"); a2 = true; }
+      pdlLaunch(contract4sK<2>, dim3((unsigned)std::min(q.tiles, sms)), dim3(384), (size_t)SMEM, q);
+    }
+  } else {
+    static LF_TLS bool a4 = false;
+    if (!a4) { smemAttrNamed(contract4sK<4>, (size_t)SMEM, "ctr4s::contract4sK<4>"); a4 = true; }
+    pdlLaunch(contract4sK<4>, dim3((unsigned)std::min(q.tiles, sms)), dim3(384), (size_t)SMEM, q);
+  }
   return true;
 }
 
