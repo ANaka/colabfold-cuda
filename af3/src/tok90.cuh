@@ -26,11 +26,15 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
             const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8 = nullptr, bool biasE8 = false);
+#ifndef LF_TOK_LONG_HACC
+#define LF_TOK_LONG_HACC 1
+#endif
 inline bool vt8Takes(int n, int rows, int heads) {
   static const int minN = 193;
+  const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
   const int QT = (n + 63) / 64, rem6 = QT % 6;
   if (n < 385 && !(n >= 193 && n <= 208 && minN <= 193)) return false;
-  return rows == 5 && heads == 16 && n >= minN && n <= 1400 && (rem6 == 0 || rem6 == 1 || rem6 == 4);
+  return rows == 5 && heads == 16 && n >= minN && n <= maxN && (rem6 == 0 || rem6 == 1 || rem6 == 4);
 }
 inline bool tok6wgQt7(int sms) {
   static const bool on = true;
@@ -51,7 +55,8 @@ inline bool wantV512(int n, int heads, int D, size_t rows) {
   static const bool tokPvHacc = true;
   static const int tok2x2Pipe = 1;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const bool nOk = (n >= 577 && n <= 1400) ||
+  const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
+  const bool nOk = (n >= 577 && n <= maxN) ||
                    (n >= 385 && n <= 448 && tok6wgQt7(sms)) ||
                    (n >= 193 && n <= 208 && tokR4HaccOn(sms));
   return on && tok2x2 && tokPvHacc && tok2x2Pipe >= 1 && hopperKernels() && sms >= 114 &&
@@ -64,7 +69,8 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
 #ifdef LF_EF2_BUILD
   const bool allowHacc = false;
 #else
-  const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= 1400;
+  const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
+  const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= maxN;
 #endif
   unsigned* ovf = nullptr;
   const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
@@ -8573,13 +8579,17 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   const int origItems = heads * (2 * QGN2 + QGN4);
   const int last = (n - 1) % BK + 1;
   static const bool tokPvHaccEnv = true;
+#ifndef LF_TOK_LONG_HACC
+#define LF_TOK_LONG_HACC 1
+#endif
+  const int maxHaccN = (LF_TOK_LONG_HACC && tokApproxOn()) ? 4096 : 1400;
 #if defined(LF_TOK90_TU)
-  const bool usePvHacc = tokPvHaccEnv && n <= 1400 && TOK90_ALLOW_HACC;
+  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && TOK90_ALLOW_HACC;
   p.pvOvf = usePvHacc ? TOK90_PVOVF : nullptr;
 #elif defined(LF_EF2_BUILD)
   const bool usePvHacc = false;
 #else
-  const bool usePvHacc = tokPvHaccEnv && n <= 1400 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if (usePvHacc) { p.pvOvf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
 #endif
   static const int tok5s1qEnv = 1;
@@ -9098,7 +9108,8 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   static const bool tokR3 = true;
   static const bool tok2x2 = true;
   if constexpr (!QKV) {
-    if (TOK90_VT8 && sms >= 114 && rows == 5 && heads == 16 && n >= 193 && n <= 1400)
+    const int maxVtN = (LF_TOK_LONG_HACC && tokApproxOn()) ? 4096 : 1400;
+    if (TOK90_VT8 && sms >= 114 && rows == 5 && heads == 16 && n >= 193 && n <= maxVtN)
       return run2x2(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     static const bool tok6wg400 = true;
     static const int tok6wg = (sms >= 132 ? 2 : (sms >= 114 ? 3 : 0));
