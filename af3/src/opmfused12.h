@@ -11,6 +11,9 @@
 #ifndef LF_OPM_FUSED_SM12
 #define LF_OPM_FUSED_SM12 0
 #endif
+#ifndef LF_OPM_H16_SM12   // its 16-bit form (--no-fp8 --approx): slower than what it replaces at 1,000 tokens and above
+#define LF_OPM_H16_SM12 0
+#endif
 #if LF_OPM_FUSED_SM12
 #include <cstdint>
 #include <cstddef>
