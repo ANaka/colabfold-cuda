@@ -42,10 +42,10 @@
 #ifndef LF_TLS
 #define LF_TLS
 #endif
-// LF_HACC_SM89: under --approx, GeForce Blackwell's FP16-summing pair transitions, gridInK, and FP8 attention on Ada too (rdk, #264 and
-// #265, after R's #160-#162). Off until FoldBench has passed them on that card: --define=LF_HACC_SM89=1
+// LF_HACC_SM89: under --approx, GeForce Blackwell's FP16-summing pair transitions and FP8 attention on Ada too (rdk, #264 and
+// #265, after R's #160-#162). On since FoldBench passed them on an L40S; --define=LF_HACC_SM89=0
 #ifndef LF_HACC_SM89
-#define LF_HACC_SM89 0
+#define LF_HACC_SM89 1
 #endif
 #include <condition_variable>
 #include <string>

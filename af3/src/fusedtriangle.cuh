@@ -1026,13 +1026,13 @@ constexpr size_t gridInSmem(int warps, int nc = 64, int C = 128) {
   size_t xr = (size_t)16 * warps * (C + 8) * 2, st = (size_t)C * (nc + 8) * 2, ys = (size_t)16 * warps * (nc + 8) * 2;
   return st + (xr > st + ys ? xr : st + ys);
 }
-// FP16 sums in gridInK (sm_120, and sm_89 when LF_HACC_SM89=1; --approx). Alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.75
+// FP16 sums in gridInK (sm_120, and sm_89 when LF_GRID_IN_H16_SM89=1, not yet through FoldBench there; --approx). Alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.75
 // [+0.02, +1.54], where the bound is -2
 #ifndef LF_GRID_IN_H16
 #define LF_GRID_IN_H16 1
 #endif
 #ifndef LF_GRID_IN_H16_SM89
-#define LF_GRID_IN_H16_SM89 LF_HACC_SM89
+#define LF_GRID_IN_H16_SM89 0
 #endif
 constexpr int gridInMinB(int C, int WARPS, int NCI, int MT) {
   return (WARPS == 4 && NCI == 64 && MT == 1 && (C == 128 || C == 64)) ? 3
@@ -2220,7 +2220,7 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
 // gin8h12host.cuh) - cf-af3's unit alone (LF_AF3_MAIN_TU: what else includes this header links no gin8h12_tu.cu);
 // --define=LF_GRIDIN8H_SM12=0: base bit-exact (its lines numbered as base's again below)
 #ifndef LF_GRIDIN8H_SM12
-#define LF_GRIDIN8H_SM12 0
+#define LF_GRIDIN8H_SM12 1
 #endif
 #if LF_GRIDIN8H_SM12 && defined(LF_AF3_MAIN_TU)
 #include "gin8h12host.cuh"

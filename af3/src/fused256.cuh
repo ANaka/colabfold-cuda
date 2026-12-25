@@ -28,9 +28,9 @@
 #define LF_WIDEGEMM80 1
 #endif
 // sm_120/sm_121 --approx: triIn256K's a and b written f16 at a per-channel power-of-2 scale taken from the weights (th16h.cuh), for
-// the TMA + f16-MMA contraction there. Off until FoldBench has passed it: --define=LF_TRICONTRACT_H16_SM12=1
+// the TMA + f16-MMA contraction there. On since FoldBench passed it on an RTX PRO 6000; --define=LF_TRICONTRACT_H16_SM12=0
 #ifndef LF_TRICONTRACT_H16_SM12
-#define LF_TRICONTRACT_H16_SM12 0
+#define LF_TRICONTRACT_H16_SM12 1
 #endif
 
 // (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)

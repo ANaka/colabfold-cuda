@@ -16,7 +16,7 @@ constexpr float LOG2E = 1.4426950408889634f;
 // the flash kernels can skip them; set from the batch
 inline LF_TLS bool MASK_ALL_ONES = false;
 #ifndef LF_GATE_OUT_SM12
-#define LF_GATE_OUT_SM12 0
+#define LF_GATE_OUT_SM12 1
 #endif
 #if LF_GATE_OUT_SM12
 // GATE_OUT on GeForce Blackwell (sm_120 / sm_121), Hopper's fl90::GATE_OUT contract on these kernels: the caller arms `want`
@@ -2695,9 +2695,9 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
 #define LF_TOK2R_OUT8 1      // (alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.04 [-0.10, +0.19])
 #endif
 // both on Ada too (rdk, #262: an RTX 4090's OpenBind-0 +1.9% under --approx, +0.8% by default). Its last digits change:
-// off until FoldBench has passed it, --define=LF_TOK2R_SM89=1
+// on since FoldBench passed it on an L40S, --define=LF_TOK2R_SM89=0
 #ifndef LF_TOK2R_SM89
-#define LF_TOK2R_SM89 0
+#define LF_TOK2R_SM89 1
 #endif
 inline int tok2rMinFor(size_t rows) {
   return LF_TOK2R_SM12 > 0 && rows > 1 && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) ? LF_TOK2R_SM12 : 1280;
