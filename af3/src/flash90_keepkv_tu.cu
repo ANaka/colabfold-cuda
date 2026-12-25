@@ -1546,7 +1546,10 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
 #define LF_FL_Q6FOLD 1
 #endif
 
-// (#678, WARP 533f28cf; #943, WARP 39a8d5b0): 385..400 16-bit oddQueries flash90K_q6Fold<2, NST>
+// (#678, WARP 533f28cf; #943, WARP 39a8d5b0; #959, WARP 295d65c2; #971, WARP 4ca4c0de): 385..400 16-bit oddQueries flash90K_q6Fold<2, NST>
+#ifndef LF_Q6FOLD_C275
+#define LF_Q6FOLD_C275 1
+#endif
 // (CL2 2-CTA multicast bias, 11/11/11 lockstep 1/3-split across 132 SMs, NST=5 KV ring + 4D TMA, static 96 regs, 0 spills).
 // Folds the <=16-query singleton tail tile (q6) into idle producer warps 1 & 2 using exact mma.sync.m16n8k16.f16 QK +
 // EF24 192s + warpPV16_H FP16 PV. Off: --define=LF_FL_Q6FOLD=0 / LF_Q6FOLD_NST5=0 / LF_Q6FOLD_TMA4=0
@@ -1589,7 +1592,8 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
   uint64_t* bBar    = qEmpty + 1;
   uint64_t* q6Full  = bBar + 1;
   uint64_t* q6Empty = q6Full + 1;
-  uint64_t* q6SlotE = q6Empty + 1; // NST slots (20 barriers = 160 B <= 256 B)
+  uint64_t* q6SlotE = q6Empty + 1; // NST slots
+  uint64_t* bBar0   = q6SlotE + NST; // (#959) t=0 bias barrier (21 barriers = 168 B <= 256 B)
 
   auto adv1 = [](int& s, uint32_t& ph) __attribute__((always_inline)) {
     ++s; if (s == NST) { s = 0; ph ^= 1u; }
@@ -1638,9 +1642,17 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       barInit(q6SlotE + s, 2);
     }
     barInit(qFull, 1); barInit(qEmpty, 4 * R); barInit(bBar, 1);
+#if LF_Q6FOLD_C275
+    barInit(bBar0, 1);
+#endif
     barInit(q6Full, 1); barInit(q6Empty, 2);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#if LF_Q6FOLD_C275
+    barExpect(bBar0, 2 * BIAS_B);
+    barExpect(bBar, 12 * BIAS_B + (ctaHasQ6 ? TILES * BIAS6_B : 0));
+#else
     barExpect(bBar, 14 * BIAS_B + (ctaHasQ6 ? TILES * BIAS6_B : 0));
+#endif
   }
   {
     const uint32_t kSc = ((__float_as_uint(p.outSc) >> 23) - 127u) & 0x1fu;
@@ -1663,6 +1675,15 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         decodeBid((int)(blockIdx.x ^ 1u), mp, mh, mp0, mnb);
         const bool pairOk = (mp == pairGroup && mh == h);
         const int rank = (int)(blockIdx.x & 1u);
+#if LF_Q6FOLD_C275
+        // (#959) Issue t=0 bias (16 KiB) + Q(0) + KV(0,0) FIRST so consumers start k=0,t=0 while t=1..6 bias loads on bBar
+        if (pairOk) {
+          tma3Mcast(su(smem) + L::O_BIAS + (rank * TILES) * BIAS_B, &p.mb, bBar0, 0, (qt + rank) * BQ, h, 3u);
+        } else {
+          tma3(su(smem) + L::O_BIAS,                  &p.mb, bBar0, 0, qt * BQ,       h);
+          tma3(su(smem) + L::O_BIAS + TILES * BIAS_B, &p.mb, bBar0, 0, (qt + 1) * BQ, h);
+        }
+#else
         if (pairOk) {
           for (int tq = 0; tq < 2; ++tq)
             for (int t = ((rank + tq * TILES) & 1); t < TILES; t += 2)
@@ -1680,6 +1701,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
               tma3(su(smem) + L::O_B6 + t * BIAS6_B, &p.mTBias, bBar, t * BK, 384, h);
           }
         }
+#endif
         auto issueQ = [&](int kk) {
           const int r0 = rowOf(kk);
           if (r0 < 0) return;
@@ -1695,8 +1717,32 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           }
         };
         issueQ(0);
+#if LF_Q6FOLD_C275
+        auto issueBiasRest = [&]() {
+          if (pairOk) {
+            for (int tq = 0; tq < 2; ++tq)
+              for (int t = 1 + ((rank + tq) & 1); t < TILES; t += 2)
+                tma3Mcast(su(smem) + L::O_BIAS + (tq * TILES + t) * BIAS_B, &p.mb, bBar, t * BK, (qt + tq) * BQ, h, 3u);
+            if (ctaHasQ6) {
+              for (int t = rank; t < TILES; t += 2)
+                tma3Mcast(su(smem) + L::O_B6 + t * BIAS6_B, &p.mTBias, bBar, t * BK, 384, h, 3u);
+            }
+          } else {
+            for (int tq = 0; tq < 2; ++tq)
+              for (int t = 1; t < TILES; ++t)
+                tma3(su(smem) + L::O_BIAS + (tq * TILES + t) * BIAS_B, &p.mb, bBar, t * BK, (qt + tq) * BQ, h);
+            if (ctaHasQ6) {
+              for (int t = 0; t < TILES; ++t)
+                tma3(su(smem) + L::O_B6 + t * BIAS6_B, &p.mTBias, bBar, t * BK, 384, h);
+            }
+          }
+        };
+#endif
         int pS = 0; uint32_t pPh = 0u, u6 = 0, q6SlotPh = 0u, q6SlotPend = 0u;
         bool wrapped = false;
+#if LF_Q6FOLD_C275
+        bool biasRestSent = false;
+#endif
         for (int k = 0; ; ++k) {
           const int row0 = rowOf(k);
           if (row0 < 0) break;
@@ -1727,12 +1773,18 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
                 tma3(st + r * KV_ROW + KV_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
               }
             }
+#if LF_Q6FOLD_C275
+            if (!biasRestSent) { issueBiasRest(); biasRestSent = true; }
+#endif
             if (need6) q6SlotPend |= (1u << s);
             if (t == 2) issueQ(k + 1);
             ++pS; if (pS == NST) { pS = 0; pPh ^= 1u; wrapped = true; }
           }
           if (need6) ++u6;
         }
+#if LF_Q6FOLD_C275
+        if (!biasRestSent) issueBiasRest();
+#endif
       }
       return;
     }
@@ -1919,6 +1971,14 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
   // ---- Consumer WGs 0..3: exact flash90K HACC_PV + PIPE + EREL + EF24 (static 96 regs, 0 setmaxnreg!) ----
   const int wr = wg & 1, wq = wg >> 1;
   const int brow = wiw * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+#if LF_Q6FOLD_C275
+  uint32_t q6bOff[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    q6bOff[i] = (uint32_t)(brow * 128u + ((((2 * i + bkb) ^ (brow & 7))) << 4));
+    asm volatile("" : "+r"(q6bOff[i]));
+  }
+#endif
   const uint32_t kvOff = __shfl_sync(~0u, (uint32_t)(wr * KV_ROW), 0);
   const uint32_t k0Stage = __shfl_sync(~0u, su(smem) + kvOff, 0);
   const uint32_t v0Stage = k0Stage + KV_B;
@@ -1926,6 +1986,9 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
   const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + L::O_ONES) - v0Stage) << 12), 0);
   const uint32_t startStepS = ((uint32_t)STAGE_BYTES >> 4) - ((uint32_t)STAGE_BYTES << 12);
 
+#if LF_Q6FOLD_C275
+  barWait(bBar0, 0);
+#else
   barWait(bBar, 0);
   {
     const int tailLive = n - (TILES - 1) * BK;
@@ -1945,6 +2008,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       asm volatile("barrier.cta.sync 3, 512;\n" ::: "memory");
     }
   }
+#endif
 
   int curS = 0; uint32_t curPh = 0u;
   for (int k = 0; ; ++k) {
@@ -2000,7 +2064,11 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 #pragma unroll
       for (int nb = 0; nb < N / 8; nb += 2) {
         uint32_t r4[4];
+#if LF_Q6FOLD_C275
+        ldsm4x(r4, bt + q6bOff[nb >> 1]);
+#else
         ldsm4x(r4, bt + brow * 128u + ((((nb + bkb) ^ (brow & 7))) << 4));
+#endif
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
       barWait(full + s, phIn & 1u);
@@ -2061,6 +2129,11 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         bFold = newB;
       }
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
+#if LF_Q6FOLD_C275
+      constexpr uint32_t VD_DN = (64u << 16) - 64u;
+      const uint32_t vMin = (start - (uint32_t)(N / 16 - 1) * VD_DN) & 0x3fffffffu;
+      const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
+#endif
       fenceAcc();
       const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
       auto doExpP = [&](auto kkTag) {
@@ -2072,7 +2145,11 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
       };
       auto issueOLP = [&](int kk) {
+#if LF_Q6FOLD_C275
+        const uint64_t vd = vdMin + (uint64_t)((uint32_t)(N / 16 - 1 - kk) * VD_DN);
+#else
         const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+#endif
         mmaOL_HK(lh, oh, S + 4 * kk, vd);
       };
       doExpP(std::integral_constant<int, 0>{});
@@ -2086,6 +2163,29 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       if constexpr (N >= 64) issueOLP(3);
       wgCommit();
       if constexpr (N2 > 0) {
+#if LF_Q6FOLD_C275
+        if constexpr (FIRST_MODE == 1) {
+          if (k == 0) {
+            barWait(bBar, 0);
+            const int tailLive = n - (TILES - 1) * BK;
+            if (tailLive < 16) {
+#pragma unroll 1
+              for (int tq = 0; tq < 2; ++tq) {
+                uint8_t* bt = smem + L::O_BIAS + (tq * TILES + (TILES - 1)) * BIAS_B;
+#pragma unroll 1
+                for (int idx = tid; idx < BQ * 16; idx += R * 128) {
+                  const int r = idx >> 4, c = idx & 15;
+                  if (c >= tailLive) {
+                    const int sw = ((c >> 3) ^ (r & 7)) << 4;
+                    *reinterpret_cast<uint16_t*>(bt + r * 128 + sw + (c & 7) * 2) = 0xFC00u;
+                  }
+                }
+              }
+              asm volatile("barrier.cta.sync 3, 512;\n" ::: "memory");
+            }
+          }
+        }
+#endif
         int nxtS = curS; uint32_t nxtPh = curPh;
         adv1(nxtS, nxtPh);
         uint32_t next[N2 / 4];
@@ -2108,9 +2208,16 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
     loadQK(0, curS, curPh, carry, std::integral_constant<int, BK>{});
     wgWait0();
     fenceR(carry);
+#if LF_Q6FOLD_C275
+    stepPipe(0, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{});
+#pragma unroll 1
+    for (int t = 1; t < TILES - 2; ++t)
+      stepPipe(t, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{});
+#else
 #pragma unroll 1
     for (int t = 0; t < TILES - 2; ++t)
       stepPipe(t, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, std::integral_constant<int, -1>{});
+#endif
     stepPipe(TILES - 2, std::integral_constant<int, BK>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
     stepPipe(TILES - 1, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
 
