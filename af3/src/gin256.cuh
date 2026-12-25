@@ -27,9 +27,17 @@ struct QParams {
   const __nv_bfloat16* pair; const float* gamma; const float* beta; const float* qb; half* bias;
   size_t q0, rows, wRows;
   int n, heads, stride, tiles, nblk, gate0; bool tr, swap;
+  // PACK (flash90_d64v8_tu.cu reads it): keys and values not beside q and the gate but in blocks of their own, a block the 64 keys of
+  // two rows and one head: [2 rows][64 keys][64] e4m3 keys, 64 B swizzled, then the two rows' transposed e4m3 values / 16, eight
+  // channels (512 B) of a row in turn. A tile's 128 rows are then two rows' 64-key pieces, padded where a row ends.
+  uint8_t* kvPack;
+  CUtensorMap tm_vt;
 };
 
 #if LF_TRI90
+T90_DEVI void bulk_store_q(uint64_t d, uint32_t s, uint32_t bytes) {
+  asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n" :: "l"(d), "r"(s), "r"(bytes) : "memory");
+}
 T90_DEVI void sts32q(uint32_t a, uint32_t v) { asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(a), "r"(v) : "memory"); }
 T90_DEVI uint32_t cvt_e4x2_q(float a, float b) {
   uint16_t e;
@@ -89,7 +97,7 @@ T90_DEVI void chainSS8Z128(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
-template <int NB, bool K8Q8 = false>
+template <int NB, bool K8Q8 = false, bool PACK = false>
 __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -139,12 +147,20 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
   const int l16 = lane & 15, half_ = lane >> 4;
   uint32_t w = 0, eb = 0;
   uint4 raw[8][2];
+  const unsigned KT = (n + 63u) / 64u;                    // (PACK: a warpgroup's 64 rows are keys [64 kt, 64 kt + 64) of row prow)
   auto loadRaw = [&](int t) {
     const size_t base = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * T_BM + 64 * cw + 16 * wiw;
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
       const size_t qq = base + 2 * u + half_;
       size_t src = p.q0 + qq;
+      if constexpr (PACK) {
+        const unsigned wt = (unsigned)(qq >> 6), prow = wt / KT, tok = (wt - prow * KT) * 64u + (unsigned)(qq & 63);
+        const uint4* rp = reinterpret_cast<const uint4*>(p.pair + (p.tr ? (size_t)tok * n + prow : (size_t)prow * n + tok) * CZ + 16 * l16);
+        const bool ok = tok < n && prow < n;
+        raw[u][0] = ok ? rp[0] : make_uint4(0u, 0u, 0u, 0u); raw[u][1] = ok ? rp[1] : make_uint4(0u, 0u, 0u, 0u);
+        continue;
+      }
       if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
       const uint4* rp = reinterpret_cast<const uint4*>(p.pair + src * CZ + 16 * l16);
       const bool ok = qq < p.rows;
@@ -155,6 +171,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
   for (int t = 0; t < nIter; ++t) {
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * T_BM;
     const size_t wg0 = row0 + 64 * cw;
+    const unsigned wt = (unsigned)(wg0 >> 6), prow = PACK ? wt / KT : 0u, kt = PACK ? wt - prow * KT : 0u;
     if (t > 0) named_bar_sync(bar, 128);
     {
       float gm[16], bt[16];
@@ -246,15 +263,51 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
 #pragma unroll
           for (int c2 = 0; c2 < 2; ++c2) {
             const uint32_t gran = (uint32_t)(4 * h + 2 * c2 + (mtx >> 1));
-            stsm_x4(sb_u + (uint32_t)srow * 128u + ((gran ^ sw) << 4),
+            const uint32_t at = PACK && isK ? (uint32_t)(h * 4096 + srow * 64) + (((gran & 3u) ^ ((uint32_t)(srow >> 1) & 3u)) << 4)
+                                            : (uint32_t)srow * 128u + ((gran ^ sw) << 4);
+            stsm_x4(sb_u + at,
                     pA[2 * c2], pB[2 * c2], pA[2 * c2 + 1], pB[2 * c2 + 1]);
           }
         }
         fence_proxy_async();
         if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         named_bar_sync(bar, 128);
+        if constexpr (PACK) {
+          if (elect) {
+            if (!isK) tma_store_3d(&p.tm_o8, sbuf, IS_G ? NB * 32 + 128 * (b - 3 * NB / 4) : 128 * b, (int)(kt * 64u), (int)prow);
+            else if (prow < n) {
+              const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 1) * KT + kt) * p.heads + 2 * (b - NB / 4)) * 16384u + (prow & 1u) * 4096u);
+              bulk_store_q(d, sb_u, 4096u); bulk_store_q(d + 16384u, sb_u + 4096u, 4096u);
+            }
+            tma_commit();
+          }
+          return;
+        }
         const int col8 = IS_G ? (3 * NB * 64 + 128 * (b - 3 * NB / 4)) : (isK ? (NB * 64 + 128 * (b - NB / 4)) : (128 * b));
         if (elect) { tma_store_3d(&p.tm_o8, sbuf, col8, (int)wg0, 0); tma_commit(); }
+      };
+      // (PACK) two heads' values, 64 channels x 64 keys each as 64 B swizzled rows, the keys in the order a register fragment of 8-bit
+      // weights holds them (0 1 8 9 2 3 10 11 ... of each 16), as ginw90K256 writes its 32-wide heads'
+      auto epilogueV = [&](float (&acc)[64], int b) {
+        fence_regs(acc);
+        uint8_t* sbuf = sStage + cw * 32768 + (eb & 1) * 16384;
+        ++eb;
+        const uint32_t sb_u = smem_u32(sbuf), kOff = (uint32_t)(16 * wiw + 4 * (g >> 1));
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+          const uint32_t v = cvt_e4x2_q(acc[4 * c] * p.invV, acc[4 * c + 1] * p.invV) | (cvt_e4x2_q(acc[4 * c + 2] * p.invV, acc[4 * c + 3] * p.invV) << 16);
+          const uint32_t o = __shfl_xor_sync(0xffffffffu, v, 4);
+          const uint32_t u = (g & 1) ? __byte_perm(o, v, 0x7351u) : __byte_perm(v, o, 0x6240u);
+          const uint32_t chan = (uint32_t)(8 * c + 2 * q + (g & 1));
+          sts32q(sb_u + chan * 64u + (kOff ^ (((chan >> 1) & 3u) << 4)), u);
+        }
+        fence_proxy_async();
+        if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        named_bar_sync(bar, 128);
+        if (elect) {
+          tma_store_3d(&p.tm_vt, sbuf, (int)((prow & 1u) * 128u), 0, (int)(((prow >> 1) * KT + kt) * (unsigned)p.heads) + 2 * (b - NB / 2));
+          tma_commit();
+        }
       };
       auto epilogue16 = [&](float (&acc)[64], int b, auto checkGateTag) {
         constexpr bool CHECK_GATE = decltype(checkGateTag)::value;
@@ -302,8 +355,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
 #pragma unroll
         for (int rr = 0; rr < 2; ++rr) {
           const size_t row = wg0 + 16 * wiw + g + 8 * rr;
-          if (row >= p.rows) continue;
-          const unsigned Q = (unsigned)(p.q0 + row), qa = Q / n, qb_ = Q - qa * n;
+          const unsigned tok = kt * 64u + 16u * wiw + g + 8u * rr;
+          if (PACK ? tok >= n || prow >= n : row >= p.rows) continue;
+          const unsigned Q = (unsigned)(p.q0 + row), qa = PACK ? prow : Q / n, qb_ = PACK ? tok : Q - qa * n;
           const unsigned a = p.tr ? qb_ : qa, b_ = p.tr ? qa : qb_;
           const size_t i = p.swap ? b_ : a, jj = p.swap ? a : b_;
 #pragma unroll
@@ -317,21 +371,22 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         }
       };
       float acc0[64], acc1[64];
+      auto values = [&](float (&acc)[64], int b) { if constexpr (PACK) epilogueV(acc, b); else epilogue16(acc, b, std::false_type{}); };
       if (row0 < p.wRows) {
         issue(acc0, w);
         if constexpr (K8Q8) {
           if constexpr (NB == 4) {
             issue(acc1, w + 1); wgmma_wait1(); release(w); epilogue8(acc0, 0, std::false_type{});
             issue(acc0, w + 2); wgmma_wait1(); release(w + 1); epilogue8(acc1, 1, std::false_type{});
-            issue(acc1, w + 3); wgmma_wait1(); release(w + 2); epilogue16(acc0, 2, std::false_type{});
+            issue(acc1, w + 3); wgmma_wait1(); release(w + 2); values(acc0, 2);
             w += 2;
           } else {
             issue(acc1, w + 1); wgmma_wait1(); release(w); epilogue8(acc0, 0, std::false_type{});
             issue(acc0, w + 2); wgmma_wait1(); release(w + 1); epilogue8(acc1, 1, std::false_type{});
             issue(acc1, w + 3); wgmma_wait1(); release(w + 2); epilogue8(acc0, 2, std::false_type{});
             issue(acc0, w + 4); wgmma_wait1(); release(w + 3); epilogue8(acc1, 3, std::false_type{});
-            issue(acc1, w + 5); wgmma_wait1(); release(w + 4); epilogue16(acc0, 4, std::false_type{});
-            issue(acc0, w + 6); wgmma_wait1(); release(w + 5); epilogue16(acc1, 5, std::false_type{});
+            issue(acc1, w + 5); wgmma_wait1(); release(w + 4); values(acc0, 4);
+            issue(acc0, w + 6); wgmma_wait1(); release(w + 5); values(acc1, 5);
             issue(acc1, w + 7); wgmma_wait1(); release(w + 6); epilogue8(acc0, 6, std::true_type{});
             w += 6;
           }
@@ -411,7 +466,7 @@ struct Q16Params {
   half* bias;
   size_t q0, rows, wRows;
   int n, heads, stride, tiles, gate0;
-  float vs;                  // the values' scale (GATE_OUT.vScale)
+  float vs, qs;              // the values' scale (GATE_OUT.vScale) and the queries' (1, or the attention's where its kernel adds Q K^T to the bias as it is)
   bool tr, swap;
 };
 
@@ -622,7 +677,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
       uint8_t* sbuf = sStage + cw * 16384 + rh * 8192;
       const uint32_t sb_u = smem_u32(sbuf);
       const bool gate = p.qb && 64 * b >= p.gate0;
-      const float m = 96 * b >= p.gate0 && 64 * b < p.gate0 ? p.vs : 1.f;
+      const float m = 96 * b >= p.gate0 && 64 * b < p.gate0 ? p.vs : 192 * b < p.gate0 ? p.qs : 1.f;
       uint32_t hA[8], hB[8];
 #pragma unroll
       for (int c = 0; c < 8; ++c) {
@@ -858,7 +913,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
         uint8_t* sbuf = sStage + cw * 16384 + hh * 8192;
         const uint32_t sb_u = smem_u32(sbuf);
         const bool gate = p.qb && 64 * b64 >= p.gate0;
-        const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 1.f;
+        const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? p.qs : 1.f;
         uint32_t hA[8], hB[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -939,7 +994,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
 }
 
 inline bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
-                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs) {
+                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs, float qs) {
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;
   static LF_TLS std::map<const half*, half*> packed16;
   static LF_TLS bool hooked = false;
@@ -963,7 +1018,7 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
-  p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 3 * (NQ / 4); p.vs = vs;
+  p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 3 * (NQ / 4); p.vs = vs; p.qs = qs;
   if (useW128) {
     p.tiles = (int)((rows + W128_BM - 1) / W128_BM);
     static LF_TLS bool attrW128 = false;
@@ -1006,8 +1061,8 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
-                      float qScaleLog2e = 0.f, float vs = 1.f) {
-  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs);
+                      float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr) {
+  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f);
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
   static std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);
@@ -1040,6 +1095,19 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
   p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.nblk = NQ / 128; p.gate0 = 3 * (NQ / 4);
   p.tiles = (int)((rows + T_BM - 1) / T_BM);
+  p.kvPack = kvPack;
+  if (kvPack) {
+    const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n, W = (size_t)heads * 64;
+    if (!k8q8 || p.nblk != 8 || heads != 4 || q0 || rows != N * N || wRows != rows) { fprintf(stderr, "gin256: packed keys and values asked for a part of the pair\n"); lfExit(1); }
+    p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * T_BM;
+    p.invV = p.inv * 0.0625f;
+    p.tm_o8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * W), N, N}, {(uint64_t)(2 * W), N * 2 * W}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_vt = map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {256, 8, (uint64_t)((N + 1) / 2) * KT * heads}, {1024, 16384}, {128, 8, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    static bool attrP = false;
+    if (!attrP) { smemAttrNamed((gin256K<8, true, true>), (size_t)Q_SMEM, "tri90::gin256K<8,1,PACK>"); attrP = true; }
+    gin256K<8, true, true><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    return true;
+  }
   static bool attr4 = false, attr8 = false, attr4q = false, attr8q = false;
   if (p.nblk == 4) {
     if (k8q8) {

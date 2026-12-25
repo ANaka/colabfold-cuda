@@ -3317,7 +3317,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         // (not under --fp8 --approx: there FoldBench put its mean DockQ at -0.99 x 100, [-3.67, +1.15], where the bound is -2)
         const bool g4x4 = !g256 || (LF_G256_4X4 && !(fp8TriHopper() && lfmath::allowApprox()));
-        const float vs = g4x4 && ((g256K8 && gated8) || gated16) ? fl90::gated4x4VScale(n, heads, D) : 1.f;
+        const float vs = g4x4 && ((g256K8 && gated8) || gated16) ? (D == 64 ? (gated16 ? fl90::d64f16VScale(n, heads) : 1.f) : fl90::gated4x4VScale(n, heads, D)) : 1.f;
         fl90::GATE_OUT.vScale = vs;
 #ifndef LF_GRID_PACK
 #define LF_GRID_PACK 1
@@ -3328,6 +3328,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)n + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;
           if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
         }
+        if (g256 && g256K8 && gated8 && D == 64 && r0 == 0 && rows == (size_t)n && fl90::d64v8Takes(n, heads)) {
+          const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)n + 1) / 2) * (((size_t)n + 63) / 64) * heads * 16384;
+          if (qg + kv <= (prs + 128) * 4 * Wd * sizeof(T)) kvPack = reinterpret_cast<uint8_t*>(qkvgOut) + qg;
+        }
         fl90::GATE_OUT.kvPack = kvPack;
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
@@ -3335,7 +3339,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
           made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
                                   first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
-                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs);
+                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack);
           if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
         } else {
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,

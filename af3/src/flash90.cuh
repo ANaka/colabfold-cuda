@@ -247,6 +247,25 @@ static inline float gated4x4VScale(int n, int heads, int D) {
   if (!LF_GATED_4X4 || D != 32 || heads <= 4 || sms < 114 || n < lo || n > 2047 || PV_HACC_OFF || PV_HACC_HOLD || pvHaccVScaleK(n) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
+// 64-wide heads under --fp8 --approx (Chai-1): whether flash90_d64v8_tu.cu's kernel folds them, so that gin256 packs its keys and
+// transposed e4m3 values for it. Asked once, by the writer; the attention follows GATE_OUT.kvPack.
+#ifndef LF_FLASH64_V8T
+#define LF_FLASH64_V8T 1
+#endif
+// ...and under --approx alone, its f16 form: the scale gin256F16 writes the values at for it, 1 where flash90K runs
+#ifndef LF_FLASH64_4X2
+#define LF_FLASH64_4X2 1
+#endif
+#if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
+static inline bool d64v8Takes(int n, int heads) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= 193 && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
+}
+static inline float d64f16VScale(int n, int heads) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_FLASH64_4X2 && heads == 4 && sms >= 114 && n >= 193 && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD ? 0.03125f : 1.f;
+}
+#endif
 static inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
@@ -2188,6 +2207,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
         continue;
       }
+      if (GATE_OUT.vScale != 1.f) {                // (gin256F16 wrote the values scaled: d64f16VScale)
+        if (!std::is_same_v<OT, __nv_bfloat16> || heads != 4 || p.noGate || qBias || posS != 4 * W) { fprintf(stderr, "flash90: scaled V for 64-wide heads reached another output\n"); lfExit(1); }
+        GATE_OUT.att = true;
+        p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r }, { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 },
+                          { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        p.gate8 = reinterpret_cast<const uint8_t*>(qkvg + at * rowS);
+        p.outSc = 1.f / GATE_OUT.vScale;
+#if defined(LF_D16_PVOVF)
+        p.pvOvf = d16PvOvf();
+#else
+        p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+#endif
+        launchStream64x4x2TU(p, false, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+        continue;
+      }
       // D=64 FP16 (--no-fp8 Chai-1): four-warpgroup streaming 2Q x 2R + odd 1Q x 4R (AF3_FL_M64=0 for legacy 3Q/2R).
       if (sms >= 114 && m64 && qt1 >= 2 && (int)r >= 4) {
         launchMixedStream64<false, OT>(p, sms);
@@ -2560,6 +2594,23 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
       };
       if (useShort) launchS(std::true_type{}); else launchS(std::false_type{});
     } else {
+      if (GATE_OUT.kvPack) {       // (gin256K<8,1,PACK>: a pair's queries and gate alone in qkvg, keys and values in blocks)
+        if (at || r != rows || r != (size_t)n || heads != 4) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
+        const uint64_t KT = ((uint64_t)n + 63) / 64, rg2 = ((uint64_t)n + 1) / 2;
+        p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, { (uint64_t)2 * W, (uint64_t)n, r }, { (uint64_t)2 * W, (uint64_t)n * 2 * W },
+                           { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_64B);
+        p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.kvPack, { 128, KT * heads * 128, rg2 }, { 128, KT * heads * 16384 },
+                          { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+        p.gate8 = reinterpret_cast<const uint8_t*>(qkvg);
+        p.e8Sc = outSc;
+#if defined(LF_D16_PVOVF)
+        p.pvOvf = d16PvOvf();
+#else
+        p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+#endif
+        launchStream64x4x2TU(p, true, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+        continue;
+      }
       static const bool m64 = true;
       if (sms >= 114 && m64 && qt1 >= 2 && (int)r >= 4) {
         launchMixedStream64<true, uint8_t>(p, sms);
