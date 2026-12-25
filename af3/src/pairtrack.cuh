@@ -877,6 +877,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 }
 
 #include "tricontract.cuh"
+#if LF_TRICONTRACT_H16_SM12
+#include "th16h.cuh"        // (sm_120 --approx: the bf16 contraction on TMA + f16 MMAs, the scale hoisted into triIn256K)
+#endif
+#line 880
 #include "triingemm.cuh"
 #include "fp8host.cuh"
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
@@ -1689,6 +1693,43 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
+#if LF_TRICONTRACT_H16_SM12
+          // (a 5090 / GB10 under --approx: a and b f16 at the weights' per-channel scale, th16h.cuh's contraction, the same output)
+          if constexpr (CC == 128) {
+            unsigned* h16ovf = nullptr;
+            const float* h16sc = (C == 128 && HW == C && wideTriInWarps(C) == TRIIN_TWO_TILES)
+              ? th16::plan(np, cs, C, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
+                           ab, bb, pb, &h16ovf)
+              : nullptr;
+            if (h16sc) {
+              half* ah = reinterpret_cast<half*>(ab);
+              half* bh = reinterpret_cast<half*>(bb);
+              const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+              constexpr size_t smIn = wideTriInSmemW(128, TRIIN_TWO_TILES);
+              const unsigned nbIn = (unsigned)((cs + triInRowsOf(TRIIN_TWO_TILES) - 1) / triInRowsOf(TRIIN_TWO_TILES));
+              const unsigned ntIn = (unsigned)(32 * triInWarpsOf(TRIIN_TWO_TILES));
+              if (PAIR16) {
+                static LF_TLS bool attr16 = false;
+                if (!attr16) { smemAttr((triIn256K<128, 4, half, 1, false, P16, 2, 4, half, true>), (int)smIn); attr16 = true; }
+                triIn256K<128, 4, half, 1, false, P16, 2, 4, half, true><<<nbIn, ntIn, smIn, STREAM>>>(
+                    pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ah, bh, t2,
+                    n, np, cs, h16sc, RectMap{});
+              } else {
+                static LF_TLS bool attr32 = false;
+                if (!attr32) { smemAttr((triIn256K<128, 4, half, 1, false, float, 2, 4, half, true>), (int)smIn); attr32 = true; }
+                triIn256K<128, 4, half, 1, false, float, 2, 4, half, true><<<nbIn, ntIn, smIn, STREAM>>>(
+                    pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ah, bh, t2,
+                    n, np, cs, h16sc, RectMap{});
+              }
+              const int K = live::planes(pre, C);
+              th16::run(outgoing, np, cs, K, alpha, ah, bh, pb, h16sc, C, h16ovf);
+              triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                    Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
+              return;
+            }
+          }
+#endif
+#line 1692
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
