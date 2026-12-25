@@ -3673,6 +3673,10 @@ inline LF_TLS bool DT_FORK = false;
 #ifndef LF_DIFF_BLK16_SM12
 #define LF_DIFF_BLK16_SM12 1
 #endif
+#include "mx8diff12.h"
+#if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "mx8diff12host.cuh"
+#endif
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
 #if LF_DIFF_BLK16_SM12 && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   return haccAllowed() && lfmath::allowApprox() && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
@@ -4177,6 +4181,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = qkvEarly = true;
           }
         }
+#if (LF_MXFP8_DIFF_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>)
+          if (!qDone && !blk16 && !tok && mx8df12::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
+#endif
         if (!qDone) diffLinear16F<T>(blk16, at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
     }
@@ -4309,6 +4317,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           oDone = true;
         }
       }
+#if (LF_MXFP8_DIFF_SM12 & 2) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>)
+        if (!oDone && !blk16 && !tok && mx8df12::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
+#endif
       if (!oDone) diffLinear16F<T>(blk16, at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
@@ -4378,6 +4390,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (grows) {
       bool upSwF16Done = false;
       bool sp24Done = false;
+#if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        if (!up8 && !blk16 && !tok && !up &&
+            mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+          upSwF16Done = sp24Done = true;
+        }
+      }
+      if (!upSwF16Done)
+#endif
       if constexpr (std::is_same_v<T, half>) {
         static const bool diffSp24 = false;
         static const int up192x256Env = !haccAllowed() ? 0
@@ -4467,7 +4488,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = true;
         }
       }
+#if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      bool upMx8Done = false;
+      if constexpr (std::is_same_v<T, half>)
+        if (!up8 && !upSwF16Done && !blk16 && !tok && up &&
+            mx8df12::runLinear(at(tn, C), at(wide, (size_t)3 * I), krows, C, 3 * I, w1)) upMx8Done = true;
+      if (!up8 && !upSwF16Done && !upMx8Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+#else
       if (!up8 && !upSwF16Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+#endif
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
@@ -4530,6 +4559,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dDone = true;
           }
         }
+#if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>)
+          if (!dDone && !blk16 && !tok && mx8df12::runLinear(at(gated, I), at(proj, C), krows, I, C, B + ".ffwTransition2")) dDone = true;
+#endif
         if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
