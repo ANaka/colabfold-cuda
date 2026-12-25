@@ -597,6 +597,10 @@ FL90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, i
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
 }
+FL90_DEVI void tma4(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, int c3) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "r"(c3) : "memory");
+}
 FL90_DEVI void loadKv4(uint32_t dst, const Params& p, uint64_t* bar, int h, int t, int row0) {
   if (p.blk32k)
     asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
@@ -2814,30 +2818,32 @@ inline int q6FoldEnv() {
   static const int v = getenv("AF3_FL_Q6FOLD") ? atoi(getenv("AF3_FL_Q6FOLD")) : 1;
   return v;
 }
+template <int NST_ = 5>
 struct LayQ6Fold {
-  static constexpr int NST = 4, R = 4, D = 32, TILES = 7;
+  static constexpr int NST = NST_, R = 4, D = 32, TILES = 7;
   static constexpr int KV_B = BK * D * 2;          // 4,096
   static constexpr int KV_ROW = 2 * KV_B;          // 8,192
   static constexpr int STAGE_BYTES = 2 * KV_ROW;   // 16,384
   static constexpr int BIAS_B = BQ * BK * 2;       // 8,192
   static constexpr int BIAS6_B = 16 * BK * 2;      // 2,048
-  static constexpr int O_BIAS = NST * STAGE_BYTES; // 65,536
-  static constexpr int O_B6   = O_BIAS + 14 * BIAS_B; // 180,224
-  static constexpr int O_ONES = O_B6 + TILES * BIAS6_B; // 194,560
-  static constexpr int O_Q    = O_ONES + 2048;     // 196,608
-  static constexpr int O_Q6   = O_Q + R * KV_B;    // 212,992
-  static constexpr int O_BARS = O_Q6 + 2048;       // 215,040
-  static constexpr int BYTES  = O_BARS + 256;      // 215,296 <= 232,448
+  static constexpr int O_BIAS = NST * STAGE_BYTES; // 65,536 (NST=4) / 81,920 (NST=5)
+  static constexpr int O_B6   = O_BIAS + 14 * BIAS_B; // 180,224 / 196,608
+  static constexpr int O_ONES = O_B6 + TILES * BIAS6_B; // 194,560 / 210,944
+  static constexpr int O_Q    = O_ONES + 2048;     // 196,608 / 212,992
+  static constexpr int O_Q6   = O_Q + R * KV_B;    // 212,992 / 229,376
+  static constexpr int O_BARS = O_Q6 + 2048;       // 215,040 / 231,424
+  static constexpr int BYTES  = O_BARS + 256;      // 215,296 / 231,680 <= 232,448
   static constexpr int THREADS = 640;
+  static_assert(NST == 4 || NST == 5, "LayQ6Fold NST must be 4 or 5");
   static_assert(O_ONES < (1 << 18), "LayQ6Fold O_ONES must fit 14-bit WGMMA LDO");
   static_assert(BYTES <= 232448, "LayQ6Fold shared memory");
 };
 
-template <int Q6_MODE>
+template <int Q6_MODE, int NST = 5>
 __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant__ Params p) {
 #if LF_FL90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  using L = LayQ6Fold;
-  constexpr int NST = L::NST, R = L::R, D = L::D, TILES = L::TILES;
+  using L = LayQ6Fold<NST>;
+  constexpr int R = L::R, D = L::D, TILES = L::TILES;
   constexpr int KV_B = L::KV_B, KV_ROW = L::KV_ROW, STAGE_BYTES = L::STAGE_BYTES;
   constexpr int BIAS_B = L::BIAS_B, BIAS6_B = L::BIAS6_B;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -2848,7 +2854,16 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
   uint64_t* bBar    = qEmpty + 1;
   uint64_t* q6Full  = bBar + 1;
   uint64_t* q6Empty = q6Full + 1;
-  uint64_t* q6SlotE = q6Empty + 1; // 4 slots
+  uint64_t* q6SlotE = q6Empty + 1; // NST slots (20 barriers = 160 B <= 256 B)
+
+  auto adv1 = [](int& s, uint32_t& ph) __attribute__((always_inline)) {
+    ++s; if (s == NST) { s = 0; ph ^= 1u; }
+  };
+  auto adv7 = [](int& s, uint32_t& ph) __attribute__((always_inline)) {
+    s += 7;
+    if constexpr (NST == 4) { ph ^= (uint32_t)((s >> 2) & 1); s &= 3; }
+    else { if (s >= 10) { s -= 10; } else { s -= 5; ph ^= 1u; } }
+  };
 
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, n = p.n;
@@ -2936,12 +2951,18 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           if (r0 < 0) return;
           if (kk > 0) barWait(qEmpty, (kk - 1) & 1);
           barExpect(qFull, R * KV_B);
+          if (p.k8t) {
+            tma4(su(smem) + L::O_Q,            &p.mv8t, qFull, h * D, qt * BQ,       0, r0);
+            tma4(su(smem) + L::O_Q + 2 * KV_B, &p.mv8t, qFull, h * D, (qt + 1) * BQ, 0, r0);
+          } else {
 #pragma unroll
-          for (int r = 0; r < R; ++r)
-            tma3(su(smem) + L::O_Q + r * KV_B, &p.mq, qFull, h * D, (qt + (r >> 1)) * BQ, r0 + (r & 1));
+            for (int r = 0; r < R; ++r)
+              tma3(su(smem) + L::O_Q + r * KV_B, &p.mq, qFull, h * D, (qt + (r >> 1)) * BQ, r0 + (r & 1));
+          }
         };
         issueQ(0);
-        uint32_t u = 0, u6 = 0, q6SlotPh = 0u, q6SlotPend = 0u;
+        int pS = 0; uint32_t pPh = 0u, u6 = 0, q6SlotPh = 0u, q6SlotPend = 0u;
+        bool wrapped = false;
         for (int k = 0; ; ++k) {
           const int row0 = rowOf(k);
           if (row0 < 0) break;
@@ -2953,9 +2974,9 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
             tma3(su(smem) + L::O_Q6 + 1024, &p.mk8, q6Full, h * D, 384, row0 + 1);
           }
 #pragma unroll 1
-          for (int t = 0; t < TILES; ++t, ++u) {
-            const int s = (int)(u & 3);
-            if (u >= NST) barWait(empty + s, ((u >> 2) - 1) & 1);
+          for (int t = 0; t < TILES; ++t) {
+            const int s = pS;
+            if (wrapped) barWait(empty + s, pPh ^ 1u);
             if ((q6SlotPend >> s) & 1u) {
               barWait(q6SlotE + s, (q6SlotPh >> s) & 1u);
               q6SlotPh ^= (1u << s);
@@ -2963,13 +2984,18 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
             }
             const uint32_t st = su(smem) + (uint32_t)s * STAGE_BYTES;
             barExpect(full + s, STAGE_BYTES);
+            if (p.k8t) {
+              tma4(st, &p.mk8t, full + s, h * D, t * BK, 1, row0);
+            } else {
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-              tma3(st + r * KV_ROW,        &p.mq, full + s, Wd + h * D,     t * BK, row0 + r);
-              tma3(st + r * KV_ROW + KV_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+              for (int r = 0; r < 2; ++r) {
+                tma3(st + r * KV_ROW,        &p.mq, full + s, Wd + h * D,     t * BK, row0 + r);
+                tma3(st + r * KV_ROW + KV_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+              }
             }
             if (need6) q6SlotPend |= (1u << s);
             if (t == 2) issueQ(k + 1);
+            ++pS; if (pS == NST) { pS = 0; pPh ^= 1u; wrapped = true; }
           }
           if (need6) ++u6;
         }
@@ -2995,11 +3021,11 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       }
       asm volatile("barrier.cta.sync 4, 64;\n" ::: "memory");
     }
-    uint32_t u = 0, q6k = 0;
+    int hS = 0; uint32_t hPh = 0u, q6k = 0;
     for (int k = 0; ; ++k) {
       const int row0 = rowOf(k);
       if (row0 < 0) break;
-      if (!doQ6At(k)) { u += TILES; continue; }
+      if (!doQ6At(k)) { adv7(hS, hPh); continue; }
       const bool live = (row0 + wr) < p.rows;
       barWait(q6Full, q6k & 1); ++q6k;
       const uint32_t qBase = su(smem) + L::O_Q6 + (uint32_t)wr * 1024u;
@@ -3031,7 +3057,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 
       auto doQ6Step = [&](int t, auto nTag) {
         constexpr int N = decltype(nTag)::value;
-        const int s = (int)(u & 3);
+        const int s = hS;
         const uint32_t kS = su(smem) + (uint32_t)s * STAGE_BYTES + (uint32_t)wr * KV_ROW;
         const uint32_t vS = kS + KV_B;
         const uint32_t bS = su(smem) + L::O_B6 + (uint32_t)t * BIAS6_B;
@@ -3045,7 +3071,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1];
           S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
         }
-        barWait(full + s, (u >> 2) & 1);
+        barWait(full + s, hPh);
         const int kr4 = lane & 15, kk4 = (lane >> 4) & 1;
 #pragma unroll
         for (int nb = 0; nb < N / 8; nb += 2) {
@@ -3100,7 +3126,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         warpPV16<N>(o, l, S, vS, lane);
         __syncwarp();
         if (lane == 0) barArrive(q6SlotE + s);
-        ++u;
+        adv1(hS, hPh);
       };
 #pragma unroll 1
       for (int t = 0; t < TILES - 1; ++t) doQ6Step(t, std::integral_constant<int, BK>{});
@@ -3167,7 +3193,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
     }
   }
 
-  uint32_t u = 0;
+  int curS = 0; uint32_t curPh = 0u;
   for (int k = 0; ; ++k) {
     const int row0 = rowOf(k);
     if (row0 < 0) break;
@@ -3215,8 +3241,6 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       lh[1] = asU32(__hmul2(asH2(lh[1]), c1));
     };
 
-    int curS = (int)(u & 3);
-    uint32_t curPh = (u >> 2) & 1u;
     auto loadQK = [&](int t, int s, uint32_t phIn, auto& S, auto width) {
       constexpr int N = decltype(width)::value;
       const uint32_t bt = su(smem) + L::O_BIAS + (uint32_t)(wq * TILES + t) * BIAS_B;
@@ -3305,8 +3329,8 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
       if constexpr (N >= 64) issueOLP(3);
       wgCommit();
       if constexpr (N2 > 0) {
-        int nxtS = curS + 1; uint32_t nxtPh = curPh;
-        if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
+        int nxtS = curS; uint32_t nxtPh = curPh;
+        adv1(nxtS, nxtPh);
         uint32_t next[N2 / 4];
         loadQK(t + 1, nxtS, nxtPh, next, nextWidth);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
@@ -3321,18 +3345,17 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         wgWait0();
         fenceR(S); fenceAcc();
         if (lane == 0) barArrive(relBar);
+        adv1(curS, curPh);
       }
     };
     loadQK(0, curS, curPh, carry, std::integral_constant<int, BK>{});
     wgWait0();
     fenceR(carry);
 #pragma unroll 1
-    for (int t = 0; t < TILES - 2; ++t, ++u)
+    for (int t = 0; t < TILES - 2; ++t)
       stepPipe(t, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, std::integral_constant<int, -1>{});
     stepPipe(TILES - 2, std::integral_constant<int, BK>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
-    ++u;
     stepPipe(TILES - 1, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-    ++u;
 
     const int i0 = q0 + wiw * 16 + g, i1 = i0 + 8;
     if (live && ((i0 < n && (ovfBad & 0x00008000u)) || (i1 < n && (ovfBad & 0x80000000u))))
@@ -3372,19 +3395,20 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 #endif
 }
 
-template <int Q6_MODE>
+template <int Q6_MODE, int NST = 5>
 inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
-  auto k = flash90K_q6Fold<Q6_MODE>;
+  using L = LayQ6Fold<NST>;
+  auto k = flash90K_q6Fold<Q6_MODE, NST>;
   static LF_TLS int ok = -1;
   if (ok < 0) {
     int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
     ok = 0;
     if (clSup && blocks == 132u) {
-      CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayQ6Fold::BYTES));
+      CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES));
       cudaLaunchConfig_t ocfg{};
-      ocfg.gridDim = dim3(blocks); ocfg.blockDim = dim3(LayQ6Fold::THREADS);
-      ocfg.dynamicSmemBytes = LayQ6Fold::BYTES; ocfg.stream = STREAM;
+      ocfg.gridDim = dim3(blocks); ocfg.blockDim = dim3(L::THREADS);
+      ocfg.dynamicSmemBytes = L::BYTES; ocfg.stream = STREAM;
       cudaLaunchAttribute oa[1]{};
       oa[0].id = cudaLaunchAttributeClusterDimension;
       oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
@@ -3395,8 +3419,8 @@ inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
   }
   if (ok != 1) return false;
   cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3(blocks); cfg.blockDim = dim3(LayQ6Fold::THREADS);
-  cfg.dynamicSmemBytes = LayQ6Fold::BYTES; cfg.stream = STREAM;
+  cfg.gridDim = dim3(blocks); cfg.blockDim = dim3(L::THREADS);
+  cfg.dynamicSmemBytes = L::BYTES; cfg.stream = STREAM;
   cudaLaunchAttribute at[2]{};
   at[0].id = cudaLaunchAttributeClusterDimension;
   at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
@@ -3477,7 +3501,8 @@ inline void mixedQueriesN(const Params& p, int sms) {
               if constexpr (!E8 && TILES == 7 && LAST == 16 && usePipe) {
                 if (p.use195 && useErel) {
                   if (blocks == 132u && p.noGate && p.heads == 4 && p.n >= 385 && p.n <= 400) {
-                    if (q6FoldEnv() != 0 && launchQ6FoldCl2<2>(p, blocks)) return true;
+                    static const int q6Nst = getenv("AF3_FL_Q6_NST") ? atoi(getenv("AF3_FL_Q6_NST")) : 5;
+                    if (q6FoldEnv() != 0 && (q6Nst == 4 ? launchQ6FoldCl2<2, 4>(p, blocks) : launchQ6FoldCl2<2, 5>(p, blocks))) return true;
                   }
                   return launchCl2(peaksTag, std::integral_constant<int, 24>{}, std::true_type{}, std::true_type{});
                 }
@@ -9823,6 +9848,23 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2pGlob);
               p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2pGlob);
+              static const bool q6Tma4 = !(getenv("AF3_FL_Q6_TMA4") && !atoi(getenv("AF3_FL_Q6_TMA4")));
+              if (q6Tma4) {
+                const cuuint64_t shape4[] = { (cuuint64_t)W, (cuuint64_t)n, 4u, (cuuint64_t)r };
+                const cuuint64_t pitch4[] = { (cuuint64_t)8 * W, (cuuint64_t)2 * W, (cuuint64_t)8 * W * n };
+                const cuuint32_t boxK4[] = { (cuuint32_t)D, (cuuint32_t)BK, 2u, 2u };
+                const cuuint32_t boxQ4[] = { (cuuint32_t)D, (cuuint32_t)BQ, 1u, 2u };
+                const cuuint32_t step4[] = { 1u, 1u, 1u, 1u };
+                const CUresult rK = tc5a::encoder()(&p.mk8t, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                    const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, boxK4, step4,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                    qL2pGlob, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                const CUresult rQ = tc5a::encoder()(&p.mv8t, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                    const_cast<half*>(qkvg + at * n * 4 * W), shape4, pitch4, boxQ4, step4,
+                    CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                    qL2pGlob, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                if (rK == CUDA_SUCCESS && rQ == CUDA_SUCCESS) p.k8t = true;
+              }
             }
           }
           oddQueries<false>(p, qt1, sms);
