@@ -280,7 +280,19 @@ static int foldMain(int argc, char** argv) {
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
+#ifndef LF_KEEP16_SM12
+#define LF_KEEP16_SM12 1
+#endif
+#if LF_KEEP16_SM12
+  // (...and on GeForce Blackwell, sm_120 / sm_121: each reader past the trunk then takes the bf16 form a 32 GB 5090
+  // already takes short of room, past ~1,700 tokens - the contacts widened from bf16, the streamed
+  // conditioning, the confidence head's blocks under PAIR16. --define=LF_KEEP16_SM12=0 compiles it out, and the #line
+  // below keeps every later __LINE__ (CK's) where it was: that build is the one without this, byte for byte)
+  const bool keep16 = fast && (ptc::ready() || hopperKernels() || ccOf() == 120 || ccOf() == 121);   // (pairStays16)
+#else
   const bool keep16 = fast && (ptc::ready() || hopperKernels());   // (pairStays16)
+#endif
+#line 284
 #if LF_PAIR_FP16
   // (an FP16 pair: the other cards' kernels read bf16, and several stages turn the 16-bit pair on for themselves)
   if (fast && ccMajor() != 8) { fprintf(stderr, "this build stores the pair in FP16 (LF_PAIR_FP16), which only an Ampere or Ada card's kernels read\n"); return 1; }
