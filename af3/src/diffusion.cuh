@@ -695,6 +695,120 @@ inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
   CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
 }
+#ifndef LF_RF3_DIFF_TOK
+#define LF_RF3_DIFF_TOK 1
+#endif
+#if LF_RF3_DIFF_TOK
+// Token-grouped 5-sample dual-output AdaLN for parallel-attention/FFN blocks with FP8 e4m3 second output
+// (e.g., RF3, where act accumulates y and y2 from the previous block, noRes == false):
+// loads conditioning vectors once per token across all 5 samples and overlaps via PDL.
+template <bool RAW, bool DUAL8>
+__global__ void __launch_bounds__(96)
+gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
+                      const half* __restrict__ scale, const half* __restrict__ shift, int lds, half* __restrict__ out,
+                      int period, const half* __restrict__ scale2, const half* __restrict__ shift2, half* __restrict__ out2,
+                      const half* __restrict__ y2, const half* __restrict__ gate2, float e8b,
+                      uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    if (oN | oR) { scale += oN; shift += oN; scale2 += oN; shift2 += oN; if (gate) gate += oR; if (gate2) gate2 += oR; } }
+  constexpr int NS = 5;
+  const int token = (int)blockIdx.x, tx = (int)threadIdx.x, c = tx * 8, warp = tx >> 5, lane = tx & 31;
+  auto adaH = [](float v) { return RAW ? v : sigmH(v); };
+  const uint4 sc8  = __ldg(reinterpret_cast<const uint4*>(scale  + (size_t)token * lds + c));
+  const uint4 sh8  = __ldg(reinterpret_cast<const uint4*>(shift  + (size_t)token * lds + c));
+  const uint4 sc8b = __ldg(reinterpret_cast<const uint4*>(scale2 + (size_t)token * lds + c));
+  const uint4 sh8b = __ldg(reinterpret_cast<const uint4*>(shift2 + (size_t)token * lds + c));
+  float g1f[8] = {}, g2f[8] = {};
+  if (y) {
+    const uint4 g8 = __ldg(reinterpret_cast<const uint4*>(gate + (size_t)token * ldg + c));
+    const half2* gh = reinterpret_cast<const half2*>(&g8);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { float2 v = __half22float2(gh[j]); g1f[2*j] = sigm(v.x); g1f[2*j+1] = sigm(v.y); }
+    if (y2) {
+      const uint4 g8b = __ldg(reinterpret_cast<const uint4*>(gate2 + (size_t)token * ldg + c));
+      const half2* ghb = reinterpret_cast<const half2*>(&g8b);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) { float2 v = __half22float2(ghb[j]); g2f[2*j] = sigm(v.x); g2f[2*j+1] = sigm(v.y); }
+    }
+  }
+  float sc1[8], sh1[8], sc2f[8], sh2f[8];
+  const half2* psc1 = reinterpret_cast<const half2*>(&sc8);  const half2* psh1 = reinterpret_cast<const half2*>(&sh8);
+  const half2* psc2 = reinterpret_cast<const half2*>(&sc8b); const half2* psh2 = reinterpret_cast<const half2*>(&sh8b);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float2 a = __half22float2(psc1[j]), b = __half22float2(psh1[j]);
+    sc1[2*j] = adaH(a.x); sc1[2*j+1] = adaH(a.y); sh1[2*j] = b.x; sh1[2*j+1] = b.y;
+    float2 a2 = __half22float2(psc2[j]), b2 = __half22float2(psh2[j]);
+    sc2f[2*j] = adaH(a2.x); sc2f[2*j+1] = adaH(a2.y); sh2f[2*j] = b2.x; sh2f[2*j+1] = b2.y;
+  }
+  // Double-buffered reductions avoid a trailing __syncthreads() per sample.
+  __shared__ float2 red3[2][3];
+  __shared__ float rmx3[2][3];
+  PDL_WAIT();
+  PDL_TRIGGER();
+#pragma unroll 1
+  for (int sm = 0; sm < NS; ++sm) {
+    const int sb = sm & 1;
+    const size_t r = (size_t)sm * period + token;
+    const size_t base = r * 768 + c;
+    float4 x0 = *reinterpret_cast<const float4*>(act + base);
+    float4 x1 = *reinterpret_cast<const float4*>(act + base + 4);
+    if (y) {
+      const uint4 yy8 = __ldg(reinterpret_cast<const uint4*>(y + base));
+      const half2* yh = reinterpret_cast<const half2*>(&yy8);
+      float2 y0 = __half22float2(yh[0]), y1_ = __half22float2(yh[1]), y2_ = __half22float2(yh[2]), y3 = __half22float2(yh[3]);
+      x0 = make_float4(x0.x + y0.x * g1f[0], x0.y + y0.y * g1f[1], x0.z + y1_.x * g1f[2], x0.w + y1_.y * g1f[3]);
+      x1 = make_float4(x1.x + y2_.x * g1f[4], x1.y + y2_.y * g1f[5], x1.z + y3.x * g1f[6], x1.w + y3.y * g1f[7]);
+      if (y2) {
+        const uint4 yy8b = __ldg(reinterpret_cast<const uint4*>(y2 + base));
+        const half2* yhb = reinterpret_cast<const half2*>(&yy8b);
+        float2 yb0 = __half22float2(yhb[0]), yb1 = __half22float2(yhb[1]), yb2 = __half22float2(yhb[2]), yb3 = __half22float2(yhb[3]);
+        x0.x += yb0.x * g2f[0]; x0.y += yb0.y * g2f[1]; x0.z += yb1.x * g2f[2]; x0.w += yb1.y * g2f[3];
+        x1.x += yb2.x * g2f[4]; x1.y += yb2.y * g2f[5]; x1.z += yb3.x * g2f[6]; x1.w += yb3.y * g2f[7];
+      }
+      *reinterpret_cast<float4*>(act + base) = x0;
+      *reinterpret_cast<float4*>(act + base + 4) = x1;
+    }
+    float s  = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+    float ss = (x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w) +
+               (x1.x * x1.x + x1.y * x1.y + x1.z * x1.z + x1.w * x1.w);
+    for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+    if (!lane) red3[sb][warp] = make_float2(s, ss);
+    __syncthreads();
+    const float invC = 1.f / 768.f;
+    const float mean = (red3[sb][0].x + red3[sb][1].x + red3[sb][2].x) * invC;
+    const float inv  = rsqrtf(fmaxf((red3[sb][0].y + red3[sb][1].y + red3[sb][2].y) * invC - mean * mean, 0.f) + ADA_EPS);
+    const float n0 = (x0.x - mean) * inv, n1 = (x0.y - mean) * inv, n2 = (x0.z - mean) * inv, n3 = (x0.w - mean) * inv;
+    const float n4 = (x1.x - mean) * inv, n5 = (x1.y - mean) * inv, n6 = (x1.z - mean) * inv, n7 = (x1.w - mean) * inv;
+    const float v0 = sc1[0]*n0+sh1[0], v1 = sc1[1]*n1+sh1[1], v2 = sc1[2]*n2+sh1[2], v3 = sc1[3]*n3+sh1[3];
+    const float v4 = sc1[4]*n4+sh1[4], v5 = sc1[5]*n5+sh1[5], v6 = sc1[6]*n6+sh1[6], v7 = sc1[7]*n7+sh1[7];
+    if (out) {
+      uint4 o8; half2* o2 = reinterpret_cast<half2*>(&o8);
+      o2[0] = __floats2half2_rn(v0, v1); o2[1] = __floats2half2_rn(v2, v3);
+      o2[2] = __floats2half2_rn(v4, v5); o2[3] = __floats2half2_rn(v6, v7);
+      *reinterpret_cast<uint4*>(out + base) = o8;
+    }
+    if constexpr (DUAL8) {
+      float mx = fmaxf(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))),
+                       fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
+      for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+      if (!lane) rmx3[sb][warp] = mx;
+      __syncthreads();
+      const float rowMax = fmaxf(fmaxf(rmx3[sb][0], rmx3[sb][1]), rmx3[sb][2]);
+      const float sc = (rowMax > 1e-6f) ? (416.f / rowMax) : 1.f;
+      if (tx == 0) dualSc[r] = 1.f / sc;
+      auto q2d = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * sc, b * sc)); return (uint32_t)*reinterpret_cast<const uint16_t*>(&e); };
+      *reinterpret_cast<uint2*>(dual8 + base) = make_uint2(q2d(v0, v1) | (q2d(v2, v3) << 16), q2d(v4, v5) | (q2d(v6, v7) << 16));
+    }
+    {
+      auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8b, b * e8b)); return (uint32_t)*reinterpret_cast<const uint16_t*>(&e); };
+      const uint32_t lo = q2(sc2f[0]*n0+sh2f[0], sc2f[1]*n1+sh2f[1]) | (q2(sc2f[2]*n2+sh2f[2], sc2f[3]*n3+sh2f[3]) << 16);
+      const uint32_t hi = q2(sc2f[4]*n4+sh2f[4], sc2f[5]*n5+sh2f[5]) | (q2(sc2f[6]*n6+sh2f[6], sc2f[7]*n7+sh2f[7]) << 16);
+      *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out2) + base) = make_uint2(lo, hi);
+    }
+  }
+}
+#endif
 template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false, bool E8B = false, bool DUAL8 = false, bool ACT16 = false>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96 : (NW ? NW * 32 : 1024),
                                   (NW == 6 || NW == 3) ? 8 : 1)
@@ -2582,6 +2696,18 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           }
           if constexpr (!A16) {
             if (ADALN_E8B > 0.f && out2) {
+#if LF_RF3_DIFF_TOK
+              // Inside half/half branch; sampleGridOk enforces y && y2 && !noRes && rows == 5 * period.
+              if (sampleGridOk && !noRes && gate && gate2 && (lds % 8) == 0 && (ldg % 8) == 0) {
+                if (ADALN_DUAL8) {
+                  ADALN_DUAL_DONE = true;
+                  pdlLaunch(gatedAddAdaLnTokDualK<R, true>, dim3((unsigned)period), dim3(96), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, scale2, shift2, out2, y2, gate2, ADALN_E8B, ADALN_DUAL8, ADALN_DUALSC);
+                } else {
+                  pdlLaunch(gatedAddAdaLnTokDualK<R, false>, dim3((unsigned)period), dim3(96), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, scale2, shift2, out2, y2, gate2, ADALN_E8B, (uint8_t*)nullptr, (float*)nullptr);
+                }
+                return;
+              }
+#endif
               if (ADALN_DUAL8) {
                 ADALN_DUAL_DONE = true;
                 gatedAddAdaLnVecK<TO, TI, R, 6, false, true, true><<<rows, th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B, 0.f, ADALN_DUAL8, ADALN_DUALSC);
@@ -3449,6 +3575,59 @@ inline std::string qkvgWeightV512(const std::string& pre, int C, int Wd) {
 // (rf3's kq_norm: after the projection and its bias, before the key_dim scaling); a block per row.
 // At Wd 768 in f16 (NW 6), 96 threads (3 warps) read/write 8 halves (uint4, 16 bytes) a lane with float4 __ldg
 // scale/offset/qBias, halving the shared-memory reduction from 6 warps to 3 (rosettafold3 diffusion 470.5 -> 457.2 ms on 5CAJ)
+#if LF_RF3_DIFF_TOK
+// Token-grouped multi-sample kq_norm for Wd=768 in f16: loads scale/offset/qBias once per token across NS samples and overlaps via PDL.
+__global__ void __launch_bounds__(96)
+kqNormTok768K(half* __restrict__ qkvg, const float* __restrict__ qBias, const float* __restrict__ qs,
+              const float* __restrict__ qo, const float* __restrict__ ks, const float* __restrict__ ko,
+              int period, int ns) {
+  __shared__ float2 red3[2][3];
+  const int token = (int)blockIdx.x, side = (int)blockIdx.y, tx = (int)threadIdx.x, c = tx * 8;
+  const int warp = tx >> 5, lane = tx & 31;
+  const float* sc = side ? ks : qs;
+  const float* of = side ? ko : qo;
+  const float4 s0 = __ldg(reinterpret_cast<const float4*>(sc + c));
+  const float4 s1 = __ldg(reinterpret_cast<const float4*>(sc + c + 4));
+  const float4 o0 = __ldg(reinterpret_cast<const float4*>(of + c));
+  const float4 o1 = __ldg(reinterpret_cast<const float4*>(of + c + 4));
+  float4 qb0{}, qb1{};
+  const bool doBias = !side && qBias;
+  if (doBias) {
+    qb0 = __ldg(reinterpret_cast<const float4*>(qBias + c));
+    qb1 = __ldg(reinterpret_cast<const float4*>(qBias + c + 4));
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  for (int sm = 0; sm < ns; ++sm) {
+    const int sb = sm & 1;
+    const size_t r = (size_t)sm * period + token;
+    half* row = qkvg + (r * 4 + side) * 768;
+    const uint4 x8 = *reinterpret_cast<const uint4*>(row + c);
+    const half2* xh = reinterpret_cast<const half2*>(&x8);
+    float2 x0 = __half22float2(xh[0]), x1 = __half22float2(xh[1]), x2 = __half22float2(xh[2]), x3 = __half22float2(xh[3]);
+    if (doBias) {
+      x0 = __half22float2(__floats2half2_rn(x0.x + qb0.x, x0.y + qb0.y));
+      x1 = __half22float2(__floats2half2_rn(x1.x + qb0.z, x1.y + qb0.w));
+      x2 = __half22float2(__floats2half2_rn(x2.x + qb1.x, x2.y + qb1.y));
+      x3 = __half22float2(__floats2half2_rn(x3.x + qb1.z, x3.y + qb1.w));
+    }
+    float s = (x0.x + x0.y + x1.x + x1.y) + (x2.x + x2.y + x3.x + x3.y);
+    float ss = (x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y) +
+               (x2.x * x2.x + x2.y * x2.y + x3.x * x3.x + x3.y * x3.y);
+    for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+    if (!lane) red3[sb][warp] = make_float2(s, ss);
+    __syncthreads();
+    const float invW = 1.f / 768.f, m = (red3[sb][0].x + red3[sb][1].x + red3[sb][2].x) * invW;
+    const float inv = rsqrtf(fmaxf((red3[sb][0].y + red3[sb][1].y + red3[sb][2].y) * invW - m * m, 0.f) + 1e-5f);
+    uint4 o8; half2* oh = reinterpret_cast<half2*>(&o8);
+    oh[0] = __floats2half2_rn((x0.x - m) * inv * s0.x + o0.x, (x0.y - m) * inv * s0.y + o0.y);
+    oh[1] = __floats2half2_rn((x1.x - m) * inv * s0.z + o0.z, (x1.y - m) * inv * s0.w + o0.w);
+    oh[2] = __floats2half2_rn((x2.x - m) * inv * s1.x + o1.x, (x2.y - m) * inv * s1.y + o1.y);
+    oh[3] = __floats2half2_rn((x3.x - m) * inv * s1.z + o1.z, (x3.y - m) * inv * s1.w + o1.w);
+    *reinterpret_cast<uint4*>(row + c) = o8;
+  }
+}
+#endif
 template <class T, int NW = 0>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<T, half>) ? 96 : (NW ? NW * 32 : 1024), NW == 6 ? 8 : 1)
 kqNormVecK(T* __restrict__ qkvg, const float* __restrict__ qBias, const float* __restrict__ qs,
@@ -4189,9 +4368,21 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
     }
     if (kqNorm && krows) {
-      if (Wd == 768)
-        kqNormVecK<T, 6><<<dim3((unsigned)krows, 2), std::is_same_v<T, half> ? 96u : 192u, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
-          W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), 768);
+      if (Wd == 768) {
+        if constexpr (std::is_same_v<T, half>) {
+#if LF_RF3_DIFF_TOK
+          if (!shardedQ && !tok && !qkvOnly && (size_t)krows == (size_t)NS * n && NS > 1 && n >= 64 && adaTokGrid(false))
+            pdlLaunch(kqNormTok768K, dim3((unsigned)n, 2), dim3(96), 0, at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+              W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), n, NS);
+          else
+#endif
+            kqNormVecK<T, 6><<<dim3((unsigned)krows, 2), 96u, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+              W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), 768);
+        } else {
+          kqNormVecK<T, 6><<<dim3((unsigned)krows, 2), 192u, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
+            W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), 768);
+        }
+      }
       else if (Wd == 384)
         kqNormVecK<T, 3><<<dim3((unsigned)krows, 2), 96, 0, STREAM>>>(at(qkvg, 4 * Wd), W(B + ".qBias"), W(B + ".queryLayerNormScale"),
           W(B + ".queryLayerNormOffset"), W(B + ".keyLayerNormScale"), W(B + ".keyLayerNormOffset"), 384);
@@ -4417,6 +4608,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * upW192_256 <= 3 * upW192_192);
         const bool down8Off = !(fp8Denoiser() && true);
         if (nr8) {
+#if LF_RF3_DIFF_TOK
+          if (upsw90::useE8_128x256((int)krows, C, I)) {
+            auto wUp = upsw90::packUpW8_256(Wh(w1), C, I);
+            upsw90::runE8_128x256(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+          } else if (upsw90::useE8_192x256((int)krows, C, I)) {
+            auto wUp = upsw90::packUpW8_256(Wh(w1), C, I);
+            upsw90::runE8_192x256(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+          } else
+#endif
           if (upsw90::useCtE8((int)krows, C, I)) {
             auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
             upsw90::runCtE8(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);

@@ -55,7 +55,7 @@ inline const WEntry* packedWeight(const half* wPtr, int inK, int outN, int ldw, 
 inline bool active() {
   // Active on sm_120 (RTX 5090 / RTX PRO 6000) in `default` (--fp8, NO --approx, non-Chai-1).
   // Leaves --fp8 --approx (nvjet_qqhsh), --no-fp8, --no-fp8 --approx, --f32, and Chai-1 100% untouched!
-  return fp8Tensor() && !lfmath::allowApprox() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return MXFP8_MODEL && fp8Tensor() && !lfmath::allowApprox() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 
 inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, const std::string& wName, float alpha = 1.f) {

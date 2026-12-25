@@ -5,8 +5,10 @@
 #pragma once
 #include "tu_common.cuh"
 
+// (off: FoldBench on an H100, Boltz-2 --fp8 --approx, seeds 42 and 43, on against off: mean DockQ -0.0044 [-0.0157, +0.0021], passes; the
+//  share of acceptable interfaces -0.72 points [-2.40, 0.00], misses the -2 limit, for 0.4 to 1.2% of the trunk)
 #ifndef LF_OPM8_3WG
-#define LF_OPM8_3WG 1
+#define LF_OPM8_3WG 0
 #endif
 
 namespace opmFused90 {

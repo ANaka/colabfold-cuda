@@ -73,7 +73,7 @@ inline bool run(Trunk& t, const std::string& pre, const half* L, const half* R,
   const int n = t.n, S = t.S, C = t.C;
   if (ccOf() != 120 || sharded(t) || O != 32 || C != 128 || S <= OPM_SHALLOW || n < 1) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  const bool wantMx8 = fp8Tensor() && (LF_OPM_FUSED_SM12 == 1 || lfmath::allowApprox());
+  const bool wantMx8 = MXFP8_MODEL && fp8Tensor() && (LF_OPM_FUSED_SM12 == 1 || lfmath::allowApprox());
   // (the 16-bit form is behind: --no-fp8 --approx, RTX PRO 6000, 1,000 and 1,400 tokens: OpenBind-0, Boltz-2 and RosettaFold3 folds
   // 0.9 to 1.4% longer with it. R, who wrote it, agrees)
   const bool wantH16 = LF_OPM_H16_SM12 && !fp8Tensor() && lfmath::allowApprox();

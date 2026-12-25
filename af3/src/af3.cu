@@ -459,6 +459,10 @@ static int foldMain(int argc, char** argv) {
   }
   if (!embeddingsOnly && !validateDiffusionOptions(diffusion, steps)) return 1;
   DENOISER16 = M.flag("trunk.dialect.chaiAtomStack");    // (chai-1 alone: common.cuh, fp8Denoiser)
+  {
+    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+    MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
+  }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

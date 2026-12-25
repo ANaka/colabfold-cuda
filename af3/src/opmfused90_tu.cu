@@ -10,7 +10,7 @@
 namespace opmFused90 {
 
 #ifndef LF_OPM8_3WG
-#define LF_OPM8_3WG 1
+#define LF_OPM8_3WG 0
 #endif
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
