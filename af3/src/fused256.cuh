@@ -24,6 +24,9 @@
 #ifndef LF_AF3_UP2
 #define LF_AF3_UP2 1
 #endif
+#ifndef LF_WIDEGEMM80
+#define LF_WIDEGEMM80 1
+#endif
 // sm_120/sm_121 --approx: triIn256K's a and b written f16 at a per-channel power-of-2 scale taken from the weights (th16h.cuh), for
 // the TMA + f16-MMA contraction there. Off until FoldBench has passed it: --define=LF_TRICONTRACT_H16_SM12=1
 #ifndef LF_TRICONTRACT_H16_SM12
@@ -135,7 +138,7 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
 #endif
     const half *a = Wa(st), *b = Wb(st);
     float ha[MT][NC / 8][4] = {}, hb[MT][NC / 8][4] = {};
-#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_WIDEGEMM80 && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
     constexpr int N2 = NC / 16, STEPS = KS * N2;
     uint32_t fa[4], fb[4];
     {
@@ -181,7 +184,7 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
       size_t r0 = row0 + warp * RW + m * 16 + g, r1 = r0 + 8;
-#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_WIDEGEMM80 && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
       if constexpr (NC == 32 && (std::is_same_v<TG, __nv_bfloat16> || std::is_same_v<TG, P16>)) {
         if ((I & 7) == 0) {
           uint32_t w0[4], w1[4];
@@ -502,6 +505,8 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
 #elif LF_TRIOUT_VST12 && (!defined(LF_EF2_STATS8) || LF_EF2_STATS8) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
       if constexpr ((C == 128 || C == 256) && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#elif LF_WIDEGEMM80 && ((defined(LF_EF2_STATS8) && LF_EF2_STATS8) || (!defined(LF_EF2_STATS8) && LF_AF3_STATS8)) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 1000)
+      if constexpr (C >= 128 && C <= 384 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
 #else
       if constexpr (false) {
 #endif
@@ -589,6 +594,8 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     if constexpr (C >= 128 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
 #elif LF_TRIOUT_VST12 && (!defined(LF_EF2_STATS8) || LF_EF2_STATS8) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
     if constexpr ((C == 128 || C == 256) && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
+#elif LF_WIDEGEMM80 && ((defined(LF_EF2_STATS8) && LF_EF2_STATS8) || (!defined(LF_EF2_STATS8) && LF_AF3_STATS8)) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 1000)
+    if constexpr (C >= 128 && C <= 384 && C % 32 == 0 && WARPS == 4 && (NC == 16 || VST) && !BIAS && std::is_same_v<TT, __nv_bfloat16>) {
 #else
     if constexpr (false) {
 #endif
@@ -1607,6 +1614,86 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         if (ptx >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
       }
       if (!useLive && ptx >= 80 && fitsSmem(bytes)) {
+        if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
+        kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
+        return;
+      }
+    }
+  }
+#endif
+#if LF_WIDEGEMM80 && LF_AF3_OUT32 && !LF_REG_STAGES
+  if constexpr ((C == 128 || C == 256 || C == 320 || C == 384 || C == 448) &&
+                WARPS == 4 && (NCO == 16 || NCO == 32) && std::is_same_v<TP, __nv_bfloat16> &&
+                (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
+    const int cc = ccOf();
+    const bool ccOk = (cc == 86) || (cc == 100 && C <= 384);
+    if (PAIR16 && !ob && !wtIn && Wout && ccOk) {
+      constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
+      if constexpr (C <= 384) {
+        constexpr int MB_HI = (C <= 128) ? 4 : (C == 256) ? 3 : 2;
+        if (cc == 100 && smHolds(MB_HI, bytes)) {
+          if constexpr (C >= 256) {
+            if (useLive) {
+              constexpr auto kernL = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_HI, T2, true, true>;
+              static LF_TLS int ptxHiL = 0;
+              if (!ptxHiL && !capturingNow()) {
+                cudaFuncAttributes a{};
+                CK(cudaFuncGetAttributes(&a, kernL));
+                ptxHiL = a.ptxVersion;
+                if (ptxHiL >= 80 && fitsSmem(bytes)) smemAttrNamed(kernL, bytes, "triangleOutK<VST,HI,LIVE>");
+              }
+              if (ptxHiL >= 80 && fitsSmem(bytes)) {
+                kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+                  prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+                return;
+              }
+            }
+          }
+          constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_HI, T2, true, false>;
+          static LF_TLS int ptxHi = 0;
+          if (!ptxHi && !capturingNow()) {
+            cudaFuncAttributes a{};
+            CK(cudaFuncGetAttributes(&a, kern));
+            ptxHi = a.ptxVersion;
+            if (ptxHi >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST,HI>");
+          }
+          if (!useLive && ptxHi >= 80 && fitsSmem(bytes)) {
+            if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
+            kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
+            return;
+          }
+        }
+      }
+      constexpr int MB_LO = (C <= 128) ? 4 : (C == 256) ? 2 : 1;
+      if constexpr (C >= 256) {
+        if (useLive) {
+          constexpr auto kernL = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_LO, T2, true, true>;
+          static LF_TLS int ptxLoL = 0;
+          if (!ptxLoL && !capturingNow()) {
+            cudaFuncAttributes a{};
+            CK(cudaFuncGetAttributes(&a, kernL));
+            ptxLoL = a.ptxVersion;
+            if (ptxLoL >= 80 && fitsSmem(bytes)) smemAttrNamed(kernL, bytes, "triangleOutK<VST,LO,LIVE>");
+          }
+          if (ptxLoL >= 80 && fitsSmem(bytes)) {
+            kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K);
+            return;
+          }
+        }
+      }
+      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB_LO, T2, true, false>;
+      static LF_TLS int ptxLo = 0;
+      if (!ptxLo && !capturingNow()) {
+        cudaFuncAttributes a{};
+        CK(cudaFuncGetAttributes(&a, kern));
+        ptxLo = a.ptxVersion;
+        if (ptxLo >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST,LO>");
+      }
+      if (!useLive && ptxLo >= 80 && fitsSmem(bytes)) {
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
           prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C);
