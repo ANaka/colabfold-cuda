@@ -60,7 +60,7 @@ inline const half* transitionW1Tiles(const half* W1, int C, int I, int NC) {
 // 8 warps/blk x 2 blk/SM = 16 warps/SM (48 KB dynamic SMEM overlapping LN Xs with 2x24 KB NC=32 weight stages),
 // double-buffered ldsm4t pipelines, 5-op tanh.approx.f16x2 0.125*silu(a)*b pre-scale + 8x epilogue rescale with
 // non-finite check wired to fl90::pvOvfDev(). --define=LF_FTRANS16H_SM12=0 restores base bit-exact.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 __device__ __forceinline__ void fth12Cp16(uint32_t dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
 }
@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(256, 2)
 fusedTransitionH16Sm12K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                         const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
                         unsigned* __restrict__ pvOvf) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int C = 128, NC = 32, W1B = C * NC * 2, STAGE = 3 * W1B;
   static_assert(2 * STAGE == 49152 && (size_t)8 * 16 * C * 2 <= 2 * STAGE, "48 KB dynamic smem for 2 blk/SM");
   extern __shared__ __align__(16) unsigned char ft16hSm[];
@@ -251,7 +251,7 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
   constexpr size_t SMEM = 49152;
   if (C != 128 || I <= 0 || (I % 32) != 0 || rows == 0 || !x || !lnScale || !lnOffset || !W1 || !W2 ||
       !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
-      (ccOf() != 120 && ccOf() != 121) || !fitsSmem(SMEM) ||
+      (ccOf() != 89 && ccOf() != 120 && ccOf() != 121) || !fitsSmem(SMEM) ||
       (((uintptr_t)W1 | (uintptr_t)W2) & 15) || (((uintptr_t)x) & (PAIR16 ? 7 : 15)))
     return false;
   static LF_TLS int ready = -1;
@@ -260,8 +260,8 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
   if (ready < 0) {
     if (capturingNow()) return false;
     cudaFuncAttributes a{}, b{};
-    ready = (cudaFuncGetAttributes(&a, fusedTransitionH16Sm12K<__nv_bfloat16>) == cudaSuccess && a.ptxVersion >= 120 &&
-             cudaFuncGetAttributes(&b, fusedTransitionH16Sm12K<float>) == cudaSuccess && b.ptxVersion >= 120) ? 1 : 0;
+    ready = (cudaFuncGetAttributes(&a, fusedTransitionH16Sm12K<P16>) == cudaSuccess && (a.ptxVersion == 89 || a.ptxVersion >= 120) &&
+             cudaFuncGetAttributes(&b, fusedTransitionH16Sm12K<float>) == cudaSuccess && (b.ptxVersion == 89 || b.ptxVersion >= 120)) ? 1 : 0;
   }
   if (!ready) return false;
   if (!ovf12) {
@@ -272,7 +272,7 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
   bool& attr = PAIR16 ? attrBf : attrF;
   if (!attr) {
     if (capturingNow()) return false;
-    if (PAIR16) smemAttr((fusedTransitionH16Sm12K<__nv_bfloat16>), (int)SMEM);
+    if (PAIR16) smemAttr((fusedTransitionH16Sm12K<P16>), (int)SMEM);
     else smemAttr((fusedTransitionH16Sm12K<float>), (int)SMEM);
     attr = true;
   }
