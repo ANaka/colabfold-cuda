@@ -82,10 +82,14 @@ AFT_DEVI void stmT4(uint32_t addr, uint32_t r0, uint32_t r1, uint32_t r2, uint32
 }
 #endif
 
-template <int NA, bool HAS_TR2, bool SACT = false, bool REG_ACT = false> struct TLay {
-  static constexpr int NST = (SACT && !REG_ACT && NA == 96) ? 2 : 3;
+#ifndef LF_AFFNT_UP
+#define LF_AFFNT_UP 1
+#endif
+template <int NA, bool HAS_TR2, bool SACT = false, bool REG_ACT = false, bool UP = false> struct TLay {
+  static constexpr int STG_UP_B = UP ? (STG_B + 16384) : STG_B;
+  static constexpr int NST = UP ? 2 : ((SACT && !REG_ACT && NA == 96) ? 2 : 3);
   static constexpr int XS = NA * 128;                         // one 64-channel k-slab of [NA atoms][128 ch] f16
-  static constexpr int O_X = NST * STG_B;                      // 147,456 (98,304 for NA=96 SACT !REG_ACT)
+  static constexpr int O_X = NST * STG_UP_B;                   // 147,456 (98,304 for NA=96 SACT !REG_ACT; 131,072 for UP)
   static constexpr int ACT_B = (SACT && !REG_ACT) ? (NA * 128 * 4) : 0; // f32 sAct[NA][128] (0 when REG_ACT -> <=196 KiB)
   static constexpr int O_ACT = O_X + 2 * XS;
   static constexpr int O_H = O_ACT + ACT_B;                    // h^T [NA][64 hidden] f16, one a consumer warpgroup
@@ -138,7 +142,7 @@ __device__ __forceinline__ uint2 selectU2(const uint2 (&a)[N], int c) {
 // S5 (OPUS 42252ea8 generalized to NA=80 and NA=96): map logical slot idx = b*NA + srow to (pos = idx/5, samp = idx%5)
 // so row = samp*q1 + pos. A consumer warp covers RW=10 (NA=80 -> NC=2) or RW=12 (NA=96 -> NC=4) rows sharing only NC
 // step-invariant conditioning rows (gate, scale, shift, tg, postMask), also unlocking REG_ACT + NST=3 on NA=96!
-template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false>
+template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false, bool UP = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
@@ -147,7 +151,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   static_assert(!REG_ACT || FULL || S5, "atomFfn90LnTK REG_ACT requires FULL or S5");
   static_assert(!S5 || SACT, "atomFfn90LnTK S5 requires SACT");
   static_assert(!C16 || S5, "atomFfn90LnTK C16 requires S5");
-  using L = TLay<NA, HAS_TR2, SACT, REG_ACT>;
+  using L = TLay<NA, HAS_TR2, SACT, REG_ACT, UP>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sStg = smem;
@@ -157,6 +161,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg_all = tid >> 7;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tm_up), "l"(&p.tm_dn));
+    if constexpr (UP) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.tm_u)); }
 #pragma unroll
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -175,11 +180,15 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const int hi = h + (HAS_TR2 ? 1 : 0);
         const int s = hi % NST, u = hi / NST;
         if (u > 0) barWait(empty + s, (u - 1) & 1);
-        const uint32_t st = su(sStg + s * STG_B);
-        barExpect(full + s, STG_B);
+        const uint32_t st = su(sStg + s * L::STG_UP_B);
+        barExpect(full + s, L::STG_UP_B);
         tma3(st, &p.tm_up, full + s, 0, 0, hi);
         tma3(st + 16384u, &p.tm_up, full + s, 64, 0, hi);
         tma3(st + WUP_B, &p.tm_dn, full + s, 0, 0, h);
+        if constexpr (UP) {
+          tma3(st + (uint32_t)STG_B, &p.tm_u, full + s, 0, 0, h);
+          tma3(st + (uint32_t)STG_B + 8192u, &p.tm_u, full + s, 64, 0, h);
+        }
       }
     }
     return;
@@ -546,7 +555,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       }
     }
     barWait(full + s, (hi / NST) & 1);
-    const uint32_t st = su(sStg + s * STG_B);
+    const uint32_t st = su(sStg + s * L::STG_UP_B);
     const uint64_t dSt = desc128(st);
     if constexpr (HACC) {
       uint32_t gvH[NA / 4], vvH[NA / 4];
@@ -586,18 +595,52 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(g2));
         asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl[i]) : "r"(g2), "r"(th));
       }
-      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-      fenceR(vvH);
+      if constexpr (UP) {
+        fenceR(gvH);
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
-      for (int j = 0; j < NA / 16; ++j) {
-        const int c0 = 2 * j;
-        uint32_t r0, r1, r2, r3;
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(vvH[2 * c0 + 0]));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(vvH[2 * c0 + 1]));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(vvH[2 * c0 + 2]));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(vvH[2 * c0 + 3]));
-        const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
-        stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+          for (int kk = 0; kk < 4; ++kk) {
+            const uint64_t da = dSt + 3072u + (uint64_t)(ks * 512 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+            if (ks == 0 && kk == 0) { mmaSSTh<0, NA>(gvH, da, db); }
+            else                    { mmaSSTh<1, NA>(gvH, da, db); }
+          }
+        }
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+        fenceR(vvH);
+#pragma unroll
+        for (int i = 0; i < NA / 4; ++i) {
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(sl[i]) : "r"(sl[i]), "r"(vvH[i]));
+        }
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceR(gvH);
+#pragma unroll
+        for (int j = 0; j < NA / 16; ++j) {
+          const int c0 = 2 * j;
+          uint32_t r0, r1, r2, r3;
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(gvH[2 * c0 + 0]));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(gvH[2 * c0 + 1]));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(gvH[2 * c0 + 2]));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(gvH[2 * c0 + 3]));
+          const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+          stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        }
+      } else {
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceR(vvH);
+#pragma unroll
+        for (int j = 0; j < NA / 16; ++j) {
+          const int c0 = 2 * j;
+          uint32_t r0, r1, r2, r3;
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(vvH[2 * c0 + 0]));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(vvH[2 * c0 + 1]));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(vvH[2 * c0 + 2]));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(vvH[2 * c0 + 3]));
+          const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+          stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        }
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
@@ -658,18 +701,52 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(g2));
         asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl[i]) : "r"(g2), "r"(th));
       }
-      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-      fenceF(vv);
+      if constexpr (UP) {
+        fenceF(gv);
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
-      for (int j = 0; j < NA / 16; ++j) {
-        const int c0 = 2 * j;
-        uint32_t r0, r1, r2, r3;
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(pack2h(vv[4 * c0 + 0], vv[4 * c0 + 1])));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(pack2h(vv[4 * c0 + 2], vv[4 * c0 + 3])));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(pack2h(vv[4 * c0 + 4], vv[4 * c0 + 5])));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(pack2h(vv[4 * c0 + 6], vv[4 * c0 + 7])));
-        const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
-        stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+          for (int kk = 0; kk < 4; ++kk) {
+            const uint64_t da = dSt + 3072u + (uint64_t)(ks * 512 + kk * 2), db = dSx0 + (uint64_t)(ks * (XS >> 4) + kk * 2);
+            if (ks == 0 && kk == 0) { mmaSST<0, NA>(gv, da, db); }
+            else                    { mmaSST<1, NA>(gv, da, db); }
+          }
+        }
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+        fenceF(vv);
+#pragma unroll
+        for (int i = 0; i < NA / 4; ++i) {
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(sl[i]) : "r"(sl[i]), "r"(pack2h(vv[2 * i], vv[2 * i + 1])));
+        }
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceF(gv);
+#pragma unroll
+        for (int j = 0; j < NA / 16; ++j) {
+          const int c0 = 2 * j;
+          uint32_t r0, r1, r2, r3;
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(pack2h(gv[4 * c0 + 0], gv[4 * c0 + 1])));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(pack2h(gv[4 * c0 + 2], gv[4 * c0 + 3])));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(pack2h(gv[4 * c0 + 4], gv[4 * c0 + 5])));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(pack2h(gv[4 * c0 + 6], gv[4 * c0 + 7])));
+          const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+          stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        }
+      } else {
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceF(vv);
+#pragma unroll
+        for (int j = 0; j < NA / 16; ++j) {
+          const int c0 = 2 * j;
+          uint32_t r0, r1, r2, r3;
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r0) : "r"(sl[2 * c0 + 0]), "r"(pack2h(vv[4 * c0 + 0], vv[4 * c0 + 1])));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r1) : "r"(sl[2 * c0 + 1]), "r"(pack2h(vv[4 * c0 + 2], vv[4 * c0 + 3])));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl[2 * c0 + 2]), "r"(pack2h(vv[4 * c0 + 4], vv[4 * c0 + 5])));
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r3) : "r"(sl[2 * c0 + 3]), "r"(pack2h(vv[4 * c0 + 6], vv[4 * c0 + 7])));
+          const int atom = 8 * (c0 + (mi >> 1)) + mj, row0 = 16 * w4 + 8 * (mi & 1);
+          stmT4(sH_u + (uint32_t)(atom * 128 + ((((row0 >> 3) ^ (atom & 7))) << 4)), r0, r1, r2, r3);
+        }
       }
 #else
       fenceF(gv); fenceF(vv);
