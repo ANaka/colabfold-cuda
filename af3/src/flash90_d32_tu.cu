@@ -1,5 +1,6 @@
 // Separate translation unit for Hopper D=32 resident-bias grid attention kernels (flash90.cuh).
 #define LF_FLASH90_TU 1
+#define LF_D32_PVOVF 1
 #include "tu_common.cuh"
 
 static __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<const __half2*>(&u); }
@@ -15,6 +16,7 @@ namespace {
 thread_local cudaStream_t gStream = cudaStreamPerThread;
 thread_local bool gPdl3 = true;
 thread_local bool gApprox = false;
+thread_local unsigned* gPvOvf = nullptr;
 }
 
 #define STREAM gStream
@@ -25,6 +27,7 @@ static inline bool hopperKernels() { return true; }
 static inline int h90Min() { return 64; }
 static inline bool pdlOn() { return gPdl3; }
 static inline bool approxOn() { return gApprox; }
+static inline unsigned* d32PvOvf() { return gPvOvf; }
 static inline int trunkPdlMask() { return gPdl3 ? (1 << 3) : 0; }
 
 namespace tc5a {
@@ -45,10 +48,11 @@ static inline void trunkPdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, 
 namespace fl90 {
 
 void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, size_t irs, size_t ips) {
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, size_t irs, size_t ips, unsigned* pvOvf) {
   gStream = stream;
   gPdl3 = usePdl3;
   gApprox = approx;
+  gPvOvf = pvOvf;
   if (irs) {                          // (runStrided)
     if (GATE_OUT.in) { fprintf(stderr, "flash90: a strided grid under GATE_OUT\n"); lfExit(1); }
     if (bf16Out) runR<4, 3, __nv_bfloat16, 1, 32>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops, irs, ips);

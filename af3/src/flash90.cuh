@@ -470,10 +470,19 @@ inline void medBias2Q(const Params& p, int sms) {
   else go(std::integral_constant<int, 0>{});
 }
 // 2Q resident bias for 193..256 (4 tiles, L=200): 16-bit (NO_GATE) & 8-bit (K8/Q8), NST=4, QSLOTS=2, PIPE, PEAKS, PRE_MASK, PDL.
+#ifndef LF_SHORT200_HACC
+#define LF_SHORT200_HACC 1
+#endif
 template <bool E8, int LAST>
 inline void shortBias200(const Params& p, unsigned blocks) {
   using Layout = RBLay<4, 4, 32, E8, true, E8, true, false, 4, 0, !E8, false, false, false, 2, LAST>;
   static_assert(Layout::BYTES <= 232448, "flash90 shortBias200 smem");
+  Params q = p;
+#ifdef LF_D32_PVOVF
+  q.pvOvf = d32PvOvf();
+#elif !defined(LF_FLASH90_TU)
+  if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
+#endif
   auto go = [&](auto efTag) {
     auto kernel = flash90K<4, 4, half, 1, 32, E8, true, E8, true, false, false, LAST < BK, 4, false, 0, LAST, !E8, false, false, false, false, true, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
@@ -481,10 +490,11 @@ inline void shortBias200(const Params& p, unsigned blocks) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, q);
   };
+  if (LF_SHORT200_HACC && q.approx && q.pvOvf) { go(std::integral_constant<int, 24>{}); return; }
   if constexpr (!E8) {
-    if (p.approx) { go(std::integral_constant<int, 17>{}); return; }
+    if (q.approx) { go(std::integral_constant<int, 17>{}); return; }
   }
   go(std::integral_constant<int, 0>{});
 }
@@ -2591,7 +2601,7 @@ inline void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* o
 #endif
 #else
 void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
-              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, size_t irs = 0, size_t ips = 0);
+              const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, size_t irs = 0, size_t ips = 0, unsigned* pvOvf = nullptr);
 void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
@@ -2607,7 +2617,11 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
   constexpr bool bf16 = std::is_same_v<OT, __nv_bfloat16>;
   const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
-  if constexpr (D == 32) tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap);
+  if constexpr (D == 32) {
+    unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
+    if (ovf && n >= 193 && n <= 256) PV_HACC_USED = true;
+    tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, 0, 0, ovf);
+  }
   else if constexpr (D == 16) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
