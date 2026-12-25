@@ -1221,6 +1221,9 @@ inline int triangle8LdGran() {
   return g;
 }
 inline int trianglePlaneM(int n);
+#ifndef LF_TRI_ROW32
+#define LF_TRI_ROW32 1
+#endif
 inline int triangleContractM(int n) { return trianglePlaneM(n); }
 inline int trianglePlaneSize(int n, int C) {
   const int m = trianglePlaneM(n);
@@ -1233,6 +1236,10 @@ inline int trianglePlaneSize(int n, int C) {
     // -1.6%, identical bytes: #198, gelnesr. Not at 128 channels or fewer, which contract 1,200 inside a 1,280 stride)
     if (m == 1200) return C > 128 ? 1216 : 1280;
   }
+  // sm_120: cuBLASLt's e4m3 contraction wants 32-byte rows. An RTX PRO 4000, 128 channels, a plane of 16 mod 32 against the next
+  // multiple of 32: 17 to 28% less from 496 to 1,392 (1,008: 2.32 -> 1.68 ms a call). Below 496 the other kernels' padded
+  // rows cost what it saves. Off: --define=LF_TRI_ROW32=0
+  if (LF_TRI_ROW32 && ccOf() == 120 && fp8Tensor() && m >= 496) return (m + 31) / 32 * 32;
   return m;
 }
 inline int trianglePlaneM(int n) {
