@@ -2293,6 +2293,7 @@ inline const char* sharedFamily(const std::string& name, size_t bytes) {
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF == 0
   (void)name; (void)bytes; return nullptr;            // (the unshared control build)
 #endif
+  if (name == "tri.fp8ws") return nullptr;            // (asked for while its operands are live, under any port's family: private)
   for (const std::string& f : SHARED_FAMILIES)
     if (!name.compare(0, f.size(), f)) return SHARED_SLOT.count(name) || bytes >= SHARED_MIN ? f.c_str() : nullptr;
   return nullptr;
