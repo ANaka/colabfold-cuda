@@ -1907,6 +1907,48 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #else
 #define F8_STAGED 0
 #endif
+// flash8's last key tile apart from the loop, and its padding not computed (sm_120, where it was measured): the keys past n
+// have a score of -inf and a P of zero whatever is multiplied, so their Q K^T products, exponentials and (a half of 32 keys
+// that is all padding) P V products are left out - the same bytes - and the tiles before it test nothing.
+// The kernel at 200, 400, 600, 800, 1,000, 1,200 and 1,400 tokens, rows = n: -7.6 / -6.3 / -5.6 / -5.2 / -4.2 / -1.7 / -1.7%
+// (SPEC from 1,024). -DLF_F8_LAST=0: as before
+#ifndef LF_F8_LAST
+#define LF_F8_LAST 1
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_LAST
+#define F8_LAST 1
+#define F8_ISLAST last
+#define F8_PAD(key) (last && (key) >= live)                         // (from this key on the tile is padding)
+#else
+#define F8_LAST 0
+#define F8_ISLAST (tile == tiles - 1)
+#define F8_PAD(key) false
+#endif
+// LF_F8_HEADC (sm_120, the form without SPEC): the head the fast index of the blocks, at compile time. The order itself is worth
+// nothing here (as a run-time choice: -0.1 to -0.6%); with it the compiler schedules the tile loop in 325 instructions
+// instead of 340 (the QMMAs' NOPs filled), which is the gain. The same bytes. -DLF_F8_HEADC=0: as before
+#ifndef LF_F8_HEADC
+#define LF_F8_HEADC 1
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_HEADC
+#define F8_HEADC 1
+#else
+#define F8_HEADC 0
+#endif
+// LF_F8_HOIST (sm_120's flash8 of four warps and one tile, with LF_F8_LAST): what the tile loop spends beside its arithmetic.
+// A thread copies one K chunk, one V chunk and one or two bias chunks a tile, so their stage offsets and first sources are made
+// once and a tile adds its j0 (the issue 92 instructions -> about 40); the loop's tiles are never the last, so they issue
+// without a test; and the form of 1,024 tokens and more issues after its running maximum, not at the barrier. The same copies,
+// the same bytes; the loop 307 -> 249 instructions (328 -> 295 from 1,024 tokens), no spill in it. The kernel, rows = n:
+// 200 -3.9%, 400 -4.5%, 1,000 -4.8%, 1,400 -4.1%. -DLF_F8_HOIST=0: as before
+#ifndef LF_F8_HOIST
+#define LF_F8_HOIST 1
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_HOIST && F8_LAST && F8_STAGED && LF_FLASH8_NOSPILL
+#define F8_HOIST 1
+#else
+#define F8_HOIST 0
+#endif
 #if LF_GATE_OUT_SM12
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false, bool NOGATE = false>     // (NOGATE: go12's, O / l ungated)
 #else
@@ -1928,6 +1970,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   // blocks share a bias tile once a head's bias is past the L2 (205 MB a head at 10,127 tokens, the 6000's L2 128):
   // that fold's trunk pass 350 -> 296 s, byte-identical (--bench-grid at 8,000 tokens: sw 4 309 TFLOP/s against 0's 301)
   unsigned b = blockIdx.y, qt = blockIdx.x;                          // (32-bit: a block count fits, and 64-bit spilled)
+#if F8_HEADC
+  // (the heads of one row group back to back in the form under 1,024 tokens - see LF_F8_HEADC)
+  if constexpr (!SPEC) b = (blockIdx.y % (unsigned)heads) * (unsigned)perHead + blockIdx.y / (unsigned)heads;
+#endif
   if (sw > 0) {
     const unsigned nq = gridDim.x, ph = (unsigned)perHead, L = blockIdx.y * nq + blockIdx.x, phb = ph * nq;
     const unsigned r = L % phb, group = r / (sw * nq), within = r % (sw * nq), left = ph - group * sw;
@@ -1950,7 +1996,34 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   const half* base = qkvg + (rl * n) * (size_t)(4 * W) + h * D;         // + pos * 4W: q, then (+3W) the gate
   const half* biasHead = bias + (size_t)h * n * biasStride;
 #endif
+#if F8_HOIST
+  constexpr bool HOIST = WARPS == 4 && BK == 64 && MT == 1;                 // (see LF_F8_HOIST)
+  const int hKr = tr >> 1, hKc = tr & 1, hVr = tr / (BK / 16), hVc = tr % (BK / 16);
+  const int hQi = (int)threadIdx.x / (BK / 8), hBc = ((int)threadIdx.x % (BK / 8)) * 8;
+  const uint32_t hKd = (uint32_t)((size_t)rg * (KT + VT) + kOff(hKr, hKc)), hVd = (uint32_t)((size_t)rg * (KT + VT) + KT + vOff(hVr, hVc));
+  const uint32_t hBd = (uint32_t)((size_t)RR * (KT + VT) + (size_t)(hQi * LDB + hBc) * 2);
+  const uint8_t* const hKp = kRow + (size_t)hKr * W + hKc * 16;       // + j0 * W
+  const uint8_t* const hVp = vRow + (size_t)hVr * NK + hVc * 16;      // + j0
+  const bool hB0 = q0 + hQi < n, hB1 = (int)threadIdx.x + NT < BQ * (BK / 8) && q0 + hQi + NT / (BK / 8) < n;
+  const half* const hBp = bias + ((size_t)h * n + q0 + hQi) * biasStride + hBc;   // + j0 (+ NT / 8 rows for the second)
+#else
+  constexpr bool HOIST = false;
+#endif
   auto issue = [&](int j0, int st) {
+#if F8_HOIST
+    if constexpr (HOIST) {
+      static_assert(BK * 2 == NTR && D * (BK / 16) == NTR && BQ * (BK / 8) >= NT && BQ * (BK / 8) <= 2 * NT, "one K and one V chunk a thread, one or two of bias");
+      uint8_t* S = smem + st * STAGE;
+      const bool kOk = j0 + hKr < n, bOk = j0 + hBc < n;
+      cpAsync16(S + hKd, kOk ? hKp + (size_t)j0 * W : kRow + hKc * 16, kOk);
+      cpAsync16(S + hVd, hVp + j0, true);
+      cpAsync16(S + hBd, hB0 && bOk ? hBp + j0 : bias, hB0 && bOk);
+      if ((int)threadIdx.x + NT < BQ * (BK / 8))
+        cpAsync16(S + hBd + (NT / (BK / 8)) * LDB * 2, hB1 && bOk ? hBp + (size_t)(NT / (BK / 8)) * biasStride + j0 : bias, hB1 && bOk);
+      cpCommit();
+      return;
+    }
+#endif
     uint8_t* Ks = Kst(st); uint8_t* Vs = Vst(st); half* Bs = Bst(st);
     for (int u = tr; u < BK * 2; u += NTR) {                          // K: BK rows x 2 chunks
       int r = u >> 1, c = u & 1, key = j0 + r;
@@ -2007,13 +2080,18 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
   const int tiles = (n + BK - 1) / BK;
   issue(0, 0);
+#if F8_LAST
+  auto body = [&](const int tile, const bool last) {
+    const int live = n - tile * BK;                                    // (the last tile's real keys)
+#else
   for (int tile = 0; tile < tiles; ++tile) {
+#endif
     int st = tile & 1;
 #if F8_STAGED
     // (one barrier a tile: past it every warp is done with the tile before, so its stage can take the next one)
     cpWait<0>();
     __syncthreads();
-    if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
+    if constexpr (!(HOIST && SPEC)) { if (HOIST ? !F8_ISLAST : tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1); }
 #else
     if (tile + 1 < tiles) { issue((tile + 1) * BK, st ^ 1); cpWait<1>(); } else cpWait<0>();
     __syncthreads();
@@ -2025,10 +2103,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
       const half* rowp = Bs + (warp * 16 * MT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LDB + (lane >> 4) * 8;
 #pragma unroll
       for (int nt = 0; nt < BK / 8; nt += 2) {
+        if (F8_PAD(nt * 8)) { sh[mt][nt][0] = sh[mt][nt][1] = sh[mt][nt + 1][0] = sh[mt][nt + 1][1] = 0xFC00FC00u; continue; }
         uint32_t r4[4]; ldsm4(r4, rowp + nt * 8);
         sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1]; sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
       }
-      if (tile == tiles - 1) {
+      if (F8_ISLAST) {
 #pragma unroll
         for (int nt = 0; nt < BK / 8; ++nt) {
           int jg = tile * BK + nt * 8 + tig * 2;
@@ -2042,9 +2121,16 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     for (int nt = 0; nt < BK / 8; nt += 2) {
       uint32_t kb[4];
       int qm = lane >> 3, key = nt * 8 + (qm >> 1) * 8 + (lane & 7);
+#if F8_LAST
+      if (last && nt * 8 >= live) continue;                            // (padding: K is zero and the score -inf already)
+      ldsm4(kb, Ks + kOff(key, qm & 1));
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt], kb[0], kb[1]); if (!last || (nt + 1) * 8 < live) mma8h(sh[mt][nt + 1], qa[mt], kb[2], kb[3]); }
+#else
       ldsm4(kb, Ks + kOff(key, qm & 1));
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt], kb[0], kb[1]); mma8h(sh[mt][nt + 1], qa[mt], kb[2], kb[3]); }
+#endif
     }
     // the running max (rounded to f16, as the f16 kernel's), the rescale; P = 2^(s - (m - 8))
     // SPEC (flashGrid2R's speculative softmax): a tile whose rows stay within 0.5 of the warp's running maximum keeps it -
@@ -2087,14 +2173,17 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         hn[mt][0] = __float2half2_rn(n0 - 8.f); hn[mt][1] = __float2half2_rn(n1 - 8.f);
       }
     }
+    if constexpr (HOIST && SPEC) { if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1); }   // (see LF_F8_HOIST)
     // O += P V, 32 keys an MMA
 #if LF_FLASH8_NOSPILL
     uint32_t paAll[BK / 32][MT][4];
 #pragma unroll
     for (int t = 0; t < BK / 32; ++t) {
+      if (F8_PAD(t * 32)) continue;                 // (a half of padding: P is zero)
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         auto e = [&](int nt, int hr) {
+          if (F8_PAD(nt * 8)) return 0u;            // (2^-inf)
           __half2 d = __hsub2(*reinterpret_cast<__half2*>(&sh[mt][nt][hr]), hn[mt][hr]);
           return e4m3x2(ex2h2(*reinterpret_cast<uint32_t*>(&d)));
         };
@@ -2106,6 +2195,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     }
 #pragma unroll
     for (int t = 0; t < BK / 32; ++t) {
+      if (F8_PAD(t * 32)) continue;
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         mma8f_lsum(lsum[mt][0], lsum[mt][1], paAll[t][mt], 0x38383838u, 0x38383838u);  // (e4m3 1.0 = 0x38)
@@ -2148,7 +2238,13 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #if !F8_STAGED
     __syncthreads();
 #endif
+#if F8_LAST
+  };
+  for (int tile = 0; tile < tiles - 1; ++tile) body(tile, false);
+  body(tiles - 1, true);
+#else
   }
+#endif
 #if LF_FLASH8_NOSPILL
   const half* base = qkvg + (rl * n) * (size_t)(4 * W) + h * D;
 #endif
@@ -2239,6 +2335,29 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #ifndef LF_FLASH8H_SM12
 #define LF_FLASH8H_SM12 1
 #endif
+// flash8hSm12K's last key tile apart from the loop, and its padding not computed (sm_120, where it was measured), as flash8's
+// (LF_F8_LAST): the same bytes. -DLF_F8H_LAST=0: as before
+#ifndef LF_F8H_LAST
+#define LF_F8H_LAST 1
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8H_LAST
+#define F8H_LAST 1
+#define F8H_NEXT return
+#else
+#define F8H_LAST 0
+#define F8H_NEXT continue
+#endif
+// LF_F8H_HOIST (sm_120, flash8hSm12K with F8H_LAST): a thread issues two bias, two K and two V chunks a tile; their stage
+// offsets and first sources are made once before the loop and a tile adds its j0, and the loop's tiles (never the last)
+// issue without a test. The same copies, the same bytes. -DLF_F8H_HOIST=0: as before
+#ifndef LF_F8H_HOIST
+#define LF_F8H_HOIST 1
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8H_HOIST && F8H_LAST
+#define F8H_HOIST 1
+#else
+#define F8H_HOIST 0
+#endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
 #if LF_GATE_OUT_SM12
 template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool NOGATE = false>     // (NOGATE: go12's, O / l ungated)
@@ -2277,7 +2396,30 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   const uint8_t* K8H = K8 + h * 32;
   const uint8_t* Vt8H = Vt8 + (size_t)(h * 32) * NK;
 
+#if F8H_HOIST
+  static_assert(BQ * C8 == 2 * T && RR * BK * 2 == 2 * T && RR * 32 * C16 == 2 * T && T % (2 * BK) == 0 && T % (C16 * 32) == 0, "two chunks of each a thread");
+  const int hBr = tid / C8, hBc = (tid % C8) * 8, hKc = tid & 1, hKr = (tid >> 1) % BK, hKx = (tid >> 1) / BK, hVc = tid % C16, hVr = (tid / C16) % 32, hVx = tid / (C16 * 32);
+  const uint32_t hBd = hBr * BK * 2 + (((tid % C8) ^ (hBr & 7)) << 4), hKd = BQ * BK * 2 + hKx * BK * 32 + hKr * 32 + ((hKc ^ ((hKr >> 2) & 1)) << 4);
+  const uint32_t hVd = BQ * BK * 2 + RR * BK * 32 + hVx * 32 * BK + hVr * BK + ((hVc ^ ((hVr >> 1) & (C16 - 1))) << 4);
+  auto hRow = [&](int x) { return row0 + x < rows ? row0 + x : rows - 1; };
+  const bool hQ0 = q0 + hBr < n, hQ1 = q0 + hBr + T / C8 < n;
+  const half* const hB0 = biasH + (size_t)(q0 + hBr) * biasStride + hBc;                       // + j0 (the second: + T / C8 rows)
+  const uint8_t* const hK0 = K8H + (hRow(hKx) * n + hKr) * (size_t)W + hKc * 16;               // + j0 * W
+  const uint8_t* const hK1 = K8H + (hRow(hKx + T / (2 * BK)) * n + hKr) * (size_t)W + hKc * 16;
+  const uint8_t* const hV0 = Vt8H + (hRow(hVx) * W + hVr) * (size_t)NK + hVc * 16;             // + j0
+  const uint8_t* const hV1 = Vt8H + (hRow(hVx + T / (C16 * 32)) * W + hVr) * (size_t)NK + hVc * 16;
+#endif
   auto load = [&](int j0, uint8_t* S) {
+#if F8H_HOIST
+    { const bool bOk = j0 + hBc < n, kOk = j0 + hKr < n, vOk = j0 + hVc * 16 < NK;
+      cpAsync16(S + hBd, hQ0 && bOk ? hB0 + j0 : biasH, hQ0 && bOk);
+      cpAsync16(S + hBd + (T / C8) * BK * 2, hQ1 && bOk ? hB0 + (size_t)(T / C8) * biasStride + j0 : biasH, hQ1 && bOk);
+      cpAsync16(S + hKd, kOk ? hK0 + (size_t)j0 * W : K8H, kOk);
+      cpAsync16(S + hKd + (T / (2 * BK)) * BK * 32, kOk ? hK1 + (size_t)j0 * W : K8H, kOk);
+      cpAsync16(S + hVd, vOk ? hV0 + j0 : Vt8H, vOk);
+      cpAsync16(S + hVd + (T / (C16 * 32)) * 32 * BK, vOk ? hV1 + j0 : Vt8H, vOk);
+      cpCommit(); return; }
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #pragma unroll 1
 #else
@@ -2347,12 +2489,18 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     }
   }
 
+#if F8H_LAST
+  auto body = [&](const int jb, const int j0, const bool last) {
+#else
   for (int jb = 0, j0 = 0; j0 < n; ++jb, j0 += BK) {
+    const bool last = j0 + BK >= n;
+#endif
+    const int liveK = n - j0;                                          // (the last tile's real keys)
     uint8_t* S = f8hSm + (jb & 1) * SB;
     cpWait<0>();
     __syncthreads();
-    if (j0 + BK < n) load(j0 + BK, f8hSm + ((jb + 1) & 1) * SB);
-    if (!warpLive) continue;
+    if (F8H_HOIST ? !last : j0 + BK < n) load(j0 + BK, f8hSm + ((jb + 1) & 1) * SB);
+    if (!warpLive) F8H_NEXT;
     const uint8_t* Bs = S;
     const int kLane = (((mi >> 1) * 8 + l7) << 5) + (((mi & 1) ^ (l7 >> 2)) << 4);
     const uint8_t* Ks = S + BQ * BK * 2 + rr * BK * 32 + kLane;
@@ -2362,12 +2510,13 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
 #pragma unroll
     for (int np = 0; np < NT / 2; ++np) {
       uint32_t kb[4];
-      ldsm4(kb, Ks + np * 512);
+      if (!(F8H_LAST && last && np * 16 >= liveK)) ldsm4(kb, Ks + np * 512);
 #pragma unroll
       for (int m = 0; m < MT; ++m)
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           const int nt = np * 2 + e;
+          if (F8H_LAST && last && nt * 8 >= liveK) { s[m][nt][0] = s[m][nt][1] = 0xFC00FC00u; continue; }      // (padding)
           const uint8_t* bp = Bs + (wq * MT + m) * 16 * BK * 2 + ((nt ^ g) << 4) + t * 4;
           s[m][nt][0] = *reinterpret_cast<const uint32_t*>(bp + g * BK * 2);
           s[m][nt][1] = *reinterpret_cast<const uint32_t*>(bp + (g + 8) * BK * 2);
@@ -2417,6 +2566,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     };
 #pragma unroll
     for (int kt = 0; kt < 2; ++kt) {
+      if (F8H_LAST && last && kt * 32 >= liveK) continue;              // (a half of padding: P is zero)
       uint32_t pa[MT][4];
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
@@ -2424,7 +2574,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
         const uint32_t hn0 = __byte_perm(bq, bq, 0x1010u), hn1 = __byte_perm(bq, bq, 0x3232u);
 #pragma unroll
         for (int x = 0; x < 4; ++x)
-          pa[m][x] = exp2E4(s[m][kt * 4 + (x & 2)][x & 1], s[m][kt * 4 + (x & 2) + 1][x & 1], (x & 1) ? hn1 : hn0);
+          pa[m][x] = F8H_LAST && last && (kt * 4 + (x & 2)) * 8 >= liveK ? 0u
+                     : exp2E4(s[m][kt * 4 + (x & 2)][x & 1], s[m][kt * 4 + (x & 2) + 1][x & 1], (x & 1) ? hn1 : hn0);
         mma8h(lh[m], pa[m], 0x38383838u, 0x38383838u);
       }
 #pragma unroll
@@ -2468,7 +2619,12 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
         }
       }
     }
+#if F8H_LAST
+  };
+  { int jb = 0, j0 = 0; for (; j0 + BK < n; ++jb, j0 += BK) body(jb, j0, false); body(jb, j0, true); }
+#else
   }
+#endif
   __syncthreads();
   const size_t row = row0 + rr;
   if (row >= rows || !warpLive) return;
@@ -2577,6 +2733,9 @@ inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* 
   // below n=1536 (measured crossover: L=533 +16.4 ms, L=600 -3.3 ms, L=1400 -78.0 ms; 0-ulp bit-exact on both sides).
   const int q64 = (n + 63) >> 6;
   if (n < 768 || ((q64 & 1) && n < 1536)) return false;
+  // (an RTX PRO 4000, 70 SMs: this form is level with the stock one, 0.0 / +0.1% of a fold at 1,000 / 1,400 tokens, and flash8 is
+  // ahead of both with its last tile apart - LF_F8_LAST, the same bytes)
+  if (LF_F8_LAST && gemm16Sms() < 150) return false;
   if ((stride & 7) != 0 || (NK & 63) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
   if (((rows + f8l2::RR - 1) / f8l2::RR) * (size_t)heads > 65535) return false;

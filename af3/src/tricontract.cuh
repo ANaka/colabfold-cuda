@@ -4,6 +4,7 @@
 #include "tc8_90.cuh"
 #include "ctr16pp.cuh"
 #include "ctr400s.cuh"
+#include "fp8pair.h"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -357,6 +358,14 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.l, a, pl.l, &zero, p, pl.l, p, pl.l, &pl.algo, nullptr, 0, STREAM));
   return true;
 }
+// A small sm_120 card (an RTX PRO 4000, 70 SMs, the only count timed), a plane under 496 (from there the planes are rounded to 32-byte
+// rows, LF_TRI_ROW32, and cuBLASLt's product is level or 6-10% ahead): the e4m3 contraction on f8k::triProd8K - the same bytes. 128
+// channels, between the kernels before and after it as the program runs them, every plane from 160 to 480 in 16s against cuBLASLt's
+// tile 20: 6 to 35% less, and level at 384, which stays with cuBLASLt.
+inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, const void* a, const void* b, const void* p) {
+  return LF_TRI8_PROD12 && ccOf() == 120 && gemm16Sms() < 150 && np < 496 && np != 384 && !(np & 15) && !(ldA & 15) && !(ldC & 15) && !(csA & 15) && !(csC & 7) &&
+         ldA >= np && ldC >= np && !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) && fitsSmem(f8a::triProd8Smem());
+}
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
@@ -369,6 +378,10 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   }
   if (!capturingNow()) fp8LtHold();
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
+  if (triProd8Takes(np, ldA, csA, ldC, csC, a, b, p)) {
+    f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, C, alpha, STREAM);
+    return;
+  }
   fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
 }
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
