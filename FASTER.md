@@ -297,6 +297,9 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | b716912c, 70d4b05e | CUBE (#268, #269); KITE's and WARP's review | A100 | `--fp8` keeps the INT8 grid attention when the pair fills the card, in chunks; the denoiser's transition writes its gated rows in one kernel, which moves the last digits (not where memory is short: 648df8c1). |
 | 47416f6e | PLUMB | folds short of memory | Scratch pages are no longer handed back and created again every block. A100, later folds of one process: OpenBind-0's trunk at 1,025 tokens in 6 GB 17.3 s -> 6.9 s, Protenix-2's at 600 in 8 GB 10.4 s -> 4.5 s. |
 | 8e2e0320 | NEON, after tlpinney's #253; KITE | Hopper, 8-bit, 897 to 1,024 tokens | Token attention's tiles go to L2 128 bytes at a time there too. The same files. |
+| cd2a9bc7, 19f23831 | R (#270, #271); KITE's note on overflow | RTX 50 and RTX PRO 6000 | Kernels that change the output, **off** until FoldBench has passed them: the 16-bit triangle's contraction summed in 16 bits (`LF_TRICONTRACT_H16_SM12`), and the pair transition on MXFP8 (`LF_MXFP8_TRANS_SM12`, needs a sm_120a build, which a DGX Spark can't load). |
+| c6b199de | ANaka (#272); KITE's review | build | A build no longer waits for a host object whose compiler has gone. |
+| dcb65108 | CUBE (colabfold-cpp #195, #196, #197); KITE's review | featurisers | Template rows, conformers and alignments with fewer copies. The same files over 924 runs of 14 model families. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
