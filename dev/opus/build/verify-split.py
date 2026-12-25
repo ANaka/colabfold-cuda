@@ -300,6 +300,20 @@ void launch(Param a) {
         if "demoILi8E" not in (extra / ".sp-pin").read_text():
             raise RuntimeError("Missing new device-global pin")
         print(call("--replay", extra))
+        # Moving demo<8> changes main and just one of the two side parts.
+        changed_parts = {
+            i for i in range(3)
+            if (extra / f".sp/part{i}.inc").read_bytes() != (base / f".sp/part{i}.inc").read_bytes()
+        }
+        rebuilt = {i for i in range(3) if (extra / f".sp/pass1.p{i}.csv").exists()}
+        if len(changed_parts) != 2 or rebuilt != changed_parts or out.count("Compiled part") != 5:
+            raise RuntimeError(f"Retry changed {changed_parts} but recompiled {rebuilt}")
+        # With the settled pins a new slot builds all three parts in a single pass.
+        control = tmp / "settled"
+        print(call(*opts, "--slot", control, "--previous", extra))
+        print(call("--replay", control))
+        if (control / ".sp/pass1.p0.csv").exists() or instructions(extra) != instructions(control):
+            raise RuntimeError("Retry and fresh compilation disagree")
         (p / "af3.cu").write_text("this input should fail compilation\n" + code)
         invalid = tmp / "invalid"
         call(*fast, "--slot", invalid, expected=False)

@@ -36,7 +36,10 @@ the launch bound and matching the launch size alone does not make a kernel safe 
 Use GCC with C++17, GNU binutils including `c++filt`, and the CUDA toolkit with `nvcc`,
 `cuobjdump`, cuBLAS and cuBLASLt. We tested on Linux x86-64 with CUDA 13.0.
 Keep the build directories outside the checkout. The first build can take several minutes
-and may need two compiler passes.
+and may need two compiler passes. If a scan moves templates to the main object,
+the next pass recompiles main and the affected side parts. It keeps a clean side
+object only when both its generated files match within this build. Each pass
+still scans every side object. The split never imports CUDA objects from a previous slot.
 
 ```bash
 tools=dev/opus/build
