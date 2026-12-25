@@ -105,7 +105,16 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
   const int cc = ccOf();
   if (cc != 90 && cc != 100) return 20;
   if (m != n || n != k) return 0;
-  if (cc == 90 && e8 && m == 1200 && lda == 1280) return 201;
+#ifndef LF_TRI_SXM_TILES
+#define LF_TRI_SXM_TILES 1
+#endif
+  static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  const bool sxm = LF_TRI_SXM_TILES && cc == 90 && sms >= 128;
+  if (cc == 90 && m == 1200 && lda == 1280 && (e8 || sxm)) return 201;
+  if (sxm) {
+    if (m == 2048) return 201;
+    if (m == 4096) return e8 ? 29 : 24;
+  }
   static const short H16[][2] = {
       {272, 235}, {288, 151}, {304, 243}, {320, 29}, {336, 251}, {384, 28}, {400, 266}, {416, 184}, {432, 184}, {448, 29},
       {480, 30}, {496, 201}, {512, 20}, {528, 460}, {544, 151}, {576, 184}, {592, 243}, {608, 30}, {624, 412}, {640, 29},
@@ -234,17 +243,22 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                            const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
   static const bool on = true && hopperKernels();
-  if (!on || C != 128 || np <= 272 || ldA < np || ldC != ldA || csA != (size_t)ldA * ldA || csC != csA || (double)np * np * np >= 1e10) return false;
+  static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  const bool sxm = LF_TRI_SXM_TILES && sms >= 128;
+  if (!on || C != 128 || np <= 272 || ldA < np || ldC != ldA || csA != (size_t)ldA * ldA || csC != csA) return false;
+  if (!sxm && (double)np * np * np >= 1e10) return false;
   static const int tileEnv = -1;
-  // Real-fold ABBA verified on H100 PCIe 350W (CUDA 12.8), gated on both (np, ldA):
-  // (400,400)->330, (608,608)->29, (800,832)->29 (-15.7ms vs 421), (1008,1024)->197, (1200,1216)->201, (2048,2048)->29.
+  // Real-fold ABBA verified on H100 PCIe 350W (sms<128) and H100 SXM 700W (sms>=128), gated on both (np, ldA):
+  // PCIe: (400,400)->330, (608,608)->29, (800,832)->29 (-15.7ms vs 421), (1008,1024)->197, (1200,1216)->201, (2048,2048)->29.
+  // SXM:  (400,400)->184 (-0.64..-0.86% trunk), (1008,1024)->184 (-0.10..-0.27%), (4096,4096)->24 (-255ms R=1).
   const int wantTile = tileEnv >= 0 ? tileEnv :
-      (np == 400 && ldA == 400 ? 330 :
+      (np == 400 && ldA == 400 ? (sxm ? 184 : 330) :
        np == 608 && ldA == 608 ? 29 :
        np == 800 && ldA == 832 ? 29 :
-       np == 1008 && ldA == 1024 ? 197 :
+       np == 1008 && ldA == 1024 ? (sxm ? 184 : 197) :
        np == 1200 && ldA == 1216 ? 201 :
-       np == 2048 && ldA == 2048 ? 29 : 0);
+       np == 2048 && ldA == 2048 ? 29 :
+       sxm && np == 4096 && ldA == 4096 ? 24 : 0);
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
