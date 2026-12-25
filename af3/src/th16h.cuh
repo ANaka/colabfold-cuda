@@ -6,13 +6,13 @@
 // and a LayerNorm'd row has sum_k z_k^2 = C var / (var + eps) < C for ANY finite input (lnRowsToShared: mean over C, 1/sqrt(var + 1e-5)).
 // Cauchy-Schwarz then bounds every element of the plane, at every token count and for every input:
 //     |a_c| <= sqrt(C) ||g o Wp[:, 2c]||_2 + sum_k |o_k Wp[k, 2c]|          (b_c: column 2c + 1)
-// (sigmoid <= 1, mask <= 1; x rounded to f16 and the f32 sums add < 2^-9 relative: the bound is taken x 1.01).
+// (sigmoid <= 1, mask <= 1; in normal f16 ranges, rounding x to f16 and the f32 sums add < 2^-9 relative: the bound is taken x 1.01).
 // scalesK makes, once per weight set: mul[c] = 2^-s_c with s_c = floor(log2 B_c) - 3, so B_c 2^-s_c is in [8, 16). triIn256K<..., OSC>
 // multiplies a and b by it in f32 (an exact exponent move) and writes them f16 - three mantissa bits finer than the bf16 they replace.
-// Every operand element is then < 16 in magnitude, so a 64-product f16 sum is < 64 * 16 * 16 = 16384 < 65504: no f16 overflow for any
-// finite input. The GEMM does no scanning and no conversion: TMA f16 tiles -> ldmatrix -> mma.f16.f16.f16.f16, 64-k f16 partial sums
-// promoted into f32, and one per-plane factor alpha 2^(s_a + s_b) in the epilogue. A non-finite input (NaN / inf in the pair) stays
-// non-finite in f32, and the epilogue's check raises fl90::pvOvfDev() (af3.cu's pvRedo reruns the group in f32, where this is off).
+// In normal f16 ranges every operand element is < 16 in magnitude, so a 128-product f16 sum (PK=2) is < 128 * 16 * 16 = 32768 < 65504.
+// The GEMM does no scanning and no conversion: TMA f16 tiles -> ldmatrix -> mma.f16.f16.f16.f16, 128-k f16 partial sums (PK=2)
+// promoted into f32, and one per-plane factor alpha 2^(s_a + s_b) in the epilogue. Any non-finite input or subnormal-rounding overflow
+// stays non-finite in f32, and the epilogue's check raises fl90::pvOvfDev() (af3.cu's pvRedo reruns the group in f32, where this is off).
 #pragma once
 #if LF_TRICONTRACT_H16_SM12
 namespace th16 {
