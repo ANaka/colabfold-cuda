@@ -7463,14 +7463,48 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   uint64_t* empty = full + NST;
   uint64_t* qFull = empty + NST;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, warp = (tid >> 5) & 3;
-  const int g = lane >> 2, tig = lane & 3, n = p.n, tiles = 10, Wd = p.heads * D;
+  const int g = lane >> 2, tig = lane & 3, n = p.n;
+  const bool is11 = (n > 640);
+  const int tiles = is11 ? 11 : 10, Wd = p.heads * D;
   const int item = (int)blockIdx.x;
   const int h = item >> 3, loc = item & 7;
   WgRole7 rl; int nBias;
-  decodeRole600(loc, wg, rl, nBias);
+  if (is11) {
+    const uint8_t sb = (loc >= 4) ? 2u : 0u;
+    const uint8_t qb = (uint8_t)((0x96308520u >> (loc * 4)) & 0xfu);
+    const uint16_t m = (loc == 0) ? ((7u)|(7u<<3)|(1u<<6)) :
+                       (loc == 1) ? ((2u)|(7u<<3)|(7u<<6)) :
+                       (loc == 2) ? ((3u)|(7u<<3)|(3u<<6)) :
+                       (loc == 3) ? ((7u)|(3u<<3)|(3u<<6)) :
+                       (loc <= 5) ? ((6u)|(6u<<3)|(7u<<6)) :
+                       (loc == 6) ? ((6u)|(7u<<3)|(6u<<6)) : ((7u)|(7u<<3));
+    nBias = (loc == 7) ? 2 : 3;
+    if (loc == 7 && wg == 6) {
+      rl = {0,0,0,0,0, 0,0,0};
+    } else {
+      int cnt = 0, bFound = 0, sFound = 0;
+#pragma unroll
+      for (int bb = 0; bb < 3; ++bb) {
+        const int bm = (m >> (3 * bb)) & 7;
+#pragma unroll
+        for (int ss = 0; ss < 3; ++ss) {
+          if (bm & (1 << ss)) {
+            if (cnt == wg) { bFound = bb; sFound = ss; }
+            ++cnt;
+          }
+        }
+      }
+      const uint8_t tk = (uint8_t)(wg < nBias ? 1 : (wg < nBias + 3 ? 2 : 0));
+      const uint8_t ts = (uint8_t)(tk == 1 ? wg : (tk == 2 ? wg - nBias : 0));
+      const uint8_t tc = (uint8_t)(tk == 1 ? (qb + wg) : (tk == 2 ? (sb + wg - nBias) : 0));
+      rl = {1, (uint8_t)(sb + sFound), (uint8_t)(qb + bFound), (uint8_t)bFound, (uint8_t)sFound, tk, ts, tc};
+    }
+  } else {
+    decodeRole600(loc, wg, rl, nBias);
+  }
   const uint32_t kvBaseOff = (uint32_t)(nBias * BIAS_B);
   const bool wgLead = ((tid & 127) == 0);
-  const int actWgs = (loc < 2) ? 7 : 6;
+  const int actWgs = is11 ? (loc < 7 ? 7 : 6) : ((loc < 2) ? 7 : 6);
 
   for (int s = 0; s < NST; ++s) {
     for (int smp = 0; smp < 3; ++smp) {
@@ -7698,11 +7732,12 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   for (int t = 1; t < tiles - 2; ++t)
     doStep(t, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
   if (wgLead) {
-    barWait(empty + 1, 0);
+    const int gStg = is11 ? 2 : 1;
+    barWait(empty + gStg, 0);
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     const bool useG8 = B8 && p.g8;
-    barExpect(full + 1, useG8 ? (KV_B / 2) : KV_B);
-    tma3(su(smem) + L::STAGE + (uint32_t)wg * KV_B, &p.mg, full + 1, useG8 ? (h * D) : (3 * Wd + h * D), rl.qt * BQ, rl.row);
+    barExpect(full + gStg, useG8 ? (KV_B / 2) : KV_B);
+    tma3(su(smem) + (uint32_t)gStg * L::STAGE + (uint32_t)wg * KV_B, &p.mg, full + gStg, useG8 ? (h * D) : (3 * Wd + h * D), rl.qt * BQ, rl.row);
   }
   doStep(tiles - 2, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
   doStep(tiles - 1, std::integral_constant<int, LW>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
@@ -7722,8 +7757,9 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   tokCheckApproxOvf<true>(peaks, l0, l1, i0, i1, n);
   const float scV = (E8 ? p.e8 : 1.f) * 0.125f * p.vtScale;
   const float inv0 = scV / l0, inv1 = scV / l1;
-  barWait(full + 1, 1);
-  const half* Gs = reinterpret_cast<const half*>(smem + L::STAGE + (uint32_t)wg * KV_B);
+  const int gStgW = is11 ? 2 : 1;
+  barWait(full + gStgW, 1);
+  const half* Gs = reinterpret_cast<const half*>(smem + (uint32_t)gStgW * L::STAGE + (uint32_t)wg * KV_B);
   half* Ys = qp32 + (size_t)warp * 16 * D;
   asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
   if (B8 && p.g8) {
@@ -10972,7 +11008,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       pv.g8 = 1;
       TOK90_G8_RAN = true;
     };
-    if (QT == 10 && sms >= 128 && tok7wg600Env() && vt8_7wgOn() && (!useQk8 || pv.e8 > 0.f)) {
+    static const int tokQt11_7wg = getenv("AF3_TOK_QT11_7WG") ? atoi(getenv("AF3_TOK_QT11_7WG")) : 1;
+    if ((QT == 10 || (QT == 11 && tokQt11_7wg > 0 && rows == 5 && heads == 16 && useQk8 && canB8 && pv.e8 > 0.f)) && sms >= 128 && tok7wg600Env() && vt8_7wgOn() && (!useQk8 || pv.e8 > 0.f)) {
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
       auto go7v = [&](auto e8Tag, auto lwTag, auto qk8Tag) {
         auto kernel = tok90_7wg600_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value>;
