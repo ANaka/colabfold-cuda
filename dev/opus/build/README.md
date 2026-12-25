@@ -61,12 +61,13 @@ checked build of the same revision. The exporter reads the old stub again
 to include recovered names missing from its assignments.
 
 ```sh
+base="$work/base"
 python3 -B "$tools/warp-pins.py" "$base" --stage final &&
-python3 -B "$tools/warp-pins.py" "$base" --stub "$base/.sp/stub.c" --include-existing > pins.txt
+python3 -B "$tools/warp-pins.py" "$base" --stub "$base/.sp/stub.c" --include-existing > "$work/pins.txt"
 ```
 
-Use the resulting file with `--pin-hints pins.txt` only if both commands
-succeed. The builder keeps only currently assignable template names,
+If both commands succeed, copy `$work/pins.txt` and add `--pin-hints /path/to/pins.txt`
+to the new build. The builder keeps only currently assignable template names,
 builds all objects from source and scans every side. A missing hint can
 cause a retry. An unnecessary active hint can change the final layout.
 Use this option on its own, without `--previous`, `--replay` or `--discover-pins`.
