@@ -1221,6 +1221,9 @@ inline int triangle8LdGran() {
   return g;
 }
 inline int trianglePlaneM(int n);
+#ifndef LF_TRI8_STRIDE
+#define LF_TRI8_STRIDE 1
+#endif
 #ifndef LF_TRI_ROW32
 #define LF_TRI_ROW32 1
 #endif
@@ -1235,6 +1238,13 @@ inline int trianglePlaneSize(int n, int C) {
     // rows, is better than both - the contraction 5.4 to 5.6% ahead of 1,280 and the pair a tenth smaller; Mol-1 at 1,200 tokens
     // -1.6%, identical bytes: #198, gelnesr. Not at 128 channels or fewer, which contract 1,200 inside a 1,280 stride)
     if (m == 1200) return C > 128 ? 1216 : 1280;
+    // 128 channels, between those: a plane whose rows are not a multiple of 32 bytes goes up to a multiple of 64, and one 32 short of
+    // a multiple of 128 goes up to it, over the widths that were timed. The same bytes. (WARP q260 and C263, 57e031f0, H100 and
+    // GH200: 650 tokens -4.7% of the trunk, 1,100 -3.7%, 1,110 -2.9%, 1,240 -1.4%.) Off: --define=LF_TRI8_STRIDE=0
+    if (LF_TRI8_STRIDE && C == 128) {
+      if (m % 32) return (m + 63) / 64 * 64;
+      if (m >= 736 && m <= 1376 && m % 128 == 96) return m + 32;
+    }
   }
   // sm_120: cuBLASLt's e4m3 contraction wants 32-byte rows. An RTX PRO 4000, 128 channels, a plane of 16 mod 32 against the next
   // multiple of 32: 17 to 28% less from 496 to 1,392 (1,008: 2.32 -> 1.68 ms a call). Below 496 the other kernels' padded
