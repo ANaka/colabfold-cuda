@@ -5339,12 +5339,16 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8, half* out, 
   clusterLaunch2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(128 * NW), smem, 1, clY, true, p);
 }
 
-// 1-wave PDL FP16 ZeroY GEMM (NW=1,2,3, BN=128,192,256, BK=64) with HACC support and 4-shuffle direct STG.128.
+// 1-wave PDL FP16 ZeroY GEMM (NW=1,2,3,5, BN=96,128,192,256, BK=64) with HACC support and 4-shuffle direct STG.128.
+// NW=5, BN=128, ST=4 (320x128 5-WG, 22x6=132 CTAs at M=7000; PR #267 SanggeunParrk / KITE) splits TMA A into 2x160 rows.
+#ifndef LF_D320_ZY
+#define LF_D320_ZY 1
+#endif
 template <int NW, int BN, int ST, int KFIX = 0, bool SCALE = false, bool HACC = true>
 __global__ void __launch_bounds__(128 * NW, 1)
 f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert(NW == 1 || NW == 2 || NW == 3, "f16ZeroYTileK NW");
+  static_assert(NW == 1 || NW == 2 || NW == 3 || NW == 5, "f16ZeroYTileK NW");
   static_assert(BN == 96 || BN == 128 || BN == 192 || BN == 256, "f16ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -5354,6 +5358,14 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int m0 = (int)(p.nFast ? blockIdx.y : blockIdx.x) * BM, n0 = (int)(p.nFast ? blockIdx.x : blockIdx.y) * BN;
+  auto loadA = [&](int s, int ch) {
+    if constexpr (NW == 5) {
+      tma_load_2d(sA + s * AB,                &p.tmX, full + s, ch * BK, m0);
+      tma_load_2d(sA + s * AB + 160 * BK * 2, &p.tmX, full + s, ch * BK, m0 + 160);
+    } else {
+      tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+    }
+  };
   auto loadB = [&](int s, int ch) {
     tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
   };
@@ -5376,14 +5388,14 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
-      if (s < preW && s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); }
+      if (s < preW && s < nch) { loadA(s, s); }
     }
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
       if (s >= preW && s < nch) {
         mbar_expect(full + s, SB);
         loadB(s, s);
-        tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0);
+        loadA(s, s);
       }
     }
   }
@@ -5406,7 +5418,7 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
         if (tid == 0) {
           mbar_expect(full + prev, SB);
           loadB(prev, nxtCh);
-          tma_load_2d(sA + prev * AB, &p.tmX, full + prev, nxtCh * BK, m0);
+          loadA(prev, nxtCh);
         }
       }
     };
@@ -5482,7 +5494,7 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
         if (tid == 0) {
           mbar_expect(full + prev, SB);
           loadB(prev, nxtCh);
-          tma_load_2d(sA + prev * AB, &p.tmX, full + prev, nxtCh * BK, m0);
+          loadA(prev, nxtCh);
         }
       }
     };
@@ -5526,10 +5538,10 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
 
 template <int NW, int BN, int ST, int KFIX, bool SCALE, bool HACC>
 inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha) {
-  constexpr int BM = 64 * NW, smem = ST * (BM + BN) * 64 * 2 + 256;
+  constexpr int BM = 64 * NW, boxM = (NW == 5) ? 160 : BM, smem = ST * (BM + BN) * 64 * 2 + 256;
   static_assert(smem <= 232448, "f16ZeroYTileK smem");
   F16Zy192P p{};
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, BM,
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, boxM,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, 64, BN,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
@@ -6194,6 +6206,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
       }
     }
     if (m192 * 4 <= sms) { /* falls through to existing 192x192 ST=4 1-wave kernel below */ }
+    else if (LF_D320_ZY && sms >= 128 && ((M + 319) / 320) * 6 <= sms) { go1w(std::integral_constant<int, 5>{}, std::integral_constant<int, 128>{}, std::integral_constant<int, 4>{}); return; }
     else if (m192 * 3 <= sms) { go1w(std::integral_constant<int, 3>{}, std::integral_constant<int, 256>{}, std::integral_constant<int, 4>{}); return; }
   }
   F16Zy192P p{};
