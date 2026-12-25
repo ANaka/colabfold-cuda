@@ -4343,6 +4343,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           upSwF16Done = true;
+        } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && krows > 0 &&
+                   ccOf() == 80 && glu80::usePlain(C, I) && smHolds(2, glu80::SMEM) &&
+                   (((uintptr_t)at(tn, C) & 15) == 0) && (((uintptr_t)at(gated, I) & 15) == 0)) {
+          glu80::upPlainW<half>(at(tn, C), (size_t)krows, C, I, glu80::plainWeightW(Wh(w1), C, I), at(gated, I));
+          upSwF16Done = true;
         }
       }
       if (!up8 && !upSwF16Done) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
