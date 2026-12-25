@@ -194,7 +194,8 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
 # the current compiler, not a cache. In particular, adding a header earlier on
 # CPATH can change the result while every file in the old list still matches.
 if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
-  nvcc_id="$("$nvcc_bin" --version)" && self_id="$(sha256sum -- "$0")" || { wait; exit 1; }
+  # Hash the script contents without including the spelling of its invocation path.
+  nvcc_id="$("$nvcc_bin" --version)" && self_id="$(sha256sum < "$0")" || { wait; exit 1; }
 fi
 
 objstamp() {
