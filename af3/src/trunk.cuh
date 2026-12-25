@@ -3353,7 +3353,9 @@ void msaBlock(Trunk& t, int k, bool last) {
                               (msa8Env & 2) != 0 && (int)M.meta(B + ".msaAttention1.heads", 0) == 8 &&
                               (int)M.meta(B + ".msaAttention1.dimension", 0) == 8;
       opm8NoDual = willOpm8 && !opm8Dual && willMsa8Ln;
-      const bool opm16Wide = !willOpm8 && !opm16Fuse && noBias &&
+      // (not where the 8-bit product runs on the normalised rows it is given: 128 and 192 channels with FP8, Protenix-2 and Mol-1)
+      const bool given8 = opm8On && t.S > OPM_SHALLOW && noBias && gopm8::hasPlain8(t.Cm, Oopm, true);
+      const bool opm16Wide = !willOpm8 && !given8 && !opm16Fuse && noBias &&
                              !hasW(B + ".outerProductMean.rightProjectionBias") &&
                              msa80::canOpmInWide(t.Cm, Oopm);
       const bool wideMsa8Ln = willMsa8Ln && !hasW(B + ".msaAttention1.outputProjectionBias") &&
