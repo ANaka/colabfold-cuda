@@ -81,6 +81,7 @@ inline LF_TLS bool TOK90_G8_RAN = false;
 inline int tokDeviceSms();
 inline int tok5s3qGenEnv() { static const int v = getenv("AF3_TOK_5S3Q_GEN") ? atoi(getenv("AF3_TOK_5S3Q_GEN")) : 1; return v; }
 inline bool tok5s3qB8G8Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_B8G8") && !atoi(getenv("AF3_TOK_5S3Q_B8G8"))); return v; }
+inline bool tok5s3qLw32Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_LW32") && !atoi(getenv("AF3_TOK_5S3Q_LW32"))); return v; }
 inline bool tokB8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
@@ -92,7 +93,7 @@ inline bool tokB8Takes(int n, int heads) {
   if (tok5s3qGenEnv() > 0 && tok5s3qB8G8Env() && tok5s3qEnv() > 0 && tokDeviceSms() >= 128 &&
       (qt == 11 || qt == 12 || qt == 14 || qt == 15 || qt == 17 || qt == 18 || qt == 20 || qt == 21)) {
     if (qt <= 15) return tok5s3qW4Env() > 0;
-    return !(last > 16 && last <= 32);
+    return tok5s3qLw32Env() || !(last > 16 && last <= 32);
   }
   return false;
 #endif
@@ -11021,8 +11022,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     const bool qtGen3q = t5s3qGen > 0 && (QT == 17 || QT == 18 || QT == 20 || QT == 21);
     const bool qt5s3q = (QT == 22 || QT == 16) || (t5s3q800 > 0 && QT == 13) || qtGenW4 || qtGen3q;
     const bool useW4 = (t5s3qW4 > 0 && (QT == 16 || (t5s3q800 > 0 && QT == 13))) || qtGenW4;
+    const bool lw32Veto = (pv.e8 > 0.f && !useW4 && last > 16 && last <= 32) && !(tok5s3qLw32Env() && useQk8 && canB8);
     if (t5s3q > 0 && rows == 5 && heads == 16 && qt5s3q && sms >= 128 &&
-        !(pv.e8 > 0.f && !useW4 && last > 16 && last <= 32) && (!useQk8 || pv.e8 > 0.f)) {
+        !lw32Veto && (!useQk8 || pv.e8 > 0.f)) {
       const bool pairPlan = useW4 || QT == 16 || QT == 13;
       const int nPair = pairPlan ? ((QT + 1) / 2) : ((3 - (QT % 3)) % 3);
       const int perH = pairPlan ? nPair : ((QT - 2 * nPair) / 3 + nPair);
@@ -11038,7 +11040,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       auto disp5s3 = [&](auto e8Tag, auto w4Tag, auto qk8Tag, auto offTag) {
         constexpr int OFF = decltype(offTag)::value;
         if (last <= 16)      go5s3(e8Tag, std::integral_constant<int, OFF + 16>{}, w4Tag, qk8Tag);
-        else if (last <= 32) { if constexpr (!decltype(e8Tag)::value || decltype(w4Tag)::value) go5s3(e8Tag, std::integral_constant<int, OFF + 32>{}, w4Tag, qk8Tag); }
+        else if (last <= 32) { if constexpr (!decltype(e8Tag)::value || decltype(w4Tag)::value || (OFF == 100 && decltype(qk8Tag)::value)) go5s3(e8Tag, std::integral_constant<int, OFF + 32>{}, w4Tag, qk8Tag); }
         else if (last <= 48) go5s3(e8Tag, std::integral_constant<int, OFF + 48>{}, w4Tag, qk8Tag);
         else                 go5s3(e8Tag, std::integral_constant<int, OFF + 64>{}, w4Tag, qk8Tag);
       };
@@ -11215,16 +11217,23 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     else                 go62(std::integral_constant<int, 64>{});
     return;
   }
-  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && QT <= 22 && last > 48 && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
+  static const bool tok5s3q16Gen = !(getenv("AF3_TOK_5S3Q16_GEN") && !atoi(getenv("AF3_TOK_5S3Q16_GEN")));
+  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && QT <= 22 && (last > 48 || tok5s3q16Gen) && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
     const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
     p.items = heads * perH;
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p.mq   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_32B,  tokKvL2p(n));
     p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
-    auto kernel = tok90_5s3qK<false, 64, true, 2>;
-    static LF_TLS bool ready = false;
-    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3q::BYTES)); ready = true; }
-    pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s3q::THREADS), (size_t)Lay5s3q::BYTES, p);
+    auto go5s3_16 = [&](auto lwTag) {
+      auto kernel = tok90_5s3qK<false, decltype(lwTag)::value, true, 2>;
+      static LF_TLS bool ready = false;
+      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3q::BYTES)); ready = true; }
+      pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s3q::THREADS), (size_t)Lay5s3q::BYTES, p);
+    };
+    if (last <= 16)      go5s3_16(std::integral_constant<int, 16>{});
+    else if (last <= 32) go5s3_16(std::integral_constant<int, 32>{});
+    else if (last <= 48) go5s3_16(std::integral_constant<int, 48>{});
+    else                 go5s3_16(std::integral_constant<int, 64>{});
     return;
   }
   static const bool tok5wg = !(getenv("AF3_TOK_5WG") && !atoi(getenv("AF3_TOK_5WG"))); // 0=off; auto-fires when 5-WG drops a wave (1000: 3->2, 1400: 4->3 on 132 SMs)
