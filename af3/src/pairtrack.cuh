@@ -757,6 +757,135 @@ inline void lnPairRows(const float* pair, size_t r0, TO* out, size_t rows, int C
   WITH_PAIR_T(launchLayerNorm<PT, TO>(
     reinterpret_cast<const PT*>(pair) + r0 * C, out, rows, C, W(scale), W(offset)));
 }
+#ifndef LF_GRID_DIRECT
+#define LF_GRID_DIRECT 1
+#endif
+// Fused transposed pair LayerNorm for streamNorm column gridAttention:
+// out[(rl * n + j) * C + c] = LN(pair[(j * n + r0 + rl) * C + c]).
+// Eliminates the gatherTransposedK pass and grid.act32 temp buffer (sm_75-safe).
+template <class PT, class TO, int C_CONST = 0>
+__global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
+lnPairRowsTransposedK(const PT* __restrict__ pair, TO* __restrict__ out, int n, int C, size_t r0, size_t rows,
+                      const float* __restrict__ scale, const float* __restrict__ offset) {
+  const size_t idx = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const size_t total = rows * (size_t)n;
+  if (idx >= total) return;
+  const int lane = threadIdx.x & 31;
+  size_t rl, j;
+  if (total <= 0xffffffffull) {
+    const unsigned u = (unsigned)idx, nu = (unsigned)n;
+    rl = u / nu; j = u - rl * nu;
+  } else {
+    rl = idx / (size_t)n; j = idx - rl * (size_t)n;
+  }
+  const size_t srcRow = j * (size_t)n + (r0 + rl);
+  if constexpr (C_CONST > 0) {
+    constexpr int K = C_CONST / 32;
+    const PT* x = pair + srcRow * C_CONST;
+    TO* y = out + idx * C_CONST;
+    constexpr int VEC = std::is_same_v<PT, float>
+                          ? ((K % 4 == 0) ? 4 : (K % 2 == 0) ? 2 : 1)
+                          : ((K % 8 == 0) ? 8 : (K % 4 == 0) ? 4 : (K % 2 == 0) ? 2 : 1);
+    if constexpr (VEC >= 2) {
+      constexpr int KK = K / VEC;
+      using InVT = std::conditional_t<std::is_same_v<PT, float>,
+                     std::conditional_t<VEC == 4, float4, float2>,
+                     std::conditional_t<VEC == 8, uint4, std::conditional_t<VEC == 4, uint2, uint32_t>>>;
+      float xv[K], s = 0.f, ss = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < KK; ++kk) {
+        const int ch = (lane + 32 * kk) * VEC;
+        const InVT w = __ldg(reinterpret_cast<const InVT*>(x + ch));
+        if constexpr (std::is_same_v<PT, float>) {
+          const float* wf = reinterpret_cast<const float*>(&w);
+#pragma unroll
+          for (int e = 0; e < VEC; ++e) { const float v = wf[e]; xv[kk * VEC + e] = v; s += v; ss += v * v; }
+        } else {
+          const PT* wp = reinterpret_cast<const PT*>(&w);
+#pragma unroll
+          for (int e = 0; e < VEC / 2; ++e) {
+            const float2 f = ld2f(wp + 2 * e);
+            xv[kk * VEC + 2 * e] = f.x; xv[kk * VEC + 2 * e + 1] = f.y;
+            s += f.x + f.y; ss += f.x * f.x + f.y * f.y;
+          }
+        }
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+      const float mean = s / C_CONST, inv = rsqrtf(fmaxf(ss / C_CONST - mean * mean, 0.f) + 1e-5f);
+#pragma unroll
+      for (int kk = 0; kk < KK; ++kk) {
+        const int ch = (lane + 32 * kk) * VEC;
+        if constexpr (std::is_same_v<TO, half>) {
+          using OutVT = std::conditional_t<VEC == 8, uint4, std::conditional_t<VEC == 4, uint2, uint32_t>>;
+          OutVT ov;
+          half2* oh = reinterpret_cast<half2*>(&ov);
+#pragma unroll
+          for (int e = 0; e < VEC / 2; ++e) {
+            const int idx0 = kk * VEC + 2 * e;
+            const float a = (xv[idx0] - mean) * inv * __ldg(scale + ch + 2 * e) + __ldg(offset + ch + 2 * e);
+            const float b = (xv[idx0 + 1] - mean) * inv * __ldg(scale + ch + 2 * e + 1) + __ldg(offset + ch + 2 * e + 1);
+            oh[e] = __floats2half2_rn(a, b);
+          }
+          *reinterpret_cast<OutVT*>(y + ch) = ov;
+        } else {
+#pragma unroll
+          for (int e = 0; e < VEC; ++e)
+            y[ch + e] = fromF<TO>((xv[kk * VEC + e] - mean) * inv * __ldg(scale + ch + e) + __ldg(offset + ch + e));
+        }
+      }
+      return;
+    }
+    float xv[K], s = 0.f, ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < K; ++k) xv[k] = toF(x[lane + k * 32]);
+#pragma unroll
+    for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+    const float mean = s / C_CONST, inv = rsqrtf(fmaxf(ss / C_CONST - mean * mean, 0.f) + 1e-5f);
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      const int c = lane + k * 32;
+      xv[k] = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
+    }
+#pragma unroll
+    for (int k = 0; k < K; ++k) y[lane + k * 32] = fromF<TO>(xv[k]);
+    return;
+  }
+  const PT* x = pair + srcRow * C;
+  TO* y = out + idx * C;
+  float s = 0.f, ss = 0.f;
+  for (int c = lane; c < C; c += 32) { const float v = toF(x[c]); s += v; ss += v * v; }
+  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  const float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+  for (int c = lane; c < C; c += 32)
+    y[c] = fromF<TO>((toF(x[c]) - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
+}
+template <class PT, class TO>
+inline void launchLnPairRowsTransposed(const PT* pair, TO* out, int n, int C, size_t r0, size_t rows,
+                                       const float* scale, const float* offset) {
+  const unsigned nb = (unsigned)((rows * (size_t)n + 7) / 8);
+  switch (C) {
+    case 64:  lnPairRowsTransposedK<PT, TO, 64><<<nb, 256, 0, STREAM>>>(pair, out, n, 64, r0, rows, scale, offset); return;
+    case 128: lnPairRowsTransposedK<PT, TO, 128><<<nb, 256, 0, STREAM>>>(pair, out, n, 128, r0, rows, scale, offset); return;
+    case 192: lnPairRowsTransposedK<PT, TO, 192><<<nb, 256, 0, STREAM>>>(pair, out, n, 192, r0, rows, scale, offset); return;
+    case 256: lnPairRowsTransposedK<PT, TO, 256><<<nb, 256, 0, STREAM>>>(pair, out, n, 256, r0, rows, scale, offset); return;
+    case 320: lnPairRowsTransposedK<PT, TO, 320><<<nb, 256, 0, STREAM>>>(pair, out, n, 320, r0, rows, scale, offset); return;
+    case 384: lnPairRowsTransposedK<PT, TO, 384><<<nb, 256, 0, STREAM>>>(pair, out, n, 384, r0, rows, scale, offset); return;
+    case 448: lnPairRowsTransposedK<PT, TO, 448><<<nb, 256, 0, STREAM>>>(pair, out, n, 448, r0, rows, scale, offset); return;
+    case 512: lnPairRowsTransposedK<PT, TO, 512><<<nb, 256, 0, STREAM>>>(pair, out, n, 512, r0, rows, scale, offset); return;
+    default:  lnPairRowsTransposedK<PT, TO, 0><<<nb, 256, 0, STREAM>>>(pair, out, n, C, r0, rows, scale, offset); return;
+  }
+}
+template <class TO>
+inline void lnPairRowsTransposed(const float* pair, TO* out, int n, int C, size_t r0, size_t rows,
+                                 const std::string& scale, const std::string& offset) {
+  if (PAIR16)
+    launchLnPairRowsTransposed<P16, TO>(reinterpret_cast<const P16*>(pair), out, n, C, r0, rows, W(scale), W(offset));
+  else
+    launchLnPairRowsTransposed<float, TO>(pair, out, n, C, r0, rows, W(scale), W(offset));
+}
 // pair rows [r0, r0 + rows) += X W: the GEMM's own beta into an f32 pair, an f16 product and an add into a bf16 one
 // (via: that product's scratch, of X's OWN family - another family's may share X's slot)
 template <class T>
@@ -2834,14 +2963,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       linear<T, float>(norm, raw, pairs, C, heads, pre + ".pairBiasProjection");
     }
   } else {
-    raw = scratch<float>("grid.rawbias", pairs * heads);
-    size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / C));
-    T* lnc = scratch<T>("grid.normChunk", per * C);
-    for (size_t r0 = 0; r0 < pairs; r0 += per) {
-      size_t r = std::min(per, pairs - r0);
-      if (PAIR16) lnPairRows<T>(pair, r0, lnc, r, C, pre + ".actNormScale", pre + ".actNormOffset");   // (a bf16 pair)
-      else layerNorm2<float, T>(pair + r0 * C, lnc, r, C, pre + ".actNormScale", pre + ".actNormOffset");
-      linear<T, float>(lnc, raw + r0 * heads, r, C, heads, pre + ".pairBiasProjection");
+    if constexpr (std::is_same_v<T, half>) {
+      if (LF_GRID_DIRECT && !rawBias)
+        biasFused = lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0,
+                                bias, n, stride, tr && swapBias, LOG2E);
+    }
+    if (!biasFused) {
+      raw = scratch<float>("grid.rawbias", pairs * heads);
+      size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / C));
+      T* lnc = scratch<T>("grid.normChunk", per * C);
+      for (size_t r0 = 0; r0 < pairs; r0 += per) {
+        size_t r = std::min(per, pairs - r0);
+        if (PAIR16) lnPairRows<T>(pair, r0, lnc, r, C, pre + ".actNormScale", pre + ".actNormOffset");   // (a bf16 pair)
+        else layerNorm2<float, T>(pair + r0 * C, lnc, r, C, pre + ".actNormScale", pre + ".actNormOffset");
+        linear<T, float>(lnc, raw + r0 * heads, r, C, heads, pre + ".pairBiasProjection");
+      }
     }
   }
   // helixfold3 adds its triangle attention's pair bias in bfloat16 whatever the run's precision (colabfold-jax
@@ -2867,10 +3003,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool wide8 = std::is_same_v<T, half> && !gFused && !i8In && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
                      !FLASH_QHI && wideE8Attn(n, C);
   // (wide8: k and v in e4m3 and v again transposed, and the output projection's own rows)
-  const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
+  const bool directOut = std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES &&
+                         !flashRegStaged() && !FLASH_QHI && (D == 32 || (D == 64 && n >= 16) || (D == 16 && n >= 32));
+  const bool needAct = (streamNorm && !gFused && !i8In) || (tr && !streamNorm && !normTransposed && !gFused && !i8In);
+  const size_t perRow = (LF_GRID_DIRECT && directOut)
+    ? (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0))
+    : (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   // (the joined pair of attentions writes both halves of one gathered tensor, so it wants every row in one chunk: under the
   // cap below that ended at 724 tokens, 2^19 pairs)
   size_t maxR = GRID_JOIN.want ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+#if !defined(LF_GRID_WHOLE) || LF_GRID_WHOLE
+  if (LF_GRID_DIRECT && directOut && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
+#endif
   // (a Hopper card's fused form: a column direction with every row in one chunk writes its output where the pair wants it,
   // for the one GEMM into the pair, where a part of the rows took an f16 output, its own GEMM and a scatter - OpenDDE and Mol-1
   // above 724 tokens. Held to a fifth of the card, about 1,440 tokens at 384 channels on 80 GB)
@@ -2894,17 +3038,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
-      const int elem = PAIR16 ? 2 : 4;
-      const float* src = PAIR16 ? nullptr : pair + r0 * n * C;
-      size_t srcRow = r0 * n;
-      if (tr) {
-        float* g32 = scratch<float>("grid.act32", prs * C);
-        if (C * elem % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); lfExit(1); }
-        gatherTransposedK<<<blocks(prs * C * elem / 16), 256, 0, STREAM>>>(pair, g32, n, C, r0, rows, elem);
-        src = g32; srcRow = 0;
+      if (LF_GRID_DIRECT && tr) {
+        lnPairRowsTransposed<T>(pair, g, n, C, r0, rows, pre + ".actNormScale", pre + ".actNormOffset");
+      } else {
+        const int elem = PAIR16 ? 2 : 4;
+        const float* src = PAIR16 ? nullptr : pair + r0 * n * C;
+        size_t srcRow = r0 * n;
+        if (tr) {
+          float* g32 = scratch<float>("grid.act32", prs * C);
+          if (C * elem % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); lfExit(1); }
+          gatherTransposedK<<<blocks(prs * C * elem / 16), 256, 0, STREAM>>>(pair, g32, n, C, r0, rows, elem);
+          src = g32; srcRow = 0;
+        }
+        if (PAIR16) lnPairRows<T>(tr ? src : pair, srcRow, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
+        else layerNorm2<float, T>(src, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
       }
-      if (PAIR16) lnPairRows<T>(tr ? src : pair, srcRow, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
-      else layerNorm2<float, T>(src, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
@@ -2916,6 +3064,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       gatherTransposedK<<<blocks(prs * C * sizeof(T) / 16), 256, 0, STREAM>>>(norm, g, n, C, r0, rows, sizeof(T));
       act = g;
     }
+    const bool trOutWhole = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
+    const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !GRID_JOIN.want;
+    const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
     bool made = false, g256K8 = false;
     if constexpr (std::is_same_v<T, half>) {
       if (gFused) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
@@ -2926,9 +3077,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT = fl90::GateOut{};
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         // (V at 2^-5 for the 4 x 4 kernel's 16-bit sums: only where runGated8 below, or the bf16 output's flash90, is what reads it)
-        const bool gated8 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || (r0 == 0 && rows == (size_t)n)) && C % 16 == 0 && Wd % 16 == 0 &&
+        const bool gated8 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok) && C % 16 == 0 && Wd % 16 == 0 &&
                             prs <= (size_t)INT_MAX;
-        const bool gated16 = gated8 && !fp8TriHopper() && (g256 || ginw90::mode16() >= 2) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        const bool gated16 = PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOutWhole || trOutChunk) && C % 16 == 0 && Wd % 16 == 0 &&
+                             prs <= (size_t)INT_MAX && !fp8TriHopper() && (g256 || ginw90::mode16() >= 2) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
 #ifndef LF_G256_4X4
 #define LF_G256_4X4 1        // (the 4 x 4 kernel on 256 channels' eight 32-wide heads, Protenix-2's; Chai-1's are 64 wide)
 #endif
@@ -2981,10 +3133,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
-      const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
+      const bool trOut = trOutWhole || trOutChunk;
       if (!wide8 && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         static const bool gridOut8 = fp8TriHopper();
-        if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX) {
+        if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX &&
+            (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok)) {
           // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
           const float gridOut8Sc = (M.flag("trunk.dialect.chaiMsaFeatures") ? 4.f : 8.f);
           if (GRID_JOIN.want && GRID_JOIN.g8 && r0 == 0 && rows == (size_t)n && !trOut) {
@@ -2998,7 +3151,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
           uint8_t* g8 = scratch<uint8_t>("grid.gathered8", prs * Wd);
           const size_t ors = trOut ? (size_t)Wd : (size_t)n * Wd;
-          const size_t ops = trOut ? (size_t)n * Wd : (size_t)Wd;
+          const size_t ops = trOut ? rows * (size_t)Wd : (size_t)Wd;
           if (D == 64) fl90::runGated8<64>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
           else fl90::runGated8<32>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
           e8Sat("trunk: grid attention output (gridOut8Sc)", g8, prs * Wd);
@@ -3021,8 +3174,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             w8.first = poolAllocT<uint8_t>(e);
             glu90::packW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wo, w8.first, w8.second, Wd, C);
           }
-          fp8GemmTN(C, (int)prs, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, 0,
-                    pairRow(into(pair), r0 * n, C), C, 0, 1, CUDA_R_16BF, 1.f);
+          if (trOutChunk)
+            fp8GemmTN(C, (int)rows, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, (long long)rows * Wd,
+                      pairRow(into(pair), r0, C), C, (long long)n * C, n, CUDA_R_16BF, 1.f);
+          else
+            fp8GemmTN(C, (int)prs, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, 0,
+                      pairRow(into(pair), r0 * n, C), C, 0, 1, CUDA_R_16BF, 1.f);
           continue;
         }
         using B16 = __nv_bfloat16;
@@ -3037,7 +3194,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
           endG256K8();
-          linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
+          if (trOutChunk)
+            linearStrided<P16, P16>(g16, Wd, rows * Wd, reinterpret_cast<P16*>(pairRow(into(pair), r0, C)), C,
+                                    (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
+          else
+            linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
       }
@@ -3045,7 +3206,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         half* gh = scratch<half>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true)) {
           endG256K8();
-          linear<half, float>(gh, into(pair), prs, Wd, C, pre + ".outputProjection", false, 1.f);
+          if (trOutChunk)
+            linearStrided<half, float>(gh, Wd, rows * Wd, into(pair) + r0 * C, C, (size_t)n * C, (int)rows, n, Wd, C,
+                                       pre + ".outputProjection", 1.f);
+          else
+            linear<half, float>(gh, into(pair), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
       }

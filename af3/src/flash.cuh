@@ -2776,6 +2776,9 @@ inline bool flashNarrow(const float* mask) { return !mask && !flashRegStaged(); 
 // pass, the rowOut16/addHalfToBf16K pass, and the intermediate [pairs, C] f16 output buffer, so the output projection
 // GEMM accumulates straight into the pair in one contiguous call: 5CAJ warm trunk on A100 protenix2 703.2 -> 678.2 ms,
 // opendde 1234.8 -> 1202.3 ms, intellifold2 1892.2 -> 1843.4 ms; on Blackwell RTX PRO 6000 protenix2 461.1 -> 449.1 ms).
+#ifndef LF_GRID_DIRECT
+#define LF_GRID_DIRECT 1
+#endif
 template <class OT>
 inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, const float* mask, OT* out,
                               int n, int heads, int D, size_t rows, float scale, bool trOut = false,
@@ -2784,7 +2787,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   if (rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108) return false;
   const size_t W = (size_t)heads * D;
   const size_t rs = (size_t)n * 4 * W, ps = 4 * W;
-  const size_t ors = trOut ? W : (size_t)n * W, ops = trOut ? (size_t)n * W : W;
+  const size_t ors = trOut ? W : (size_t)n * W, ops = trOut ? (LF_GRID_DIRECT ? rows * W : (size_t)n * W) : W;
   if (D == 16 && rows >= 32 && fl90::use(n, rows)) {      // (a Hopper card: flash90.cuh's 16-wide form)
     fl90::run<OT, 16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
