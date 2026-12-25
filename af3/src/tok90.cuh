@@ -6107,7 +6107,7 @@ struct Lay5s3q_T {
 using Lay5s3q = Lay5s3q_T<false>;
 static_assert(Lay5s3q_T<false>::BYTES <= 232448 && Lay5s3q_T<true>::BYTES <= 232448, "Lay5s3q smem");
 
-template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false, bool BIAS_E8 = false>
+template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false, bool BIAS_E8 = false, bool SHORT_LAST = false>
 __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!APPROX || PV_HACC, "tok90_5s3qK APPROX requires PV_HACC");
@@ -6286,7 +6286,7 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
-    if constexpr (LAST_M == 1) {
+    if constexpr (LAST_M == 1 && !SHORT_LAST) {
 #pragma unroll
       for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
@@ -6307,6 +6307,14 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
     else                           { mmaS_SS(S, qd0, dk0);     mmaS_SS(S, qd1, dk0 + 2ull);     mmaS_SS(S, qd2, dk0 + 4ull); }
     wgCommit(); wgWait0(); fenceR(S);
     if (ksRel >= 0 && lane == 0) barArrive(kvEmpty + ksRel);
+    if constexpr (LAST_M == 1 && SHORT_LAST) {
+      const int remLast = n - (tiles - 1) * BK - tig * 2;
+#pragma unroll
+      for (int nb = 0; nb < keys / 8; ++nb) {
+        if (nb * 8 >= remLast)          { S[2 * nb] = 0xFC00FC00u; S[2 * nb + 1] = 0xFC00FC00u; }
+        else if (nb * 8 + 1 >= remLast) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+      }
+    }
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
@@ -8808,8 +8816,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else            { if (useAp) launch5s1(std::false_type{}, std::true_type{}); else launch5s1(std::false_type{}, std::false_type{}); }
       return;
     }
+#ifndef LF_TOK_5S_OFFGRID_132
+#define LF_TOK_5S_OFFGRID_132 1
+#endif
     const bool want5s2q = (tok5s2qEnv >= 2 && QT >= 7) ||
-                          (tok5s2qEnv == 1 && (QT == 13 || (QT == 16 && sms >= 128)));     // (16: 8 pairs x 16 heads, one wave)
+                          (tok5s2qEnv == 1 && (QT == 13 || (sms >= 128 && (QT == 16 || (LF_TOK_5S_OFFGRID_132 && (QT == 14 || QT == 15))))));
     if (want5s2q) {
       p.biasPre = biasPreH && biasPre5sH && TOK90_BIASPRE;
       const int qPairs = (QT + 1) / 2;
@@ -8845,7 +8856,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #define LF_TOK_5S3Q_EXACT 1
 #endif
     const bool qt5s3q = (QT == 19) || (LF_TOK_5S3Q_EXACT && sms >= 128 && QT >= 20 && QT <= 24);
-    const bool want5s3q = (useAp || LF_TOK_5S3Q_EXACT) && last >= 48 && ((tok5s3qEnv >= 2 && QT >= 10) ||
+    // On 132 SMs, allow last < 48 in tok90_5s3qK for QT=20,21 (all modes: -81ms/-31ms 6/6) and QT=22 (non---approx:
+    // -13.6ms 6/6; keeping QT=22 --approx on 7wgCoverK preserves 100% SHA-256 bit-exactness). SHORT_LAST=false keeps
+    // existing last >= 48 kernels (1200, 1400) completely untouched with 0 spills.
+    const bool shortLast5s3q = (last < 48);
+    const bool lastOk5s3q = !shortLast5s3q ||
+                            (LF_TOK_5S_OFFGRID_132 && sms >= 128 && (QT == 20 || QT == 21 || (QT == 22 && !useAp)));
+    const bool want5s3q = (useAp || LF_TOK_5S3Q_EXACT) && lastOk5s3q && ((tok5s3qEnv >= 2 && QT >= 10) ||
                           (tok5s3qEnv == 1 && qt5s3q));
     if (want5s3q) {
       p.biasPre = biasPreH && biasPre5sH && TOK90_BIASPRE;
@@ -8856,15 +8873,20 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
       auto launch5s3 = [&](auto e8Tag, auto apTag) {
         constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
-        auto go = [&](auto be8Tag) {
-          constexpr bool BE8 = decltype(be8Tag)::value;
-          auto kernel = tok90_5s3qK<E8, 64, true, AP, BE8>;
+        auto go = [&](auto be8Tag, auto slTag) {
+          constexpr bool BE8 = decltype(be8Tag)::value, SL = decltype(slTag)::value;
+          auto kernel = tok90_5s3qK<E8, 64, true, AP, BE8, SL>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3q_T<BE8>::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s3q_T<BE8>::THREADS), (size_t)Lay5s3q_T<BE8>::BYTES, p);
         };
-        if (TOK90_BIAS_E8) go(std::true_type{});
-        else               go(std::false_type{});
+        if (TOK90_BIAS_E8) {
+          if (shortLast5s3q) go(std::true_type{}, std::true_type{});
+          else               go(std::true_type{}, std::false_type{});
+        } else {
+          if (shortLast5s3q) go(std::false_type{}, std::true_type{});
+          else               go(std::false_type{}, std::false_type{});
+        }
       };
       if (p.e8 > 0.f) { if (useAp) launch5s3(std::true_type{}, std::true_type{}); else launch5s3(std::true_type{}, std::false_type{}); }
       else            { if (useAp) launch5s3(std::false_type{}, std::true_type{}); else launch5s3(std::false_type{}, std::false_type{}); }
