@@ -1980,26 +1980,25 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     // the running max (rounded to f16, as the f16 kernel's), the rescale; P = 2^(s - (m - 8))
     // SPEC (flashGrid2R's speculative softmax): a tile whose rows stay within 0.5 of the warp's running maximum keeps it -
     // P then at most 2^8.5 = 362, inside e4m3's 448 (where the f16 kernel's P has room for 2^8 of slack, e4m3's has this)
+    // (each 16-row tile decides for itself: a warp's shape, 4 warps of one tile or 2 of two, then leaves no trace in the output)
     __half2 hn[MT][2];
-    bool full = true;
+    bool full[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) full[mt] = true;
     if constexpr (SPEC) {
-      bool over = false;
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         __half2 x0 = *reinterpret_cast<__half2*>(&sh[mt][0][0]), x1 = *reinterpret_cast<__half2*>(&sh[mt][0][1]);
 #pragma unroll
         for (int nt = 1; nt < BK / 8; ++nt) { x0 = __hmax2(x0, *reinterpret_cast<__half2*>(&sh[mt][nt][0])); x1 = __hmax2(x1, *reinterpret_cast<__half2*>(&sh[mt][nt][1])); }
-        over |= fmaxf(__low2float(x0), __high2float(x0)) > mx[mt][0] + 0.5f || fmaxf(__low2float(x1), __high2float(x1)) > mx[mt][1] + 0.5f;
-      }
-      full = __any_sync(~0u, over);
-      if (!full) {
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0] - 8.f); hn[mt][1] = __float2half2_rn(mx[mt][1] - 8.f); }
+        const bool over = fmaxf(__low2float(x0), __high2float(x0)) > mx[mt][0] + 0.5f || fmaxf(__low2float(x1), __high2float(x1)) > mx[mt][1] + 0.5f;
+        full[mt] = __any_sync(~0u, over);
+        if (!full[mt]) { hn[mt][0] = __float2half2_rn(mx[mt][0] - 8.f); hn[mt][1] = __float2half2_rn(mx[mt][1] - 8.f); }
       }
     }
-    if (full) {
+    {
   #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
+      for (int mt = 0; mt < MT; ++mt) if (full[mt]) {
         __half2 x0 = *reinterpret_cast<__half2*>(&sh[mt][0][0]), x1 = *reinterpret_cast<__half2*>(&sh[mt][0][1]);
   #pragma unroll
         for (int nt = 1; nt < BK / 8; ++nt) { x0 = __hmax2(x0, *reinterpret_cast<__half2*>(&sh[mt][nt][0])); x1 = __hmax2(x1, *reinterpret_cast<__half2*>(&sh[mt][nt][1])); }
@@ -2485,12 +2484,16 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 // (its geometry swept on Colab's RTX PRO 6000, --bench-grid at 1,000 / 2,000 tokens: 4 warps, one query tile, 3 rows
 // 2.04 / 14.65 ms; 2 warps two tiles 3 rows 2.24 / 14.20, 4 warps 2 rows 2.18 / 15.74, 8 warps 2.33 / 19.44, 6 rows
 // 7.62 / 67.6 - every geometry byte-identical. Kept)
+// flash8's block as two warps of two tiles: 1 on Ada, 2 on GeForce Blackwell, 3 both, 0 neither (the bytes are the same)
+#ifndef LF_FLASH8_2X2
+#define LF_FLASH8_2X2 1
+#endif
 inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
                       int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
                       bool tc = true) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
-  constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;
+  constexpr int BK = 64, RR = 3, BQ = 64;
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
   const uint8_t* Vt8 = V8;
   if (!vtDone) {
@@ -2505,32 +2508,40 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc)) return;
 #endif
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
-  static LF_TLS bool attr = false;
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
+  // the block's 64 rows as four warps of one tile, or two warps of two (MAIZE: an L40S's OpenBind-0 trunk -3.2 to -6.2% from
+  // 1,052 to 4,000 tokens): the same bytes, each tile rescaling on its own rows' maxima alone
+  auto go = [&](auto warps) {
+    constexpr int WARPS = decltype(warps)::value, MT = 4 / WARPS;
+    static_assert(16 * MT * WARPS == BQ);
 #if LF_GATE_OUT_SM12
-  if (go12::GATE_OUT12.in) {             // (go12: no gate quarter was written - the same kernel, ungated)
-    if (spec > 0 || (spec < 0 && n >= 1024)) {
-      static LF_TLS bool attrGS = false;
-      if (!attrGS) { smemAttr((flash8<WARPS, BK, MT, RR, true, true>), bytes); attrGS = true; }
-      flash8<WARPS, BK, MT, RR, true, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
-    } else {
-      static LF_TLS bool attrG = false;
-      if (!attrG) { smemAttr((flash8<WARPS, BK, MT, RR, false, true>), bytes); attrG = true; }
-      flash8<WARPS, BK, MT, RR, false, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+    if (go12::GATE_OUT12.in) {             // (go12: no gate quarter was written - the same kernel, ungated)
+      if (spec > 0 || (spec < 0 && n >= 1024)) {
+        static LF_TLS bool attrGS = false;
+        if (!attrGS) { smemAttr((flash8<WARPS, BK, MT, RR, true, true>), bytes); attrGS = true; }
+        flash8<WARPS, BK, MT, RR, true, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+      } else {
+        static LF_TLS bool attrG = false;
+        if (!attrG) { smemAttr((flash8<WARPS, BK, MT, RR, false, true>), bytes); attrG = true; }
+        flash8<WARPS, BK, MT, RR, false, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+      }
+      go12::GATE_OUT12.att = true;
+      return;
     }
-    go12::GATE_OUT12.att = true;
-    return;
-  }
 #endif
-  if (spec > 0 || (spec < 0 && n >= 1024)) {
-    static LF_TLS bool attrS = false;
-    if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
-    flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
-    return;
-  }
-  if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
-  flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+    if (spec > 0 || (spec < 0 && n >= 1024)) {
+      static LF_TLS bool attrS = false;
+      if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
+      flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+      return;
+    }
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
+    flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+  };
+  if ((LF_FLASH8_2X2 & 1 && ccOf() == 89) || (LF_FLASH8_2X2 & 2 && (ccOf() == 120 || ccOf() == 121))) go(std::integral_constant<int, 2>{});
+  else go(std::integral_constant<int, 4>{});
 }
 #include "flash90.cuh"
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
