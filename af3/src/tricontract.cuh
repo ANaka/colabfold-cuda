@@ -36,11 +36,25 @@ inline double oneChannelFrom() {
   }();
   return from;
 }
+// ...and a small Blackwell card (an RTX PRO 4000, sm_120, 70 SMs): square planes of 152 to 1,408 take a tile by np. Below np 696 cuBLAS's
+// batched pick there is mostly 32 x 32 and the batched offers hold nothing over 64 x 64, so the larger tiles come from one channel's. 128
+// channels, both arms, us a call, cuBLAS / this: np 200 105, 145 / 73, 74; 400 577, 822 / 338, 327; 600 2,301, 2,788 / 1,207, 1,078; 1,008
+// 4,575, 3,939 / 3,133, 3,037; 1,408 10,034, 9,983 / 7,689, 7,517. The table is that card's, not timed at another SM count. The bytes are
+// cuBLAS's own but where np % 64 is 40 or 56 below 576 (last digits of a few hundred values a plane, both as far from float64's).
+// --define=LF_TC_SM12_TILES=0: off
+#ifndef LF_TC_SM12_TILES
+#define LF_TC_SM12_TILES 1
+#endif
+inline int bf16Tile(int m, int n, int k) {
+  if (!LF_TC_SM12_TILES || m != n || n != k || m < 152 || m > 1408 || ccOf() != 120 || gemm16Sms() >= 150) return 0;
+  return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
+}
 inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const __nv_bfloat16* A, int lda, long long sA, const __nv_bfloat16* B, int ldb, long long sB,
                       __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
   const float zero = 0.f;
-  if ((double)m * nn * k >= oneChannelFrom()) {
+  const int tile = bf16Tile(m, nn, k);
+  if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
     static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int>, Plan> plans;
@@ -67,11 +81,19 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
       size_t ws = 0;     // no workspace: captured in a CUDA graph as it is
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
-      CB(cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, 8, res, &got));
+      cublasLtMatmulHeuristicResult_t res[32]; int got = 0, more = 0;
+      // (64 x 64: the batch's offers. An error is no offer)
+      if (tile && cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, tile ? 16 : 8, res + got, &more) != CUBLAS_STATUS_SUCCESS) more = 0;
+      got += more;
       for (int i = 0; i < got && !pl.ok; ++i) {
         cublasLtMatmulHeuristicResult_t chk;
-        if (res[i].state == CUBLAS_STATUS_SUCCESS &&
+        int t = 0, splitk = 1; size_t sz;
+        if (tile && res[i].state == CUBLAS_STATUS_SUCCESS) {
+          CB(cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &t, sizeof(t), &sz));
+          CB(cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz));
+        }
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && (!tile || (t == tile && splitk <= 1)) &&
             cublasLtMatmulAlgoCheck(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
             chk.workspaceSize == 0) { pl.algo = res[i].algo; pl.ok = true; }
       }
@@ -79,7 +101,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
       it = plans.emplace(key, pl).first;
     }
-    if (it->second.ok) {          // (no candidate valid over the batch: cuBLAS's own pick, below)
+    const bool aligned = (((uintptr_t)A | (uintptr_t)B | (uintptr_t)Cm) & 15) == 0;     // (every plan's need; cuBLAS's own pick takes any)
+    if (it->second.ok && aligned) {          // (no candidate valid over the batch: cuBLAS's own pick, below)
       const Plan& pl = it->second;
       CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &zero, Cm, pl.lc, Cm, pl.lc, &pl.algo, nullptr, 0, STREAM));
       return;
