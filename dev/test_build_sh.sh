@@ -161,4 +161,36 @@ if [ "$rc" != 1 ] || ! grep -q 'FAILED af3: no featuriser object' "$SB3/build-ma
   exit 1
 fi
 
+# 9. Make publication race the first link check. Hold the rename until the
+# reader sees no stamp, then return that miss only once the producer has exited.
+host="$SB3/cpp/featurise/standalone.o"
+rmdir "$host.stamp"
+rm -f "$host"
+cat > "$SB3/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+if [[ $2 == */standalone.o ]]; then
+  echo "$PPID" > "$2.stamp.pid"
+  until [ -f "$2.stamp.read" ]; do sleep 0.01; done
+fi
+exec /usr/bin/mv "$@"
+EOF
+cat > "$SB3/bin/cat" <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == */standalone.o.stamp && ! -e $1 ]]; then
+  touch "$1.read"
+  until [ -s "$1.pid" ]; do sleep 0.01; done
+  read -r writer < "$1.pid"
+  while kill -0 "$writer" 2>/dev/null; do sleep 0.01; done
+  exit 1
+fi
+exec /usr/bin/cat "$@"
+EOF
+chmod +x "$SB3/bin/cat"
+: > "$SB3/bin/nvcc.log"
+if ! PATH="$SB3/bin:/usr/bin:/bin" timeout 10 bash "$SB3/build.sh" --archs=90a af3 >/dev/null 2>&1 ||
+   [ ! -f "$host.stamp.read" ] || ! grep -q 'cf-af3.building' "$SB3/bin/nvcc.log"; then
+  echo "FAIL: missed the stamp published during the first link check" >&2
+  exit 1
+fi
+
 echo "PASS test_build_sh"
