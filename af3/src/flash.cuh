@@ -2443,7 +2443,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
 #endif
 // the same kernel with the e4m3 output of flashGridHalfOut8, from the same lengths. --define=LF_TOK2R_OUT8=0: flashGridHalf's alone
 #ifndef LF_TOK2R_OUT8
-#define LF_TOK2R_OUT8 0      // (off until its own FoldBench: see LF_GRID_IN_H16)
+#define LF_TOK2R_OUT8 1      // (alone, OpenBind-0 --approx on an RTX PRO 6000, six seeds, mean DockQ x 100: +0.04 [-0.10, +0.19])
 #endif
 inline bool flashGrid2ROut8For(int n, size_t rows) {
   return LF_TOK2R_OUT8 && n >= (LF_TOK2R_SM12 > 0 && rows > 1 ? LF_TOK2R_SM12 : 1280) && fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>());
