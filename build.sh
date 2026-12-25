@@ -54,6 +54,7 @@ done
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
 [ "$cc" = 90 ] && arch=sm_90a     # (an H100/H200: the arch-specific target, which carries the wgmma kernels - ef2/src/triin90.cuh)
+[ "$cc" = 120 ] && arch=sm_120a   # (GeForce/Workstation Blackwell: the arch-specific target, which carries kind::mxf8f6f4 MXFP8 kernels)
 archflags="-arch=$arch"
 # (an arch-specific target alone: -arch=sm_90a / sm_100a also runs the device front end a second time for plain compute_90 /
 # compute_100 PTX - a newer card's JIT fallback, with every wgmma / tcgen05 kernel compiled out, which a build for this card
@@ -68,7 +69,7 @@ if [ ${#arch_list[@]} -gt 0 ]; then           # every listed card's SASS, and th
   # link of more than one object loses its own temp file: "nvlink fatal: Could not read file ..._dlink.reg.c")
   archflags="--threads 0"; arch_names=()
   for a in "${arch_list[@]}"; do
-    t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a
+    t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a; [ "$a" = 120 ] && t=120a
     archflags+=" -gencode arch=compute_$t,code=sm_$t"
     arch_names+=("sm_$a")
   done
