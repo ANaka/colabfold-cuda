@@ -4657,6 +4657,67 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
     *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
   }
 }
+// The five samples' token transformer as TWO chains side by side on two streams (common.cuh's Side): DT_SPLIT samples on the main
+// stream, the rest beside them. The samples share only what they read, and a kernel whose last wave leaves SMs idle no longer
+// holds up the next. An RTX PRO 4000 Blackwell's whole diffusion, 3 | 2 against one chain with mx8diff12.h's 8-bit transition: 600
+// tokens -3.9%, 640 -4.2%, 1,000 -1.3%, 1,400 -0.6%, byte-identical. At 400 it loses 5.6% of the blocks and at 200 8.3%
+// (the smaller launches cost more than the tails; and two samples under 1,000 rows take another cuBLAS kernel, so other bytes):
+// from LF_DT_SPLIT_MIN tokens. Not measured elsewhere.
+// The eager step runs the two in turn: it makes the GEMM plans of both row counts. --define=LF_DT_SPLIT=0: one chain.
+#ifndef LF_DT_SPLIT
+#define LF_DT_SPLIT 3
+#endif
+#ifndef LF_DT_SPLIT_MIN
+#define LF_DT_SPLIT_MIN 600
+#endif
+inline LF_TLS int DT_SPLIT = LF_DT_SPLIT;
+struct DtParts { int cut; DtLastRes r[2]; };             // samples before the cut; each part's deferred last residual
+inline DtParts tokenTransformer(float* act, const float* cond, const float* mask, int n, bool dec16, bool sideOk, bool may, size_t levels) {
+  DtParts p{};
+  const int all = NS;
+  struct Back { int ns = NS; ~Back() { NS = ns; SCRATCH_NS = nullptr; DT_DEFER_LAST = false; } } back;       // (a throw's way out too: --serve goes on)
+  auto part = [&](int k, int first, int count) {
+    NS = count; DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
+    if (DIFF_HALF) diffusionTransformer<half>(act + (size_t)first * n * 768, cond, mask, n);
+    else diffusionTransformer<float>(act, cond, mask, n);
+    p.r[k] = DT_LAST_RES; DT_LAST_RES = {}; DT_DEFER_LAST = false; NS = all;
+  };
+  const bool split = DT_SPLIT > 0 && DT_SPLIT < all && may && dec16 && all == 5 && n >= LF_DT_SPLIT_MIN && ccOf() == 120 && tri90::smCount() < 114 &&
+                     MASK_ALL_ONES && !M.flag("diffusion.transformer.noResidual") && !shortPair((size_t)n * n, 128) &&
+                     // the chains share only what neither writes: every block's bias held (pn16 set: some are rebuilt during the step)
+                     !TCACHE.pn16 && !(!fp8Tensor() && lfmath::allowApprox() && n >= 1000) &&
+                     // and room for both chains' scratch, each with gates of its own as the first step makes them, beside what the fold asks for
+                     // next (precomputeNow: every level's conditioning, pre.sn's rows counted twice as lever() does, one level's gates).
+                     // Declined those, both chains make their gates in every step, and one chain is faster. The answer is the first
+                     // step's for the whole fold (roomFor keeps it)
+                     roomFor(n * (768 * (size_t)(all * 48 + 2 * 24 * 6 * 2) + 24 * 6 * 768 * 2 + 392 * 4 + levels * (3 * 384 + 768 + 392) * 4));
+  if (!split) { p.cut = all; part(0, 0, all); return p; }
+  p.cut = DT_SPLIT;
+  DT_FORK = false;      // (a noResidual block's own fork, none here: set, mx8diff12's 8-bit transition would refuse the side stream)
+  SideStream& x = sideStream();
+  if (sideOk) CK(cudaEventRecord(x.ev[2], STREAM));
+  {
+    Side side = sideOk ? Side(x.ev[2], x.ev[3]) : Side();
+    SCRATCH_NS = "@side"; part(1, p.cut, all - p.cut); SCRATCH_NS = nullptr;
+    side.join(false);
+  }
+  part(0, 0, p.cut);
+  if (sideOk) CK(cudaStreamWaitEvent(STREAM, x.ev[3], 0));
+  return p;
+}
+// the output norm, with each part's deferred residual
+inline void decoderNorm(const DtParts& p, const float* act, half* actH, int n, size_t rows) {
+  const float* sc = W("diffusion.outputNormScale"); const float* of = Wopt("diffusion.outputNormOffset");
+  for (int k = 0; k < 2; ++k) {
+    const size_t r0 = k ? (size_t)p.cut * n : 0, r = k ? rows - r0 : std::min(rows, (size_t)p.cut * n);
+    if (!r) continue;
+    const DtLastRes& lr = p.r[k]; const float* a = act + r0 * 768; half* o = actH + r0 * 768;
+    const dim3 grid((unsigned)((r + lr.period - 1) / std::max(lr.period, 1)), (unsigned)((lr.period + 7) / 8));
+    if (lr.pending && lr.actBf) addLnHalf768K<true, true><<<grid, 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
+    else if (lr.pending) addLnHalf768K<true, false><<<grid, 256, 0, STREAM>>>(a, lr.y, lr.g, lr.ld, lr.period, r, sc, of, o);
+    else addLnHalf768K<false><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(a, nullptr, nullptr, 0, 1, r, sc, of, o);
+  }
+}
 
 // ---------------------------------------------------------------- the decoder
 
@@ -5079,6 +5140,7 @@ struct DiffusionFold {
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
+  size_t preAsked = 0;              // (how many levels preWanted held: it is emptied before the captured step, which must ask alike)
   std::vector<float> preWanted;     // (asked for before the first step: made before the second - precomputeConditioning)
   bool preG = false; int preLdn = 0, preLdr = 0;     // (every level's transformer conditioning precomputed: LF_DT_OFF)
   // preWin > 0: pre.gN / pre.gR hold only preWin levels, refilled from the compact per-level inputs (preGFill) - the same
@@ -5223,7 +5285,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels);
 // of an A100 took 1.9 GB of it and the first step ran out at its 0.05 GB attention buffer. (The second step is the one
 // a graph captures, so the replayed steps all take the precomputed rows.)
 inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& levels) {
-  if (f.calls == 0) { f.preWanted = levels; f.usePre = false; return; }
+  if (f.calls == 0) { f.preWanted = levels; f.preAsked = levels.size(); f.usePre = false; return; }
   precomputeNow(f, levels);
 }
 struct PreGWBound { float l1 = 0.f, bMax = 0.f; bool bad = true; };
@@ -5763,10 +5825,8 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
-  DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
-  if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
-  else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
-  DT_DEFER_LAST = false;
+  const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !tok && !needTap && !fork && sh::DLO < 0,
+                                          f.preAsked);
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
@@ -5774,15 +5834,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   half* actH = nullptr;
   if (dec16) {
     actH = scratch<half>("dn.actH", rows * perToken);
-    const DtLastRes lr = DT_LAST_RES;
-    if (lr.pending) {
-      if (lr.actBf) addLnHalf768K<true, true><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.actBf), lr.y, lr.g, lr.ld, lr.period, rows,
-          W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-      else addLnHalf768K<true, false><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
-          W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-    } else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
-        W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-    DT_LAST_RES = {};
+    decoderNorm(parts, act, actH, n, rows);
   } else
     layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
   if (tok) {
