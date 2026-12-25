@@ -108,12 +108,34 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
 #ifndef LF_TRI_SXM_TILES
 #define LF_TRI_SXM_TILES 1
 #endif
+#ifndef LF_TRI_LD_TILES
+#define LF_TRI_LD_TILES 1
+#endif
   static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const bool sxm = LF_TRI_SXM_TILES && cc == 90 && sms >= 128;
   if (cc == 90 && m == 1200 && lda == 1280 && (e8 || sxm)) return 201;
   if (sxm) {
     if (m == 2048) return 201;
     if (m == 4096) return e8 ? 29 : 24;
+  }
+  // H100 (CUDA 12.8) (m, lda)-keyed FP8 tiles for widened planes (lda != m, C=128..448): stock H16/H8 were timed at lda == m
+  // and lose 2..17% on widened strides (C263 / wide-C LF_TRI8_STRIDE / m=1200 ld=1216). Off: --define=LF_TRI_LD_TILES=0
+  if (LF_TRI_LD_TILES && cc == 90 && lda != m) {
+    static const short H16Ld[][3] = {
+        {592, 640, 29}, {624, 640, 29}, {656, 672, 197}, {656, 704, 197}, {736, 768, 23}, {784, 832, 338},
+        {816, 832, 338}, {848, 896, 406}, {864, 896, 184}, {912, 960, 458}, {944, 960, 29}, {976, 1024, 406},
+        {992, 1024, 184}, {1008, 1024, 406}, {1104, 1120, 465}, {1104, 1152, 166}, {1120, 1152, 421}, {1136, 1152, 421},
+        {1168, 1184, 416}, {1168, 1216, 201}, {1200, 1216, 227}, {1232, 1280, 201}, {1248, 1280, 29}, {1264, 1280, 29},
+        {1328, 1344, 460}, {1392, 1408, 409},
+    };
+    static const short H8Ld[][3] = {
+        {592, 608, 423}, {592, 640, 29}, {624, 640, 29}, {656, 672, 201}, {656, 704, 165}, {720, 768, 406},
+        {848, 896, 406}, {864, 896, 240}, {912, 960, 151}, {944, 960, 458}, {976, 1024, 201}, {992, 1024, 201},
+        {1104, 1152, 460}, {1136, 1152, 209}, {1200, 1216, 201}, {1232, 1248, 195}, {1232, 1280, 201},
+        {1264, 1280, 195}, {1392, 1408, 409},
+    };
+    const auto findLd = [&](const auto& t) { for (const auto& e : t) if (e[0] == m && e[1] == lda) return (int)e[2]; return 0; };
+    if (const int t = e8 ? findLd(H8Ld) : findLd(H16Ld)) return t;
   }
   static const short H16[][2] = {
       {272, 235}, {288, 151}, {304, 243}, {320, 29}, {336, 251}, {384, 28}, {400, 266}, {416, 184}, {432, 184}, {448, 29},
