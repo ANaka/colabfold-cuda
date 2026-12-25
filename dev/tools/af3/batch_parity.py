@@ -20,14 +20,19 @@ import numpy as np
 def read_bin(d):
     raw = np.fromfile(f"{d}/model.bin", dtype="<u4")
     out = {}
-    for line in open(f"{d}/model.idx"):
-        p = line.split()
-        if p[0] == "m":
-            out[p[1]] = float(p[2])
-        else:
-            off, n = int(p[2]), int(p[3])
-            a = raw[off:off + n]
-            out[p[1]] = a.view(np.float32) if p[0] == "t" else a.view(np.int32)
+    with open(f"{d}/model.idx") as f:
+        for line in f:
+            p = line.split()
+            if not p:
+                continue
+            if p[0] == "m":
+                out[p[1]] = float(p[2])
+            else:
+                off, n = int(p[2]), int(p[3])
+                if off < 0 or n < 0 or off + n > len(raw):
+                    raise ValueError(f"{p[1]}: slice [{off}, {off + n}) exceeds model.bin length {len(raw)}")
+                a = raw[off:off + n]
+                out[p[1]] = a.view(np.float32) if p[0] == "t" else a.view(np.int32)
     return out
 
 
@@ -37,23 +42,33 @@ def main():
     rtol = float(next((x[14:] for x in a if x.startswith("--ref-pos-tol=")), "0"))
     pos = [x for x in a if not x.startswith("--")]
     N = read_bin(pos[0])
-    D = json.load(open(pos[1]))["inputs"]
+    with open(pos[1]) as f:
+        D = json.load(f)["inputs"]
     J = {k: np.asarray(v["data"], np.float64).reshape(v["shape"]) for k, v in D.items()}
     T = int(N["batch.tokens"])
     fails = []
     report = []
 
     def cmp(name, ours, theirs, tol=0.0, mask=None):
-        ours = np.asarray(ours, np.float64).reshape(theirs.shape) if ours.size == theirs.size else ours
+        ours = np.asarray(ours, np.float64)
+        theirs = np.asarray(theirs, np.float64)
+        if ours.size == theirs.size:
+            ours = ours.reshape(theirs.shape)
         if ours.shape != theirs.shape:
-            fails.append(f"{name}: shape {ours.shape} native, {theirs.shape} jax")
+            msg = f"{name}: shape {ours.shape} native, {theirs.shape} jax"
+            report.append(f"DIFF {msg}")
+            fails.append(msg)
             return
-        d = np.abs(ours - theirs)
+        nonfinite = (~np.isfinite(ours)) | (~np.isfinite(theirs))
+        with np.errstate(invalid="ignore"):
+            d = np.abs(ours - theirs)
+        bad = nonfinite | (d > tol)
         if mask is not None:
-            d = np.where(mask, d, 0)
-        bad = d > tol
+            bad = np.where(mask, bad, False)
+            d = np.where(mask, d, 0.0)
         n = int(bad.sum())
-        report.append(f"{'ok  ' if n == 0 else 'DIFF'} {name}: {n} of {bad.size} differ (max {d.max() if d.size else 0:.3g})")
+        max_d = float(d.max()) if d.size else 0.0
+        report.append(f"{'ok  ' if n == 0 else 'DIFF'} {name}: {n} of {bad.size} differ (max {max_d:.3g})")
         if n:
             fails.append(name)
             if show in (name, "all"):
@@ -64,41 +79,70 @@ def main():
     if int(J["aatype"].shape[0]) != T:
         print(f"token count: native {T}, jax {J['aatype'].shape[0]}")
         sys.exit(1)
-    for ours, theirs in [("aatype", "aatype"), ("asymId", "asym_id"), ("entityId", "entity_id"), ("symId", "sym_id"),
-                         ("residueIndex", "residue_index"), ("tokenIndex", "token_index"), ("seqMask", "seq_mask"),
+    for ours, theirs in [("aatype", "aatype"), ("features.asymId", "asym_id"), ("features.entityId", "entity_id"),
+                         ("features.symId", "sym_id"), ("features.residueIndex", "residue_index"),
+                         ("features.tokenIndex", "token_index"), ("seqMask", "seq_mask"),
                          ("isDna", "is_dna"), ("isRna", "is_rna"), ("isLigand", "is_ligand"),
                          ("deletionMean", "deletion_mean"), ("profile", "profile")]:
-        if f"batch.{ours}" in N and theirs in J:
-            cmp(theirs, N[f"batch.{ours}"], J[theirs])
+        if theirs not in J:
+            continue
+        key = f"batch.{ours}"
+        if key not in N:
+            report.append(f"MISS {theirs}: missing native {key}")
+            fails.append(f"{theirs}: missing native {key}")
+        else:
+            cmp(theirs, N[key], J[theirs])
     # per-atom, dense grid
-    live = (np.asarray(N["batch.refMask"]).reshape(T, 24) > 0) | (J["ref_mask"] > 0)
+    dense = int(N["batch.dense"])
+    if J["ref_mask"].shape != (T, dense):
+        print(f"dense grid shape: native {(T, dense)}, jax {J['ref_mask'].shape}")
+        sys.exit(1)
+    ref_mask_n = np.asarray(N["batch.refMask"], np.float64)
+    live = ((ref_mask_n.reshape(T, dense) > 0) | (J["ref_mask"] > 0)) if ref_mask_n.size == T * dense else (J["ref_mask"] > 0)
     for ours, theirs, w in [("refMask", "ref_mask", 1), ("refElement", "ref_element", 1), ("refCharge", "ref_charge", 1),
                             ("refAtomNameChars", "ref_atom_name_chars", 4), ("refSpaceUid", "ref_space_uid", 1),
                             ("predDenseAtomMask", "pred_dense_atom_mask", 1), ("refPos", "ref_pos", 3)]:
-        m = live if w == 1 else np.repeat(live[..., None], w, -1)
-        o = np.asarray(N[f"batch.{ours}"], np.float64).reshape(J[theirs].shape)
+        m = None if theirs in ("ref_mask", "pred_dense_atom_mask") else (live if w == 1 else np.repeat(live[..., None], w, -1))
         th = J[theirs]
-        if theirs == "ref_space_uid":
+        o = np.asarray(N[f"batch.{ours}"], np.float64)
+        if o.size == th.size:
+            o = o.reshape(th.shape)
+        if theirs == "ref_space_uid" and o.shape == th.shape:
             # a partition: same space <=> same label, labels arbitrary
             def canon(x):
                 lab, out = {}, np.zeros_like(x)
                 for i, v in np.ndenumerate(x):
                     if live[i]:
-                        out[i] = lab.setdefault(v, len(lab))
+                        out[i] = v if not np.isfinite(v) else lab.setdefault(v, len(lab))
                 return out
             o, th = canon(o), canon(th)
         cmp(theirs, o, th, tol=rtol if theirs == "ref_pos" else 0.0, mask=m)
     # ref_pos frame-free: every live intra-token pairwise distance
-    o = np.asarray(N["batch.refPos"], np.float64).reshape(T, 24, 3); th = J["ref_pos"]
-    worst = 0.0
-    for t in range(T):
-        m = live[t]
-        if m.sum() < 2:
-            continue
-        do = np.linalg.norm(o[t][m][:, None] - o[t][m][None], axis=-1)
-        dj = np.linalg.norm(th[t][m][:, None] - th[t][m][None], axis=-1)
-        worst = max(worst, float(np.abs(do - dj).max()))
-    report.append(f"     ref_pos intra-token distances: worst {worst:.3g} A apart (a rotation/translation is invisible here)")
+    o = np.asarray(N["batch.refPos"], np.float64)
+    th = J["ref_pos"]
+    if o.size == T * dense * 3 and th.shape == (T, dense, 3):
+        o = o.reshape(T, dense, 3)
+        worst = 0.0
+        nonfinite_dist = False
+        for t in range(T):
+            m = live[t]
+            if m.sum() < 2:
+                continue
+            do = np.linalg.norm(o[t][m][:, None] - o[t][m][None], axis=-1)
+            dj = np.linalg.norm(th[t][m][:, None] - th[t][m][None], axis=-1)
+            if not (np.isfinite(do).all() and np.isfinite(dj).all()):
+                nonfinite_dist = True
+                worst = float("nan")
+                continue
+            diff = float(np.abs(do - dj).max())
+            if not np.isfinite(diff):
+                nonfinite_dist = True
+                worst = float("nan")
+            elif not nonfinite_dist and diff > worst:
+                worst = diff
+        report.append(f"     ref_pos intra-token distances: worst {worst:.3g} A apart (a rotation/translation is invisible here)")
+        if nonfinite_dist:
+            fails.append("ref_pos_distances")
     # MSA
     packed = np.asarray(N["batch.msaPacked"]).reshape(-1, T)
     nm = {"msa": packed & 0xff, "del": (packed >> 8) & 0xff, "mask": (packed >> 16) & 1}
@@ -129,16 +173,17 @@ def main():
         bad = 0
         first = None
         qlive = [False] * k
+        qa = np.asarray(N["batch.tokenAtomsToQueries.mask"]).reshape(n_sub, 32)
+        qb = J["token_atoms_to_queries:gather_mask"].reshape(-1, 32)
         for s in range(k):
-            qa = np.asarray(N["batch.tokenAtomsToQueries.mask"]).reshape(n_sub, 32)
-            qb = J["token_atoms_to_queries:gather_mask"].reshape(-1, 32)
             qlive[s] = (s < n_sub and qa[s].any()) or (s < qb.shape[0] and qb[s].any())
         for s in range(k):
             if per == 128 and not qlive[s]:
                 continue    # keys of a subset with no live query are read by nothing
             a_i = o2[s] if s < n_sub else np.zeros(per); a_m = om2[s] if s < n_sub else np.zeros(per)
             b_i = j2[s] if s < j2.shape[0] else np.zeros(per); b_m = jm2[s] if s < j2.shape[0] else np.zeros(per)
-            diff = (a_m != b_m) | ((a_m > 0) & (a_i != b_i))
+            diff = ((~np.isfinite(a_m)) | (~np.isfinite(b_m)) | (a_m != b_m)
+                    | ((a_m > 0) & ((~np.isfinite(a_i)) | (~np.isfinite(b_i)) | (a_i != b_i))))
             if diff.any():
                 bad += int(diff.sum())
                 first = first or (s, int(np.argmax(diff)), a_i[np.argmax(diff)], a_m[np.argmax(diff)], b_i[np.argmax(diff)], b_m[np.argmax(diff)])
@@ -149,27 +194,60 @@ def main():
         # these index the FLAT query layout: compare masks, and indices where live (flat positions agree when the
         # queries layout does - checked above)
         oi, om, ji, jm = live_list(prefix_n, name_j)
-        diff = (om != jm) | ((om > 0) & (oi != ji))
+        if oi.shape != om.shape or ji.shape != jm.shape or om.shape != jm.shape:
+            msg = f"{name_j}: shape native {oi.shape}/{om.shape}, jax {ji.shape}/{jm.shape}"
+            report.append(f"DIFF {msg}")
+            fails.append(msg)
+            continue
+        diff = ((~np.isfinite(om)) | (~np.isfinite(jm)) | (om != jm)
+                | ((om > 0) & ((~np.isfinite(oi)) | (~np.isfinite(ji)) | (oi != ji))))
         report.append(f"{'ok  ' if not diff.any() else 'DIFF'} {name_j}: {int(diff.sum())} of {diff.size} differ")
         if diff.any():
             fails.append(name_j)
-            if show == name_j:
+            if show in (name_j, "all"):
                 for i in np.flatnonzero(diff)[:10]:
                     print(f"   {name_j}[{i}]: native {oi[i]}/{om[i]} jax {ji[i]}/{jm[i]}")
-    # templates (slot 0..3)
+    # templates
     if "template_aatype" in J:
-        slots = int(N.get("template.templates", 0))
-        ta = [N.get(f"template.{s}.aatype") for s in range(4)]
-        ours = np.stack([np.asarray(t) if t is not None else np.zeros(T) for t in ta]) if any(t is not None for t in ta) else None
-        if ours is not None:
-            # (the native port writes a slot's aatype per pass: template.<k>.aatype, repeat counts the identical ones)
-            rep = [int(N.get(f"template.{s}.repeat", 1)) for s in range(4)]
-            rows = []
-            for s in range(4):
-                if ta[s] is not None:
-                    rows += [np.asarray(ta[s])] * rep[s]
-            rows = rows[:4] + [np.zeros(T)] * (4 - len(rows))
-            cmp("template_aatype", np.stack(rows), J["template_aatype"])
+        j_tmpl = J["template_aatype"]
+        n_jax = int(j_tmpl.shape[0])
+        n_passes = int(N["template.passes"]) if "template.passes" in N else max(int(N.get("template.templates", 0)), n_jax)
+        rows = []
+        found = False
+        bad_tmpl = False
+        for s in range(n_passes):
+            t = N.get(f"template.{s}.aatype")
+            if t is None:
+                continue
+            found = True
+            arr = np.asarray(t, np.float64)
+            if arr.shape != (T,):
+                msg = f"template_aatype: slot {s} shape {arr.shape} native, expected {(T,)}"
+                report.append(f"DIFF {msg}")
+                fails.append(msg)
+                bad_tmpl = True
+                break
+            rep = int(N.get(f"template.{s}.repeat", 1))
+            if rep < 0:
+                msg = f"template_aatype: negative repeat {rep} at slot {s}"
+                report.append(f"DIFF {msg}")
+                fails.append(msg)
+                bad_tmpl = True
+                break
+            rows += [arr] * rep
+        if not bad_tmpl:
+            if not found:
+                if n_jax == 0:
+                    cmp("template_aatype", np.zeros((0, T)), j_tmpl)
+                else:
+                    report.append("MISS template_aatype: missing native template.*.aatype")
+                    fails.append("template_aatype: missing native template.*.aatype")
+            else:
+                slots = int(N.get("template.templates", len(rows)))
+                if len(rows) < slots:
+                    rows += [np.zeros(T)] * (slots - len(rows))
+                ours = np.stack(rows) if rows else np.zeros((0, T))
+                cmp("template_aatype", ours, j_tmpl)
     for r in report:
         print(r)
     print(f"{len(fails)} fields differ" if fails else "every compared field identical")
