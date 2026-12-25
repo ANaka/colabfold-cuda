@@ -15,8 +15,10 @@
 // entity have the same atoms in the same order (the dense layout, as RF3 assumes its atom arrays are); the automorphisms
 // are the example's perms (RDKit's symmetry classes - RF3's are networkx's graph automorphisms, the same here).
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <vector>
@@ -24,35 +26,56 @@
 
 namespace rf3sym {
 
-// a 3x3 SVD by Jacobi on C^T C (C = U S V^T); U from C V / S
-inline void svd3(const double C[3][3], double U[3][3], double S[3], double V[3][3]) {
-  double A[3][3];
-  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { A[i][j] = 0; for (int k = 0; k < 3; ++k) A[i][j] += C[k][i] * C[k][j]; }
-  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) V[i][j] = i == j;
-  for (int sweep = 0; sweep < 60; ++sweep) {
-    double off = 0; for (int i = 0; i < 3; ++i) for (int j = i + 1; j < 3; ++j) off += A[i][j] * A[i][j];
-    if (off < 1e-30) break;
-    for (int p = 0; p < 3; ++p) for (int q = p + 1; q < 3; ++q) {
-      if (std::fabs(A[p][q]) < 1e-300) continue;
-      const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
-      const double t = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1));
-      const double c = 1 / std::sqrt(t * t + 1), s = t * c;
-      for (int k = 0; k < 3; ++k) { const double akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
-      for (int k = 0; k < 3; ++k) { const double apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
-      for (int k = 0; k < 3; ++k) { const double vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; }
+// a 3x3 SVD by scale-normalized one-sided Jacobi on C (C = U S V^T)
+inline void svd3(const double input[3][3], double U[3][3], double S[3], double V[3][3]) {
+  double scale = 0;
+  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+    if (!std::isfinite(input[i][j])) {
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      for (int a = 0; a < 3; ++a) { S[a] = nan; for (int b = 0; b < 3; ++b) U[a][b] = V[a][b] = nan; }
+      return;
     }
+    scale = std::max(scale, std::fabs(input[i][j]));
   }
+  if (scale == 0.0) {
+    for (int i = 0; i < 3; ++i) { S[i] = 0; for (int j = 0; j < 3; ++j) U[i][j] = V[i][j] = i == j ? 1.0 : 0.0; }
+    return;
+  }
+  double W[3][3];
+  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { W[i][j] = input[i][j] / scale; V[i][j] = i == j ? 1.0 : 0.0; }
+  for (int sweep = 0; sweep < 60; ++sweep) {
+    bool rotated = false;
+    for (int p = 0; p < 3; ++p) for (int q = p + 1; q < 3; ++q) {
+      double a = 0, b = 0, g = 0;
+      for (int i = 0; i < 3; ++i) { a += W[i][p] * W[i][p]; b += W[i][q] * W[i][q]; g += W[i][p] * W[i][q]; }
+      if (g * g <= 1e-30 * a * b) continue;
+      rotated = true;
+      const double th = (b - a) / (2 * g);
+      const double t = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::hypot(th, 1.0));
+      const double c = 1 / std::hypot(t, 1.0), s = t * c;
+      for (int i = 0; i < 3; ++i) { const double wp = W[i][p], wq = W[i][q]; W[i][p] = c * wp - s * wq; W[i][q] = s * wp + c * wq; }
+      for (int i = 0; i < 3; ++i) { const double vp = V[i][p], vq = V[i][q]; V[i][p] = c * vp - s * vq; V[i][q] = s * vp + c * vq; }
+    }
+    if (!rotated) break;
+  }
+  double colNorm2[3] = {0, 0, 0};
+  for (int k = 0; k < 3; ++k) for (int i = 0; i < 3; ++i) colNorm2[k] += W[i][k] * W[i][k];
   int o[3] = {0, 1, 2};
-  for (int i = 0; i < 3; ++i) for (int j = i + 1; j < 3; ++j) if (A[o[j]][o[j]] > A[o[i]][o[i]]) std::swap(o[i], o[j]);
-  double Vs[3][3];
-  for (int k = 0; k < 3; ++k) { S[k] = std::sqrt(std::max(0.0, A[o[k]][o[k]])); for (int i = 0; i < 3; ++i) Vs[i][k] = V[i][o[k]]; }
-  for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) V[i][k] = Vs[i][k];
-  for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) U[i][k] = 0;
+  for (int i = 0; i < 3; ++i) for (int j = i + 1; j < 3; ++j) if (colNorm2[o[j]] > colNorm2[o[i]]) std::swap(o[i], o[j]);
+  double Ws[3][3], Vs[3][3];
+  for (int k = 0; k < 3; ++k) for (int i = 0; i < 3; ++i) { Ws[i][k] = W[i][o[k]]; Vs[i][k] = V[i][o[k]]; }
+  for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) { V[i][k] = Vs[i][k]; U[i][k] = 0; }
   for (int k = 0; k < 3; ++k) {
-    double u[3] = {0, 0, 0};
-    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) u[i] += C[i][j] * V[j][k];
+    double u[3] = {Ws[0][k], Ws[1][k], Ws[2][k]};
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int j = 0; j < k; ++j) {
+        double dot = 0; for (int i = 0; i < 3; ++i) dot += u[i] * U[i][j];
+        for (int i = 0; i < 3; ++i) u[i] -= dot * U[i][j];
+      }
+    }
     double nu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-    if (nu < 1e-12) {   // (a degenerate direction: complete an orthonormal basis from earlier columns)
+    if (nu < 1e-14) {   // (a degenerate direction: complete an orthonormal basis from earlier columns)
+      S[k] = 0;
       if (k == 0) {
         u[0] = 1; u[1] = 0; u[2] = 0; nu = 1;
       } else if (k == 1) {
@@ -67,6 +90,8 @@ inline void svd3(const double C[3][3], double U[3][3], double S[3], double V[3][
         u[2] = U[0][0] * U[1][1] - U[1][0] * U[0][1];
         nu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
       }
+    } else {
+      S[k] = nu * scale;
     }
     for (int i = 0; i < 3; ++i) U[i][k] = u[i] / nu;
   }
