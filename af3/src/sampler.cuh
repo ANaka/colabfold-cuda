@@ -1,6 +1,7 @@
 // AF3's EDM sampler around the denoiser, and the PDB the fold writes.
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
+#ifndef LF_SAMPLER_OPTIONS_ONLY
 #include <charconv>
 #include "matrixjson.cuh"
 #include "diffusion.cuh"
@@ -847,6 +848,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
 //   --schedule-split=<A>:<K>: the geometric schedule in two segments, K steps down to that level and the rest
 //                below - measured, NOT a default: steps above ~4 A place assemblies and steps below settle ligands,
 //                and every reallocation of the default's 25 cost one or the other (docs/AF3.md)
+#endif
 // The defaults are the exponential update on the geometric schedule with churn - every fold's, the page's too
 // (webgpu/af3/fold.js DIFFUSION_DEFAULTS): 200 Euler steps' ligand geometry at 25, level elsewhere (docs/AF3.md).
 // --update=euler --schedule=karras is AlphaFold 3's own sampler, for an oracle comparison.
@@ -897,6 +899,31 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   }
   return 0;
 }
+// Check per-job sampler options against the loaded model's dialect; prints to stderr and returns false on error
+// so a resident server (--serve) fails the job instead of terminating the process.
+inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
+  if (M.flag("trunk.dialect.chaiSampler")) {
+    if (opt.multistep || opt.splitAt > 0) {
+      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n");
+      return false;
+    }
+    return true;
+  }
+  const int tail = M.has("trunk.dialect.sampler.scheduleTail") ? (int)M.meta("trunk.dialect.sampler.scheduleTail") : 0;
+  if (opt.splitAt > 0) {
+    if (opt.splitAbove >= steps) {
+      fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps);
+      return false;
+    }
+    if (tail != 0) {
+      fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
+                      "endpoints\n", tail);
+      return false;
+    }
+  }
+  return true;
+}
+#ifndef LF_SAMPLER_OPTIONS_ONLY
 // The denoised estimate with the motif's atoms replaced (DiffusionOptions::motifFile): per sample, the target fitted
 // onto the estimate's own motif atoms (Kabsch, rigid.cuh) and written over them. A copy - `d` is the denoiser's.
 inline const float* inpaintMotif(const float* d, const DiffusionOptions& opt, size_t atoms) {
@@ -926,6 +953,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                  const std::function<void(const std::vector<float>&)>& onLevels = {},
                                  const DiffusionOptions& opt = {},
                                  DiffusionFold* dfOpt = nullptr) {
+  if (!validateDiffusionOptions(opt, steps)) return {};
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   // a model's own EDM constants where its dialect carries them (boltz2)
@@ -942,9 +970,6 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   std::vector<double> levels(steps + 1);
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
   if (M.flag("trunk.dialect.chaiSampler")) {
-    if (opt.multistep || opt.splitAt > 0) {
-      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
-    }
     auto inpainted = [&](const float* noisy, float tHat, const float* level) {
       const float* d = denoiseFn(noisy, tHat, level);
       return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
@@ -958,17 +983,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                               : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
   if (opt.splitAt > 0) {      // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); lfExit(1); }
     const double top = std::log(16 * sigmaMax), mid = std::log(opt.splitAt), bottom = std::log(16 * sigmaMin);
     for (int k = 0; k <= steps; ++k)
       levels[k] = std::exp(k <= opt.splitAbove ? top + (double)k / opt.splitAbove * (mid - top)
                                                : mid + (double)(k - opt.splitAbove) / (steps - opt.splitAbove) * (bottom - mid));
   }
   if (tail != 0) {
-    if (opt.splitAt > 0) {
-      fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
-                      "endpoints\n", tail); lfExit(1);
-    }
     // (its points on whichever schedule the fold runs - Karras, or the geometric default - then its own ending)
     const int points = tail == 1 ? steps : steps + 1;
     levels.assign(points + (tail == 1 || tail == 3 ? 1 : 0), 0.0);
@@ -1532,3 +1552,4 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   closeOut(f, stem + "_summary_confidences.json");
   writing.get();
 }
+#endif
