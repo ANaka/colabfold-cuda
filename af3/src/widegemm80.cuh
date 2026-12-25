@@ -5,7 +5,7 @@
 //   1. Pair transition widening (transUpGemm80K + lnRowsVecK):
 //      - C in {320, 448} (Mol-1): enabled on all non-Hopper sm_80+ cards (replaces 7-bit-BF16 glu80::up with
 //        exact 10-bit FP16 W1, 2-pass FP32 16B-vectorized LayerNorm, 4.00 MMAs/ldsm, and 16B uint4 SwiGLU stores).
-//      - C in {384, 512} (OpenDDE-v2, IntelliFold-2): enabled on <128 KB SMEM cards (sm_86/89/120, where baseline
+//      - C in {384, 512} (OpenDDE-v2, IntelliFold-2): 384 on sm_86, 512 on sm_86 and sm_120 (useTransition has the measurements; the baseline
 //        transitionUpK runs 1 CTA/SM or falls back to NC=16), leaving 164 KB sm_80 on transitionUpK<C,8,32,1>.
 //   2. Vectorized 16B LayerNorm (lnPlaneRectK) for padded planes (C=448 triInGemm) and RectMap blocks.
 //   3. Blocked one-operand triangle input (triInBlockedGemm80K) for C in {320, 384, 448, 512}:

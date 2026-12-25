@@ -1014,7 +1014,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #endif
 #include "triingemm.cuh"
 namespace widegemm80 {
-// Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C in {384, 512} on <128 KB SMEM cards).
+// Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C = 384 on RTX 30, 512 on RTX 30 and 50: useTransition).
 inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
                           bool neverWhole, size_t rowsMost) {
 #if LF_WIDEGEMM80

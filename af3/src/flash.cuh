@@ -2559,7 +2559,8 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 // (its geometry swept on Colab's RTX PRO 6000, --bench-grid at 1,000 / 2,000 tokens: 4 warps, one query tile, 3 rows
 // 2.04 / 14.65 ms; 2 warps two tiles 3 rows 2.24 / 14.20, 4 warps 2 rows 2.18 / 15.74, 8 warps 2.33 / 19.44, 6 rows
 // 7.62 / 67.6 - every geometry byte-identical. Kept)
-// flash8's block as two warps of two tiles: 1 on Ada, 2 on GeForce Blackwell, 3 both, 0 neither (the bytes are the same)
+// flash8's block as two warps of two tiles: 1 on Ada, 2 on GeForce Blackwell, 3 both, 0 neither (the bytes are the same).
+// With --approx on one GPU Ada runs flash8hSm12K instead, itself two warps of two tiles, and this is not asked (MAIZE)
 #ifndef LF_FLASH8_2X2
 #define LF_FLASH8_2X2 1
 #endif
