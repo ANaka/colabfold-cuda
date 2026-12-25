@@ -2181,7 +2181,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int NK, int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw,
     unsigned* __restrict__ pvOvf) {
-#if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int D = 32, BK = 64, T = WARPS * RR * 32, BQ = WARPS * MT * 16, NT = 8, C8 = 8, C16 = 4;
   constexpr int SB = BQ * BK * 2 + 2 * RR * BK * 32;
   static_assert(P_SHIFT_INT == 2 && 2 * SB == 49152 && (size_t)WARPS * RR * MT * 16 * 64 <= 2 * SB, "48 KB smem for 2 blk/SM");
@@ -2210,14 +2210,22 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   const uint8_t* Vt8H = Vt8 + (size_t)(h * 32) * NK;
 
   auto load = [&](int j0, uint8_t* S) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int i = tid; i < BQ * C8; i += T) {
       const int r = i / C8, c = i % C8, q = q0 + r;
       const bool ok = q < n && j0 + c * 8 < n;
       cpAsync16(S + r * BK * 2 + ((c ^ (r & 7)) << 4), ok ? biasH + (size_t)q * biasStride + j0 + c * 8 : biasH, ok);
     }
     uint8_t* Ks = S + BQ * BK * 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int i = tid; i < RR * BK * 2; i += T) {
       const int c = i & 1, r = (i >> 1) % BK, x = (i >> 1) / BK;
       const size_t rx = row0 + x < rows ? row0 + x : rows - 1;
@@ -2226,7 +2234,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
                 ok ? K8H + (rx * n + j0 + r) * (size_t)W + c * 16 : K8H, ok);
     }
     uint8_t* Vs = Ks + RR * BK * 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int i = tid; i < RR * 32 * C16; i += T) {
       const int c = i % C16, r = (i / C16) % 32, x = i / (C16 * 32);
       const size_t rx = row0 + x < rows ? row0 + x : rows - 1;
@@ -2526,7 +2538,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc) {
   if (!tc || spec >= 0 || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Attn() ||
-      (ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
+      (ccOf() != 89 && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
       (((uintptr_t)bias | (uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)K8 | (uintptr_t)Vt8) & 15))
     return false;
   constexpr int W12 = 2, MT12 = 2, RR12 = 4, BQ12 = 16 * MT12 * W12;
@@ -2539,7 +2551,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
     cudaFuncAttributes a{};
     ptx12 = cudaFuncGetAttributes(&a, flash8hSm12K<W12, MT12, RR12>) == cudaSuccess ? a.ptxVersion : 0;
   }
-  if (ptx12 < 120 || !fitsSmem(B12)) return false;
+  if ((ptx12 != 89 && ptx12 < 120) || !fitsSmem(B12)) return false;
   if (!attr12) {
     if (capturingNow()) return false;
     smemAttr((flash8hSm12K<W12, MT12, RR12>), B12);
