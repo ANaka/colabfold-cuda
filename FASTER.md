@@ -323,6 +323,15 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | 74996a50 | NEON, after FOLDJET's #267 and KITE's review | H100 (132 SMs) | The denoiser's zero-start GEMM in 320-row tiles, one full wave at 1,400 tokens and five samples. The same files. Diffusion -0.3 to -0.9%. `LF_D320_ZY=0`. |
 | 9f3dfc0c, f7bbfe5e | R (#282, #283); KITE's review | B200 | The pair track's attention, its input and the incoming triangle's input on tcgen05, in 16-bit and 8-bit. R's numbers for OpenBind-0 at 1,400 tokens: -19.5% in 16-bit, -1.0 to -1.7% in 8-bit. |
 | 317d1ccf | CZ (colabfold-cpp #207 to #209) | featurisers | A standardised SMILES stays as it is when standardised again (104 of 161 test molecules changed before, 6 now and none the second time); no signed overflow in atan2 and exp. The same files over 253 FoldBench inputs of four models. |
+| e30a58ec | POKO (#290); KITE's review | small GeForce Blackwell cards | Larger tiles for three products, mostly `--no-fp8`. POKO's RTX PRO 4000, whole folds: -3.4% at 200 tokens, -9.2% at 400, -3.3% at 1,400. `LF_F16_TILES=0`, `LF_TC_SM12_TILES=0`, `LF_LT8_DIFF_TILE=0`. |
+| 5cc12924 | rdk (#291), after POKO's #234 | Ada | V written transposed by the grid input kernel, as on Blackwell. rdk's RTX 4090: -1.2 to -1.3% at 1,000 and 1,400 tokens, the same files. `LF_GRID_VT16=0`. |
+| 83b8bd3c | rdk (#292), after AZML's #215 | Ada | That kernel's FP16 sums join `LF_HACC_SM89` (`--approx`): off until FoldBench has passed them there. |
+| d2f33905 | AZML (#136), ported | GeForce Blackwell | `--no-fp8`: the grid input projection in 256-row blocks. The same files. `LF_GRID_IN_WIDE=0`. |
+| 33bb7d78 | KAIQIANG (#289) | ESMFold2 | PAE and interface scores in one pass over the logits. |
+| 49b262ca, 6e55fcc7 | kierandidi (#193, #194) | all | A checkpoint's records are checked against its file, and a failed load leaves nothing behind; `--steps`, `--passes`, `--recycles` and `--inputs-window` refuse what is not a number. |
+| 7823c252, c897801e | CZ (#287, #288) | tools | Gates refuse an incomplete comparison; insertion codes kept in scoring. |
+| bbb241ce to 981e38c3 | AZML (#201 to #209) | training losses, tools | Bounds, NaN and empty-input guards; FoldBench scoring no longer reads stale files. |
+| af46d0f6 | CZ (colabfold-cpp #210 to #212, #214, #215, #218), CUBE (#216, #217); KITE's review | featurisers, output | Five samples' files written in 0.03 s instead of 0.17 (190 tokens) and 0.13 instead of 0.78 (a protein-DNA complex); alignments go to the features without being written out and read back (76 MB of them: Boltz-2 1.29 to 1.03 s). Boltz-2's affinity crop takes a modified residue's first atom, as Boltz does. Otherwise the same files over 1,500 featuriser runs of twelve models, AF2, BioEmu-2 and five real folds. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
