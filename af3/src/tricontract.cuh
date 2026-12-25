@@ -175,7 +175,7 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 //   H100, B200: no one tile, so the square planes whose first offer is 1% or more slower (the mean 7-10%, 816 on an H100 70%). The winner
 //   hardly depends on the channels (320, 384 and 448 timed on the H100 too), so the idle planes of liveunits.cuh change nothing.
 // Timed with cuBLASLt 12.8's 16 offers; a release that offers other tiles falls back to its own first.
-inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
+inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
   const int cc = ccOf();
   // ...but the denoiser's shapes (768 or 1,536 in, tokens x samples columns), on a small sm_120 card (an RTX PRO 4000, 70 SMs, the only
   // count timed): tile 18, 128 x 64, the same bytes. 768 -> 768 from 1,025 to 1,440 rows 17 to 24% less, 1,536 -> 768 1 to 7% from 704 and
@@ -199,6 +199,26 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
   if (sxm) {
     if (m == 2048) return 201;
     if (m == 4096) return e8 ? 29 : 24;
+  }
+  // ...and more than 128 channels, where the tables below are 3% or more behind the best offer: {m, row stride, tile for a bf16 product, for an
+  // e4m3 one; 0: the tables}. 256 channels, m 208 to 1,408 in 16s on rows of m and of m to 32 and 64, the median of four rounds in both
+  // orders, the winner ahead in all four. 1,008 on rows of 1,024 (ESMFold2 --fp8 at 1,000 tokens): 514 -> 442 us. The same bytes.
+  // --define=LF_TRI_W256_TILES=0: off
+#ifndef LF_TRI_W256_TILES
+#define LF_TRI_W256_TILES 1
+#endif
+  if (LF_TRI_W256_TILES && sxm && batch > 128) {
+    static const short W[][4] = {
+        {400, 448, 330, 0}, {464, 512, 0, 29}, {496, 512, 0, 23}, {656, 656, 197, 201}, {656, 704, 0, 201}, {672, 672, 197, 0}, {672, 704, 197, 0},
+        {720, 768, 406, 0}, {736, 768, 29, 151}, {752, 768, 0, 151}, {784, 832, 29, 0}, {800, 832, 29, 30}, {816, 832, 0, 235}, {848, 864, 201, 0},
+        {864, 864, 0, 240}, {864, 896, 0, 184}, {880, 896, 0, 165}, {896, 896, 29, 0}, {912, 928, 458, 151}, {928, 928, 458, 151}, {928, 960, 151, 151},
+        {944, 960, 458, 151}, {960, 960, 0, 29}, {976, 992, 0, 201}, {992, 992, 201, 201}, {1008, 1024, 0, 406}, {1024, 1024, 29, 0}, {1040, 1056, 0, 201},
+        {1040, 1088, 201, 201}, {1088, 1088, 184, 0}, {1104, 1120, 0, 166}, {1120, 1120, 0, 221}, {1120, 1152, 0, 30}, {1136, 1152, 406, 0}, {1152, 1152, 0, 184},
+        {1168, 1168, 416, 0}, {1168, 1184, 0, 201}, {1168, 1216, 0, 201}, {1184, 1184, 201, 201}, {1184, 1216, 201, 201}, {1200, 1216, 201, 0}, {1232, 1248, 0, 201},
+        {1248, 1248, 29, 0}, {1264, 1264, 0, 23}, {1264, 1280, 0, 29}, {1312, 1312, 0, 151}, {1312, 1344, 0, 151}, {1344, 1344, 197, 0}, {1360, 1376, 0, 409},
+        {1360, 1408, 201, 201},
+    };
+    for (const auto& e : W) if (e[0] == m && e[1] == lda) { if (const int t = e[e8 ? 3 : 2]) return t; break; }
   }
   // H100 (CUDA 12.8) (m, lda)-keyed FP8 tiles for widened planes (lda != m, C=128..448): stock H16/H8 were timed at lda == m
   // and lose 2..17% on widened strides (C263 / wide-C LF_TRI8_STRIDE / m=1200 ld=1216). Off: --define=LF_TRI_LD_TILES=0
@@ -310,7 +330,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
     cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    const int first = lt8Tile(m, n, k, lda, fp8Out);
+    const int first = lt8Tile(m, n, k, lda, fp8Out, batch);
     int pick = -1;
     for (int want : {first, first == 18 ? 20 : 0}) for (int i = 0; i < got && pick < 0; ++i) {
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
