@@ -5,11 +5,11 @@
 //
 // Geometry: BQ=128 (WARPS=4, MT=2), RR=2, BK=64 with 0-conflict XOR-swizzled bias (48 KB SMEM, 2 CTAs/SM = 16w/SM,
 // 128r/0 spills). Cuts L2 traffic 92.7% -> 58.3% and delivers -5.1% (~-325 ms @ L=1400) 0-ulp SHA-256 bit-exact!
-// Gated to n >= 512 so L=400 stays untouched.
+// Gated to n >= 768 (and even q64=(n+63)/64 below n=1536) to avoid BQ=128 odd half-tile padding overhead.
 //
 // Scope control:
 //   -DLF_FLASH8_L2_SM12=0 : compiled out (100% pure-SASS bit-exact to feba8afa)
-//   -DLF_FLASH8_L2_SM12=1 : active for n >= 512 on sm_120 / sm_121 (both gated & go12 ungated, SPEC on & off)
+//   -DLF_FLASH8_L2_SM12=1 : active on sm_120 / sm_121 for n >= 768 (even q64 below 1536; gated & go12 ungated, SPEC on & off)
 #pragma once
 #ifndef LF_FLASH8_L2_SM12
 #define LF_FLASH8_L2_SM12 1

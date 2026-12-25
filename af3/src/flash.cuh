@@ -2499,8 +2499,12 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                             half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                             bool useSpec, bool nogate, int sw) {
-  if ((ccOf() != 120 && ccOf() != 121) || n < 512 || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
+  if ((ccOf() != 120 && ccOf() != 121) || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
     return false;
+  // BQ=128 vs stock BQ=64 adds +1/q64 idle half-tile work when q64=(n+63)/64 is odd, exceeding the ~4-5% L2 gain
+  // below n=1536 (measured crossover: L=533 +16.4 ms, L=600 -3.3 ms, L=1400 -78.0 ms; 0-ulp bit-exact on both sides).
+  const int q64 = (n + 63) >> 6;
+  if (n < 768 || ((q64 & 1) && n < 1536)) return false;
   if ((stride & 7) != 0 || (NK & 63) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
   if (((rows + f8l2::RR - 1) / f8l2::RR) * (size_t)heads > 65535) return false;
