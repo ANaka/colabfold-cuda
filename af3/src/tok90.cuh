@@ -8179,7 +8179,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = (AP_MODE >= 2);
   constexpr bool C468 = (AP_MODE == 4);
-  constexpr bool ONE_FENCE = C468;
+  constexpr bool ONE_FENCE = C468 || (S192 && LAST_W == 64);
   static_assert(!APPROX || PV_HACC, "tok90_5s2qK APPROX requires PV_HACC");
 #if LF_FL90
   using L = Lay5s2q;
@@ -8781,7 +8781,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       }
       return;
     }
-    if constexpr (decltype(lastTag)::value == 0 && (!S192 || LAST_W < 64)) {
+    if constexpr (decltype(lastTag)::value == 0) {
       uint32_t S0[keys / 4], S1[keys / 4];
       barWait(kvFull + kSlot, kPh);
       if constexpr (BS) {
