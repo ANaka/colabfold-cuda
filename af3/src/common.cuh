@@ -3313,6 +3313,23 @@ inline LF_TLS bool F32_TF32 = false;
 #ifndef LF_F16_LT
 #define LF_F16_LT 1
 #endif
+inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m; }(); return s; }
+// A small card's tiles for an m x n product, the cheapest first: the waves of blocks each fills on its SMs, times a wave's cost against
+// tile 20's (128 x 128) - 23 and 24 (128 x 256, 256 x 128) 1.8, 18 (128 x 64) 0.64. On an RTX PRO 4000 (70 SMs) it names the fastest
+// offer, or one within 3% of it, at 768 and 3,072 out and 208 to 7,008 rows
+#ifndef LF_F16_TILES
+#define LF_F16_TILES 1       // 0: gemm16First's 24 or 20 alone, from 1,000 rows
+#endif
+inline void gemm16Order(int m, int n, int (&want)[4]) {
+  const auto cost = [&](int t) {
+    const int tm = t == 24 ? 256 : 128, tn = t == 23 ? 256 : t == 18 ? 64 : 128, sms = gemm16Sms();
+    const long long b = (long long)((m + tm - 1) / tm) * ((n + tn - 1) / tn);
+    return (b + sms - 1) / sms * (t == 20 ? 100 : t == 18 ? 64 : 180);
+  };
+  int o[4] = {20, 24, 23, 18};
+  std::stable_sort(o, o + 4, [&](int a, int b) { return cost(a) < cost(b); });
+  std::copy(o, o + 4, want);
+}
 inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, int lda, const half* B, int ldb, half* Cm, int ldc,
                      int first) {
   if (!LF_F16_LT || ccMajor() != 12) return false;
@@ -3336,7 +3353,9 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, i
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    for (int want : {first, 20, 24, 23})
+    int wants[4] = {first, 20, 24, 23};
+    if (!first) gemm16Order(m, n, wants);
+    for (int want : wants)
       for (int i = 0; i < got && !pl.ok; ++i) {
         int tile = 0, splitk = 0; size_t sz;
         cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
@@ -3363,7 +3382,6 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, i
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &zero, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
   return true;
 }
-inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m; }(); return s; }
 // the projections that take a tile of cuBLASLt's. A small card (an RTX PRO 4000): every wide one from 1,000 rows. On an RTX PRO 6000 cuBLAS
 // picks tile 23 or 24 by itself for most of those, and 20 is 2-12% behind it (OpenDDE's trunk +1.0%, its diffusion +4.0%): left are
 // 768 -> 3,072 and 4,608 to 4,000 rows (-8 to -20%) and 384 -> 1,536 at 1,000 to 1,400 (-4 to -25%); every shape of five models timed
@@ -3380,8 +3398,11 @@ inline bool gemm16Atom(size_t rows, int in, int out) {
 }
 inline bool gemm16LtLinear(size_t rows, int in, int out) {
   if (gemm16Atom(rows, in, out)) return true;
-  if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
   const bool big = gemm16Sms() >= 150;
+  // (one sample's rows, 200 to 999, a small card: 768 -> 3,072 takes 5 to 31% less, 384 -> 1,536 5 to 39%, 768 -> 768 7 to 25% from 400;
+  // 1,536 in keeps cuBLAS's pick, which splits k at some of these and so has other last digits)
+  if (LF_F16_TILES && !big && ccOf() == 120 && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
+  if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
   return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
 }
 // The tile linear() tries first: 24 (256 x 128) or 20 (128 x 128), by the waves each fills on this card. A wave of 24 takes about
@@ -3409,7 +3430,7 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
     if (!transposed && beta == 0.f && LF_F16_LT && ccMajor() == 12 && gemm16LtLinear(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
-                 gemm16Atom(rows, in, out) ? 23 : gemm16First(out, (int)rows))) return;
+                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && ccOf() == 120 ? 0 : gemm16First(out, (int)rows))) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,

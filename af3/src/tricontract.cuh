@@ -36,11 +36,25 @@ inline double oneChannelFrom() {
   }();
   return from;
 }
+// ...and a small Blackwell card (an RTX PRO 4000, sm_120, 70 SMs): square planes of 152 to 1,408 take a tile by np. Below np 696 cuBLAS's
+// batched pick there is mostly 32 x 32 and the batched offers hold nothing over 64 x 64, so the larger tiles come from one channel's. 128
+// channels, both arms, us a call, cuBLAS / this: np 200 105, 145 / 73, 74; 400 577, 822 / 338, 327; 600 2,301, 2,788 / 1,207, 1,078; 1,008
+// 4,575, 3,939 / 3,133, 3,037; 1,408 10,034, 9,983 / 7,689, 7,517. The table is that card's, not timed at another SM count. The bytes are
+// cuBLAS's own but where np % 64 is 40 or 56 below 576 (last digits of a few hundred values a plane, both as far from float64's).
+// --define=LF_TC_SM12_TILES=0: off
+#ifndef LF_TC_SM12_TILES
+#define LF_TC_SM12_TILES 1
+#endif
+inline int bf16Tile(int m, int n, int k) {
+  if (!LF_TC_SM12_TILES || m != n || n != k || m < 152 || m > 1408 || ccOf() != 120 || gemm16Sms() >= 150) return 0;
+  return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
+}
 inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const __nv_bfloat16* A, int lda, long long sA, const __nv_bfloat16* B, int ldb, long long sB,
                       __nv_bfloat16* Cm, int ldc, long long sC, int batch) {
   const float zero = 0.f;
-  if ((double)m * nn * k >= oneChannelFrom()) {
+  const int tile = bf16Tile(m, nn, k);
+  if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;
     static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int>, Plan> plans;
@@ -67,11 +81,19 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
       size_t ws = 0;     // no workspace: captured in a CUDA graph as it is
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
-      CB(cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, 8, res, &got));
+      cublasLtMatmulHeuristicResult_t res[32]; int got = 0, more = 0;
+      // (64 x 64: the batch's offers. An error is no offer)
+      if (tile && cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, tile ? 16 : 8, res + got, &more) != CUBLAS_STATUS_SUCCESS) more = 0;
+      got += more;
       for (int i = 0; i < got && !pl.ok; ++i) {
         cublasLtMatmulHeuristicResult_t chk;
-        if (res[i].state == CUBLAS_STATUS_SUCCESS &&
+        int t = 0, splitk = 1; size_t sz;
+        if (tile && res[i].state == CUBLAS_STATUS_SUCCESS) {
+          CB(cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &t, sizeof(t), &sz));
+          CB(cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz));
+        }
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && (!tile || (t == tile && splitk <= 1)) &&
             cublasLtMatmulAlgoCheck(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
             chk.workspaceSize == 0) { pl.algo = res[i].algo; pl.ok = true; }
       }
@@ -79,7 +101,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
       cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
       it = plans.emplace(key, pl).first;
     }
-    if (it->second.ok) {          // (no candidate valid over the batch: cuBLAS's own pick, below)
+    const bool aligned = (((uintptr_t)A | (uintptr_t)B | (uintptr_t)Cm) & 15) == 0;     // (every plan's need; cuBLAS's own pick takes any)
+    if (it->second.ok && aligned) {          // (no candidate valid over the batch: cuBLAS's own pick, below)
       const Plan& pl = it->second;
       CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &zero, Cm, pl.lc, Cm, pl.lc, &pl.algo, nullptr, 0, STREAM));
       return;
@@ -103,6 +126,14 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // Timed with cuBLASLt 12.8's 16 offers; a release that offers other tiles falls back to its own first.
 inline int lt8Tile(int m, int n, int k, int lda, bool e8) {
   const int cc = ccOf();
+  // ...but the denoiser's shapes (768 or 1,536 in, tokens x samples columns), on a small sm_120 card (an RTX PRO 4000, 70 SMs, the only
+  // count timed): tile 18, 128 x 64, the same bytes. 768 -> 768 from 1,025 to 1,440 rows 17 to 24% less, 1,536 -> 768 1 to 7% from 704 and
+  // 20 to 26% from 1,040, 768 -> 3,072 up to 5% at 736 to 1,024. 20 where 18 is not offered. --define=LF_LT8_DIFF_TILE=0: 20 everywhere
+#ifndef LF_LT8_DIFF_TILE
+#define LF_LT8_DIFF_TILE 1
+#endif
+  if (LF_LT8_DIFF_TILE && cc == 120 && !e8 && m != n && (k == 768 || k == 1536) && gemm16Sms() < 150 &&
+      ((m == 768 && n >= (k == 768 ? 1025 : 704) && n <= 1440) || (m == 3072 && n >= 736 && n <= 1024))) return 18;
   if (cc != 90 && cc != 100) return 20;
   if (m != n || n != k) return 0;
 #ifndef LF_TRI_SXM_TILES
@@ -228,9 +259,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
     cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    const int want = lt8Tile(m, n, k, lda, fp8Out);
+    const int first = lt8Tile(m, n, k, lda, fp8Out);
     int pick = -1;
-    for (int i = 0; i < got && pick < 0; ++i) {
+    for (int want : {first, first == 18 ? 20 : 0}) for (int i = 0; i < got && pick < 0; ++i) {
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
       if (want && res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= FP8LT_WS &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
