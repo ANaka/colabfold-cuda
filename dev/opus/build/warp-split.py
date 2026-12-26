@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -36,7 +37,30 @@ def split_args(args):
     return result
 
 
-def assign(stub, out, n, keep):
+def family_hints(path):
+    """Read a portable first-pass prediction, never declarations or objects."""
+    def unique(items):
+        obj = dict(items)
+        ensure(len(obj) == len(items), "Duplicate family hint field")
+        return obj
+
+    return validate_family(json.loads(pins["text"](path), object_pairs_hook=unique))
+
+
+def validate_family(seed):
+    ensure(isinstance(seed, dict) and set(seed) == {"positive", "family", "mixed"}, "Invalid family hints")
+    for key, values in seed.items():
+        pattern = r"(?:\w+::)*\w+" if key == "family" else r"_Z[A-Za-z_0-9]+"
+        ensure(isinstance(values, list) and all(isinstance(v, str) and re.fullmatch(pattern, v) for v in values),
+               "Invalid family hints for " + key)
+        ensure(len(values) == len(set(values)), "Duplicate family hints for " + key)
+    keep, side, mixed = (set(seed[k]) for k in ("positive", "family", "mixed"))
+    ensure(side or mixed, "Missing side hints")
+    ensure(keep.isdisjoint(mixed), "Conflicting ownership hints")
+    return keep, (side, mixed)
+
+
+def assign(stub, out, n, keep, families=None):
     """Fable's extern-template partition. Keep CUDA's by-value const attribute."""
     ready, recovered = pins["entries"](stub)
     if recovered:
@@ -65,7 +89,13 @@ def assign(stub, out, n, keep):
             for p, s in zip(args, original)
         ]
         decl = "extern template __global__ void " + m[1] + "(" + ", ".join(ps) + ");\n"
-        rows.append((decl, name, 0 if name in keep else 1 + zlib.crc32(name.encode()) % n))
+        pin = name in keep
+        if families is not None:
+            # New specializations go to main unless their entire family previously lived on the side.
+            # Keep exact side names for families that previously had mixed ownership.
+            side, mixed = families
+            pin |= name not in mixed and m[1].partition("<")[0] not in side
+        rows.append((decl, name, 0 if pin else 1 + zlib.crc32(name.encode()) % n))
     ensure(rows, "No template declarations")
     rows.sort(key=lambda t: t[0])
     for idx in range(n + 1):
@@ -280,11 +310,15 @@ def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra,
 
 def split_build(
     src, root, previous, n, overlap=False, *, jobs=None, nvcc_threads=0, split_compile=4,
-    discover=False, pin_hints=None,
+    discover=False, pin_hints=None, family_seed=None,
 ):
     ensure(not discover or previous is None, "Discovery is only for cold splits")
     ensure(pin_hints is None or (previous is None and not discover), "Pin hints need a separate cold split")
     hints = pins["names"](pin_hints) if pin_hints is not None else None
+    families = None
+    if family_seed is not None:
+        ensure(previous is None and not discover and hints is None, "Family hints need a separate cold split")
+        hints, families = family_hints(family_seed)
     workers = n + 3 if jobs is None else min(jobs, n + 3)
     ensure(workers >= 1, "Use at least one worker")
     ensure(nvcc_threads >= 0 and split_compile >= 0, "CUDA compiler thread counts cannot be negative")
@@ -400,11 +434,14 @@ def split_build(
     producer = {i: 1 for i in ids}
     for attempt in range(1, 4):
         if not ready:
-            assign(folder / "stub.c", folder, n, keep)
+            assign(folder / "stub.c", folder, n, keep, families if attempt == 1 else None)
             if hints is not None and attempt == 1:
-                # Main contains exactly the hints that remain assignable templates.
+                # Freeze actual main ownership for retries, dropping stale hints.
                 keep = pins["names"](folder / "part0.syms")
-                print("Using", len(keep), "of", len(hints), "pin hints", flush=True)
+                if families is None:
+                    print("Using", len(keep), "of", len(hints), "pin hints", flush=True)
+                else:
+                    print(len(keep & hints), "matching pins and", len(keep - hints), "family predictions", flush=True)
         (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
         pins["audit"](root, "front")
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -477,12 +514,15 @@ def main():
         "--pin-hints", type=Path, help="Cold builds only. Seed ownership with a text file of template names",
     )
     cold.add_argument(
+        "--family-hints", type=Path, help="Cold builds only. Predict main ownership from a prior split's family hints",
+    )
+    cold.add_argument(
         "--discover-pins", action="store_true",
         help="Cold builds only. Scan device images before compiling the objects for linking",
     )
     args = parser.parse_args()
-    if (args.discover_pins or args.pin_hints) and (args.previous or args.replay):
-        parser.error("--discover-pins or --pin-hints is only for cold splits")
+    if (args.discover_pins or args.pin_hints or args.family_hints) and (args.previous or args.replay):
+        parser.error("--discover-pins, --pin-hints and --family-hints are only for cold splits")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     if min(args.nvcc_threads, args.split_compile) < 0:
@@ -501,7 +541,7 @@ def main():
     split_build(
         args.src, root, prev, args.parts, args.overlap_front_end,
         jobs=args.jobs, nvcc_threads=args.nvcc_threads, split_compile=args.split_compile,
-        discover=args.discover_pins, pin_hints=args.pin_hints,
+        discover=args.discover_pins, pin_hints=args.pin_hints, family_seed=args.family_hints,
     )
 
 
