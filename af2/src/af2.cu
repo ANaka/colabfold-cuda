@@ -1043,8 +1043,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
-      float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
-      paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, paeF, tmF);
+      float* tmF = scratch<float>("tap.tm", pairs);          // (the kernels and scratch tapPass will use)
+      if (writeFrames || !LF_AF2_TAP_OPT) paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, scratch<float>("tap.pae", pairs), tmF);
+      else tmOnlyK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, tmF);
+      if (tapGpuRows) tmTapRowsK<<<L, 256, 0, STREAM>>>(tmF, Idev("asym_id"), scratch<double>("tap.tmRows", (size_t)L * 2), L);
     }
     warmStackWeights(t.extraZeros, multimer, monomerTemplates);
     release();
