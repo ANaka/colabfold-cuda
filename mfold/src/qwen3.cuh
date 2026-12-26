@@ -243,6 +243,50 @@ __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K
   out[(size_t)r * heads * D + (size_t)h * D + d] = acc / l;
 }
 
+// Four query heads share one KV head. A (64, 4) block loads each K and V row once, with two warps
+// per query head. Keep attnK's 64-key softmax tiles and its order of accumulation within a tile.
+__global__ void attnGqa4K(const float* __restrict__ qkv, const float* __restrict__ K, const float* __restrict__ V,
+                          float* __restrict__ out, const int* __restrict__ limit, const int* __restrict__ own,
+                          int heads, int qStride, int kStride, float scale) {
+  constexpr int D = 64, GROUP = 4;
+  int r = blockIdx.x, kh = blockIdx.y, g = threadIdx.y, d = threadIdx.x;
+  int h = kh * GROUP + g;
+  size_t col = (size_t)kh * D + d;
+  __shared__ float qs[GROUP][D], tile[D][D + 1], weights[GROUP][D], warpMax[GROUP][2];
+  qs[g][d] = qkv[(size_t)r * qStride + (size_t)h * D + d];
+  float acc = 0.f, m = -INFINITY, l = 0.f;
+  int lim = limit[r], mine = own ? own[r] : -1;
+  int tiles = (lim + D - 1) / D;
+  for (int t = 0; t < tiles + (mine >= 0); ++t) {
+    // The step's own key is a separate update even when the final prefix tile has room.
+    int k0 = t == tiles ? mine : t * D;
+    int n = t == tiles ? 1 : min(D, lim - k0);
+    for (int i = g; i < n; i += GROUP) tile[i][d] = K[(size_t)(k0 + i) * kStride + col];
+    __syncthreads();
+
+    float score = -INFINITY;
+    if (d < n) {
+      float dot = 0.f;
+      for (int i = 0; i < D; ++i) dot += qs[g][i] * tile[d][i];
+      score = dot * scale;
+    }
+    float mx = score;
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, o));
+    if ((d & 31) == 0) warpMax[g][d >> 5] = mx;
+    __syncthreads();      // both maxima ready, all four heads done reading K
+
+    float mNew = fmaxf(m, fmaxf(warpMax[g][0], warpMax[g][1]));
+    if (d < n) weights[g][d] = __expf(score - mNew);
+    for (int i = g; i < n; i += GROUP) tile[i][d] = V[(size_t)(k0 + i) * kStride + col];
+    __syncthreads();
+    float corr = __expf(m - mNew);
+    acc *= corr; l *= corr; m = mNew;
+    for (int i = 0; i < n; ++i) { l += weights[g][i]; acc += weights[g][i] * tile[i][d]; }
+    __syncthreads();      // V must survive until all heads have consumed it
+  }
+  out[((size_t)r * heads + h) * D + d] = acc / l;
+}
+
 // the key and value halves of one block's qkv, copied into the cache at [slot0 ...]
 __global__ void stashKvK(const float* __restrict__ qkv, float* __restrict__ K, float* __restrict__ V,
                          int rows, int heads, int kvHeads, int D, int slot0) {
@@ -302,11 +346,16 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
     float* Vl = V + (size_t)l * cacheRows * c.kvHeads * D;
     stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
                                                                        slot0);
-    dim3 ga(rows, c.heads);
-    constexpr int TILE = 64;
-    size_t shared = ((size_t)D + (size_t)TILE * (D + 1) + TILE) * sizeof(float);
-    attnK<TILE><<<ga, D, shared, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
-                                           c.kvHeads * D, scale);
+    if (D == 64 && c.heads == 4 * c.kvHeads) {
+      attnGqa4K<<<dim3(rows, c.kvHeads), dim3(64, 4), 0, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads,
+                                                                   qkvCols, c.kvHeads * D, scale);
+    } else {
+      dim3 ga(rows, c.heads);
+      constexpr int TILE = 64;
+      size_t shared = ((size_t)D + (size_t)TILE * (D + 1) + TILE) * sizeof(float);
+      attnK<TILE><<<ga, D, shared, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
+                                             c.kvHeads * D, scale);
+    }
     gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
     addK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(x, proj, (size_t)rows * C);
 
