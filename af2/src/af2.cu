@@ -367,6 +367,53 @@ __global__ void paeTmK(const float* logits, size_t pairs, float d0, float* pae, 
   }
   if (lane == 0) { pae[ij] = e / s; tm[ij] = t / s; }
 }
+#ifndef LF_AF2_TAP_OPT
+#define LF_AF2_TAP_OPT 1           // (build.sh af2 --define=LF_AF2_TAP_OPT=0: full paeTmK + host O(L^2) tap TM)
+#endif
+// TM-only variant of paeTmK for tapPass when --frames is off (WARP #8071580364): skips the PAE expectation
+// sum, shuffle, division and 4*L^2 paeF write. Bit-identical tm[ij] to paeTmK.
+__global__ void tmOnlyK(const float* __restrict__ logits, size_t pairs, float d0, float* __restrict__ tm) {
+  size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  int lane = threadIdx.x & 31;
+  if (ij >= pairs) return;
+  const float* l = logits + ij * 64;
+  const float step = 31.f / 62;
+  float l0 = l[lane], l1 = l[lane + 32], mx = fmaxf(l0, l1);
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  float s = 0, t = 0;
+  for (int k = 0; k < 2; ++k) {
+    int b = lane + k * 32;
+    float c = b < 63 ? b * step + step / 2 : 62 * step + step / 2 + step;
+    float p = expf((k ? l1 : l0) - mx);
+    s += p; t += p / (1 + (c / d0) * (c / d0));
+  }
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(~0u, s, o);
+    t += __shfl_xor_sync(~0u, t, o);
+  }
+  if (lane == 0) tm[ij] = t / s;
+}
+// Per-row FP64 sums of tapPass's float tm[L, L] (KITE #8071595798): outputs [L, 2] = (all-column sum, inter-chain sum),
+// cutting D2H transfer and pinned reservation from 4*L^2 to 16*L bytes. For L <= 8192 and finite TM terms in [2^-16, 2),
+// every binary32 value is an exact multiple of 2^-39 and every partial sum < 2^14, so the FP64 tree sum is bit-exact.
+__global__ void tmTapRowsK(const float* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L) {
+  const int i = blockIdx.x;
+  const int ai = asym[i];
+  __shared__ double s[2][256];
+  double sum = 0, isum = 0;
+  for (int j = threadIdx.x; j < L; j += blockDim.x) {
+    double v = (double)tm[(size_t)i * L + j];
+    sum += v;
+    if (ai != asym[j]) isum += v;
+  }
+  s[0][threadIdx.x] = sum; s[1][threadIdx.x] = isum;
+  __syncthreads();
+  for (int o = blockDim.x / 2; o; o >>= 1) {
+    if (threadIdx.x < o) { s[0][threadIdx.x] += s[0][threadIdx.x + o]; s[1][threadIdx.x] += s[1][threadIdx.x + o]; }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) { rows[2 * i] = s[0][0]; rows[2 * i + 1] = s[1][0]; }
+}
 // P(distance < 8 A) from the symmetrised distogram logits: bins 0..18 (breaks 2.3125 + 0.3125 b)
 __global__ void contact8K(const float* logits, size_t pairs, float* out) {
   size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -590,8 +637,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // far the structure moved - caPairChange, the early stop's measure), and with --frames its files are written
   const bool tapPasses = !warm, writeFrames = !FRAMES_DIR.empty();
   const bool tapContacts = writeFrames && M.has("w/distogram_head/half_logits/weights");
+  const bool tapGpuRows = LF_AF2_TAP_OPT && L <= 8192;
   const float* mask37 = M.f("c/atom37_mask");
   std::vector<float> passMask = warm ? std::vector<float>() : std::vector<float>(M.f("seq_mask"), M.f("seq_mask") + L);
+  std::vector<int> hInterCount;
   auto lastPassPos = std::make_shared<std::vector<float>>();
   if (tapPasses) {
     hAatype.resize(L); hRi.resize(L); hAsym.resize(L);
@@ -599,8 +648,16 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     CK(cudaMemcpy(hRi.data(), Idev("residue_index"), L * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hAsym.data(), Idev("asym_id"), L * 4, cudaMemcpyDeviceToHost));
     hFirstAsym = *std::min_element(hAsym.begin(), hAsym.end());
-    TAP().reserve(passes, (size_t)L * 37 * 3 * 4 + (size_t)L * 50 * 4 + pairs * 4 + (writeFrames ? pairs * 2 : 0) + 4 * 256);
-    scratch<float>("tap.pae", pairs); scratch<float>("tap.tm", pairs);
+    if (tapGpuRows) {
+      ptm::Layout tl = ptm::layout(hAsym.data(), nullptr, L);
+      hInterCount.resize(L);
+      for (int i = 0; i < L; ++i) hInterCount[i] = L - tl.count[tl.of[i]];
+    }
+    const size_t tmTapBytes = tapGpuRows ? (size_t)L * 2 * 8 : pairs * 4;
+    TAP().reserve(passes, (size_t)L * 37 * 3 * 4 + (size_t)L * 50 * 4 + tmTapBytes + (writeFrames ? pairs * 2 : 0) + 4 * 256);
+    if (writeFrames || !LF_AF2_TAP_OPT) scratch<float>("tap.pae", pairs);
+    scratch<float>("tap.tm", pairs);
+    if (tapGpuRows) scratch<double>("tap.tmRows", (size_t)L * 2);
     for (int p = 0; p < passes; ++p) {
       std::string fp = "f" + std::to_string(p) + "/";
       M.f(fp + "msa_mask"); M.f(fp + "extra_msa_mask");
@@ -808,13 +865,24 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto tapPass = [&](int pass) {
     if (!tapPasses) return;
     float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
-    float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
+    float* paeF = (writeFrames || !LF_AF2_TAP_OPT) ? scratch<float>("tap.pae", pairs) : nullptr;
+    float* tmF = scratch<float>("tap.tm", pairs);
     if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* lg, size_t r0, size_t r) {
-      paeTmK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, paeF + r0, tmF + r0);
+      if (paeF) paeTmK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, paeF + r0, tmF + r0);
+      else tmOnlyK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, tmF + r0);
     });
-    else paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, paeF, tmF);
-    std::vector<std::pair<const void*, size_t>> parts = {{so.pos37, (size_t)L * 37 * 3 * 4}, {plddtLogits, (size_t)L * 50 * 4},
-                                                         {tmF, pairs * 4}};
+    else {
+      if (paeF) paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, paeF, tmF);
+      else tmOnlyK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, tmF);
+    }
+    std::vector<std::pair<const void*, size_t>> parts = {{so.pos37, (size_t)L * 37 * 3 * 4}, {plddtLogits, (size_t)L * 50 * 4}};
+    if (tapGpuRows) {
+      double* tmRowsD = scratch<double>("tap.tmRows", (size_t)L * 2);
+      tmTapRowsK<<<L, 256, 0, STREAM>>>(tmF, Idev("asym_id"), tmRowsD, L);
+      parts.push_back({tmRowsD, (size_t)L * 2 * 8});
+    } else {
+      parts.push_back({tmF, pairs * 4});
+    }
     if (writeFrames) {
       unsigned char* pae8 = scratch<unsigned char>("tap.pae8", pairs);
       quantiseK<<<blocks(pairs), 256, 0, STREAM>>>(paeF, pae8, pairs, 0.125f);
@@ -839,7 +907,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     std::string base = FRAMES_DIR + "/", id = tag;
     TAP().offer(parts, [&, base, id, mask37, pass](const char* host, const std::vector<size_t>& at) {
       const float* pos = (const float*)(host + at[0]); const float* pl = (const float*)(host + at[1]);
-      const float* tm = (const float*)(host + at[2]);
       std::vector<float> plddt(L);
       for (int i = 0; i < L; ++i) {
         const float* l = pl + i * 50; float mx = -INFINITY; for (int b = 0; b < 50; ++b) mx = std::max(mx, l[b]);
@@ -849,6 +916,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       double mean = 0; for (float v : plddt) mean += v / L;
       auto tmScore = [&](bool interface) {
         double best = 0;
+        if (tapGpuRows) {
+          const double* rows = (const double*)(host + at[2]);
+          for (int i = 0; i < L; ++i) {
+            double n = interface ? (double)hInterCount[i] : (double)L;
+            if (n > 0) best = std::max(best, rows[2 * i + (interface ? 1 : 0)] / (n + 1e-8));
+          }
+          return best;
+        }
+        const float* tm = (const float*)(host + at[2]);
         for (int i = 0; i < L; ++i) {
           double sum = 0, n = 0;
           for (int j = 0; j < L; ++j) { if (interface && hAsym[i] == hAsym[j]) continue; sum += tm[(size_t)i * L + j]; n += 1; }
