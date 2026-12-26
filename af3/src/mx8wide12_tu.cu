@@ -128,12 +128,12 @@ packW1_1PK(const half* __restrict__ W1, uint8_t* __restrict__ W1_8, uint4* __res
 #pragma unroll 1
         for (int i = 0; i < 32; ++i)
           am = fmaxf(am, fabsf(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol])));
-        const uint32_t code = ue8m0Of(am);
-        const float inv = ue8m0Inv(code);
+        const uint32_t code = nf ? 0xffu : ue8m0Of(am);   // (a weight that is not finite stays NaN in the kept copy, so every use of it raises the flag)
+        const float inv = nf ? 0.f : ue8m0Inv(code);
 #pragma unroll 1
         for (int i = 0; i < 32; ++i)
           W1_8[(size_t)w1Row * C + k0 + i] =
-              (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
+              nf ? (uint8_t)0x7f : (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
         s16 |= code << (8 * kk);
       }
       if (sub) out32 |= (s16 << 16);
@@ -183,12 +183,12 @@ packW2_1PK(const half* __restrict__ W2, uint8_t* __restrict__ W2_8, uint32_t* __
 #pragma unroll 1
       for (int i = 0; i < 32; ++i)
         am = fmaxf(am, fabsf(__half2float(W2[(size_t)(k0 + i) * C + col])));
-      const uint32_t code = ue8m0Of(am);
-      const float inv = ue8m0Inv(code);
+      const uint32_t code = nf ? 0xffu : ue8m0Of(am);   // (a weight that is not finite stays NaN in the kept copy, so every use of it raises the flag)
+      const float inv = nf ? 0.f : ue8m0Inv(code);
 #pragma unroll 1
       for (int i = 0; i < 32; ++i)
         W2_8[(size_t)col * I + k0 + i] =
-            (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + col]) * inv, __NV_SATFINITE, __NV_E4M3);
+            nf ? (uint8_t)0x7f : (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + col]) * inv, __NV_SATFINITE, __NV_E4M3);
       s16 |= code << (8 * kk);
     }
     if (pair) packed |= (s16 << 16);
@@ -678,12 +678,12 @@ packW1_2PK(const half* __restrict__ W1, uint8_t* __restrict__ w8, uint16_t* __re
 #pragma unroll 1
     for (int i = 0; i < 32; ++i)
       am = fmaxf(am, fabsf(__half2float(W1[(size_t)(k0 + i) * outN + srcCol])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+    const uint32_t code = nf ? 0xffu : ue8m0Of(am);   // (a weight that is not finite stays NaN in the kept copy, so every use of it raises the flag)
+    const float inv = nf ? 0.f : ue8m0Inv(code);
 #pragma unroll 1
     for (int i = 0; i < 32; ++i)
       w8[(size_t)n * C + k0 + i] =
-          (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * outN + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
+          nf ? (uint8_t)0x7f : (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * outN + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
     word |= (uint16_t)(code << (8 * kk));
   }
   sfW[(size_t)kb * Np + n] = word;
@@ -713,12 +713,12 @@ packW2_2PK(const half* __restrict__ W2, uint8_t* __restrict__ w8, uint16_t* __re
 #pragma unroll 1
     for (int i = 0; i < 32; ++i)
       am = fmaxf(am, fabsf(__half2float(W2[(size_t)(k0 + i) * C + n])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+    const uint32_t code = nf ? 0xffu : ue8m0Of(am);   // (a weight that is not finite stays NaN in the kept copy, so every use of it raises the flag)
+    const float inv = nf ? 0.f : ue8m0Inv(code);
 #pragma unroll 1
     for (int i = 0; i < 32; ++i)
       w8[(size_t)n * I + k0 + i] =
-          (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + n]) * inv, __NV_SATFINITE, __NV_E4M3);
+          nf ? (uint8_t)0x7f : (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + n]) * inv, __NV_SATFINITE, __NV_E4M3);
     word |= (uint16_t)(code << (8 * kk));
   }
   sfW[(size_t)kb * Np + n] = word;
