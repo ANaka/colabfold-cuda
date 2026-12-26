@@ -4330,7 +4330,8 @@ class ObjectBank:
             return call(cmd, report), False
         code = src.read_bytes()
         # Direct source and pinned system headers only. Paths and time macros can change between runs.
-        if re.search(
+        # Even an empty NVCC_CCBIN can change whether nvcc accepts this compile.
+        if "NVCC_CCBIN" in os.environ or re.search(
             rb"\b(?:__DATE__|__TIME__|__TIMESTAMP__|__FILE__|__BASE_FILE__|__has_include)\b|(?m:^\s*#\s*include\s*[^<\s])",
             code,
         ):
@@ -4360,7 +4361,7 @@ class ObjectBank:
             result = sp.run(probe, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
             return result.returncode == 0 and included() == sorted(deps)
 
-        key = digest(encode(["warp-object-1", tc.identity, digest(code), src.name, extras]))
+        key = digest(encode(["warp-object-2", tc.identity, digest(code), src.name, extras]))
         p = self.root / ("qb-" + key)
         meta = p.with_suffix(".json")
         obj = p.with_suffix(".o")

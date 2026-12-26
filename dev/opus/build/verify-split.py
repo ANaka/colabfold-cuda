@@ -145,29 +145,42 @@ def check_header_order(tmp):
     src.write_text('#include <tile_value.h>\nextern "C" __global__ void tile(int *p) { *p = value; }\n')
     early, late = a / "tile_value.h", b / "tile_value.h"
 
-    def check(hit):
+    def check(hit, extra=()):
         bank = q["ObjectBank"](tmp / "objects")
         try:
-            _, used = bank.compile(tc, src, tmp / "sample.o", tmp / "sample.log", ("-Xptxas=-v",))
+            _, used = bank.compile(tc, src, tmp / "sample.o", tmp / "sample.log", ("-Xptxas=-v", *extra))
         finally:
             bank.close()
+        if "NVCC_CCBIN" in os.environ and not bank.uncached:
+            raise RuntimeError("Compiler override did not bypass the object cache")
         if used != hit:
             raise RuntimeError(f"Expected cache hit={hit} with first header present={early.exists()}")
 
     with patch.dict(os.environ, CPATH=os.pathsep.join((str(a), str(b)))):
         tc = q["Toolchain"].detect()
+        reusable = "NVCC_CCBIN" not in os.environ
         late.write_text("constexpr int value = 1;\n")
+        if reusable:
+            # An override must neither seed the default cache nor reuse a warm entry.
+            with patch.dict(os.environ, NVCC_CCBIN=tc.gxx):
+                check(False)
         check(False)
-        check(True)
+        check(reusable)
+        if reusable:
+            with patch.dict(os.environ, NVCC_CCBIN=tc.gxx):
+                check(False)
+            # Explicit selection lets nvcc compile even with an empty environment override.
+            with patch.dict(os.environ, NVCC_CCBIN=""):
+                check(False, ("-ccbin", tc.gxx))
         late.write_text("constexpr int value = 2;\n")
         check(False)
-        check(True)
+        check(reusable)
         early.write_text("constexpr int value = 3;\n")
         check(False)
-        check(True)
+        check(reusable)
         early.unlink()
         check(False)
-        check(True)
+        check(reusable)
 
 
 def check_scan(folder):

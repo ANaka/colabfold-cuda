@@ -137,6 +137,11 @@ confirm your input actually uses the rebuilt kernels. Add `--gold` to both build
 is available. A successful link checks the build only. Compare outputs and warm timings separately.
 
 Use a private object cache with a fixed toolchain and system headers.
+When `NVCC_CCBIN` is exported, even empty, ObjectBank neither reuses nor saves
+compiled objects. `--object-cache` still checks and locks its private directory.
+Unset the variable to use the default compiler and cache. Earlier cache entries
+are ignored and still count against the size limit. The separate `--init`
+workflow needs a fresh directory after a host compiler change.
 When `CPATH`, `CPLUS_INCLUDE_PATH` or `C_INCLUDE_PATH` is set, cache hits also
 run `nvcc -M` to check for headers newly present earlier in the search path.
 This costs a preprocessing pass. Per-unit compile times exclude cache lookups.
