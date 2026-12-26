@@ -234,7 +234,7 @@ template <int C, int BM, int WM_W, int NST, int MINB>
 __global__ void __launch_bounds__(WM_W * 2 * 32, MINB)
 mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ CUtensorMap tmW2,
               const uint4* __restrict__ sfW1, const uint32_t* __restrict__ sfW2,
-              const P16* __restrict__ x, P16* __restrict__ dst,
+              const P16* x, P16* dst,
               const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
               size_t rows, int I, unsigned* __restrict__ ovf) {
 #if MX8W12_DEV
@@ -1289,22 +1289,24 @@ bool launch2P(const float* x, float* dst, const float* lnScale, const float* lnO
   const int gridNUp = I / 64;
   const int gridNDn = (C + 127) / 128;
 
-  // Reuse X8/G8 TMA maps across all full-size chunks; re-encode only on the tail chunk (if any).
-  CUtensorMap tmXFull{}, tmGFull{};
-  int fullR = 0;
+  // Pre-encode both full-chunk and tail-chunk TMA maps before launching any chunk so an encode failure
+  // cannot leave dst partially updated before returning false.
+  const size_t fullR = std::min(rows, chunkRows);
+  const size_t tailR = rows % chunkRows;
+  CUtensorMap tmXFull{}, tmGFull{}, tmXTail{}, tmGTail{};
+  if (!encode2D_sw64(&tmXFull, X8, C, (int)fullR, 64u, 128u) ||
+      !encode2D_sw64(&tmGFull, G8, I, (int)fullR, 64u, 128u))
+    return false;
+  if (tailR > 0 && tailR != fullR) {
+    if (!encode2D_sw64(&tmXTail, X8, C, (int)tailR, 64u, 128u) ||
+        !encode2D_sw64(&tmGTail, G8, I, (int)tailR, 64u, 128u))
+      return false;
+  }
   for (size_t r0 = 0; r0 < rows; r0 += chunkRows) {
     const int r = (int)std::min(chunkRows, rows - r0);
     const int rp = (r + 127) & ~127;
-    CUtensorMap tmX, tmG;
-    if (r == fullR) {
-      tmX = tmXFull;
-      tmG = tmGFull;
-    } else {
-      if (!encode2D_sw64(&tmX, X8, C, r, 64u, 128u) ||
-          !encode2D_sw64(&tmG, G8, I, r, 64u, 128u))
-        return false;
-      if (fullR == 0) { fullR = r; tmXFull = tmX; tmGFull = tmG; }
-    }
+    const CUtensorMap& tmX = ((size_t)r == fullR) ? tmXFull : tmXTail;
+    const CUtensorMap& tmG = ((size_t)r == fullR) ? tmGFull : tmGTail;
     const P16* xr = xBase + r0 * (size_t)C;
     P16* dr = dBase + r0 * (size_t)C;
     const unsigned lnGrid = (unsigned)((rp + 7) / 8);
