@@ -93,6 +93,18 @@ pass, but can also overweight main or change placement. Prefer ordinary pin
 hints for the same revision. Verify the resulting images before timing.
 Run `python3 -B "$tools/check-family.py"` for the CPU-only tests with GNU binutils.
 
+If you plan a focused relink, check the selection with `warp-quick.py --relink`
+and `--list` before preparing a replacement. Moving a template to main can
+remove the unresolved reference that makes it selectable. If you need that
+selection, start with ordinary pin hints or a fresh split instead.
+
+In [two cold builds of C289 from C288 hints](https://github.com/sokrypton/colabfold-agents/issues/5#issuecomment-8102801494),
+family hints avoided recompiling all five parts. In the reverse-order pair the
+build took 708 s versus 1,337 s with pin hints. The final device images matched.
+On a different transition, C287 to C288, replay predicted 62 extra names in
+main relative to the archived split, including all 58 `fp8ZeroYTileK` choices.
+That last comparison models placement only.
+
 For a first build where most side parts will need to move templates to main,
 try `--discover-pins`. It compiles temporary device images for the side parts
 with `nvcc --cubin` to find initial pins without compiling disposable host code.
