@@ -167,6 +167,8 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         double e = 0, de = 0;
         for (double c : {0.5, 1.0, 2.0, 4.0}) { const double s = 1 / (1 + std::exp(-(c - del))); e += s / 4; de -= s * (1 - s) / 4; }
         num += e; cnt += 1;
+        // Count the pair, but take the zero subgradient of the shifted norm or absolute error at zero.
+        if (t_.dp == 0 || t_.dp == dg) continue;
         t_.g = de * (t_.dp > dg ? 1 : -1);    // d e / d dp
         terms.push_back(t_);
       }
