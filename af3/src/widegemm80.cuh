@@ -18,6 +18,19 @@
 #ifndef LF_WIDEGEMM80
 #define LF_WIDEGEMM80 1
 #endif
+// GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 down-projection for wide pair transition
+// (all C in {320, 448, 512} with (I & 63) == 0, --approx only; --define=LF_TRANSDOWN_H16_SM12=0 restores base).
+#ifndef LF_TRANSDOWN_H16_SM12
+#define LF_TRANSDOWN_H16_SM12 0      // (off until FoldBench has scored the models it changes)
+#endif
+// GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 QKV/gate input projection for wide gridAttention
+// with inline register Inf/NaN guard (0 extra DRAM reads, --approx only; --define=LF_GRIDIN_H16_SM12=0 restores base).
+#ifndef LF_GRIDIN_H16_SM12
+#define LF_GRIDIN_H16_SM12 0      // (off until FoldBench has scored the models it changes)
+#endif
+#if LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12) && defined(LF_AF3_MAIN_TU)
+namespace f8a { inline unsigned* pvHaccAcquire(); }
+#endif
 
 namespace widegemm80 {
 
@@ -227,6 +240,7 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
   const int c0 = t * 64 + wn * 32;
   const int c8 = (lane & 3) * 8;
   const int rL = lane >> 2;  // 0..7
+  [[maybe_unused]] uint32_t ovf = 0u;
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
 #pragma unroll
@@ -254,8 +268,16 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
         *reinterpret_cast<__nv_bfloat162*>(Os + g * LDO + col)       = __floats2bfloat162_rn(v0, v1);
         *reinterpret_cast<__nv_bfloat162*>(Os + (g + 8) * LDO + col) = __floats2bfloat162_rn(v2, v3);
       } else {
-        *reinterpret_cast<half2*>(Os + g * LDO + col)       = __floats2half2_rn(v0, v1);
-        *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = __floats2half2_rn(v2, v3);
+        const half2 h0 = __floats2half2_rn(v0, v1);
+        const half2 h1 = __floats2half2_rn(v2, v3);
+        if constexpr (LF_WIDEGEMM80 && LF_TRANSDOWN_H16_SM12 && !LF_PAIR_FP16) {
+          const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&h0);
+          const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&h1);
+          ovf |= ((u0 & 0x7C00u) == 0x7C00u) | ((u0 & 0x7C000000u) == 0x7C000000u) |
+                 ((u1 & 0x7C00u) == 0x7C00u) | ((u1 & 0x7C000000u) == 0x7C000000u);
+        }
+        *reinterpret_cast<half2*>(Os + g * LDO + col)       = h0;
+        *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = h1;
       }
     }
     __syncwarp();
@@ -266,7 +288,218 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
       *reinterpret_cast<uint4*>(out + (r0 + 8) * (size_t)I + c0 + c8) = *reinterpret_cast<const uint4*>(Os + (rL + 8) * LDO + c8);
     if (mi < 3) __syncwarp();
   }
+  if constexpr (LF_WIDEGEMM80 && LF_TRANSDOWN_H16_SM12 && !LF_PAIR_FP16 && std::is_same_v<OT, half>) {
+    if (__any_sync(0xFFFFFFFFu, ovf != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+  } else {
+    (void)pvOvf;
+  }
 }
+
+#if LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12) && defined(LF_AF3_MAIN_TU)
+// Pack exact FP16 row-major W [K, N] into [nT][K][128] tiles (zero-padded past N) for 2x-rate H16 GEMMs.
+__global__ void __launch_bounds__(256)
+packRowMajorH16K(const half* __restrict__ W, int K, int N, half* __restrict__ out) {
+  const int nT = (N + 127) >> 7;
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (size_t)nT * (size_t)K * 128) return;
+  const int cl = (int)(e & 127);
+  const size_t rest = e >> 7;
+  const int k = (int)(rest % (size_t)K), t = (int)(rest / (size_t)K);
+  const int col = t * 128 + cl;
+  out[e] = (col < N) ? W[(size_t)k * (size_t)N + (size_t)col] : __float2half(0.f);
+}
+
+// Shared 4-warp 128x128 2x-rate f16-accum mainloop (runtime K multiple of 32) + warp-convergent IEEE-754 Inf/NaN guard.
+__device__ __forceinline__ void h16MainLoop(const half* __restrict__ X, const half* __restrict__ Wt,
+                                            size_t row0, size_t rows, int K, unsigned char* smem,
+                                            uint32_t (&accH)[4][8][2], unsigned* pvOvf) {
+  const int KC = K >> 5;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int wm = warp & 1, wn = warp >> 1;
+  auto As = [&](int s) { return reinterpret_cast<half*>(smem + s * TG_STAGE); };
+  auto Bs = [&](int s) { return As(s) + 128 * 32; };
+  const int tid = threadIdx.x, l4 = lane >> 4, ar = wm * 64 + (lane & 15), kl = ((lane >> 3) & 1) * 8 + (lane & 7);
+  const int aBase = ar * 32 + ((l4 ^ ((ar >> 1) & 3)) << 3);
+  const int bBase = kl * 128 + wn * 64 + ((l4 ^ (lane & 7)) << 3);
+  const int dA = tgA(tid >> 2, (tid & 3) * 8), dB = tgB(tid >> 4, (tid & 15) * 8);
+  const half* sA[4]; bool okA[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const size_t q = row0 + (size_t)(tid >> 2) + (size_t)(32 * i);
+    okA[i] = q < rows;
+    sA[i] = X + (okA[i] ? q : 0) * (size_t)K + (tid & 3) * 8;
+  }
+  const half* sB = Wt + (size_t)(tid >> 4) * 128 + (tid & 15) * 8;
+  auto issue = [&](int kc) {
+    if (kc < KC) {
+      half *A = As(kc % TG_STAGES), *B = Bs(kc % TG_STAGES);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cpAsync16(A + dA + i * 1024, sA[i] + (size_t)kc * 32, okA[i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cpAsync16(B + dB + i * 1024, sB + (size_t)kc * 4096 + i * 1024, true);
+    }
+    cpCommit();
+  };
+#pragma unroll
+  for (int s0 = 0; s0 < TG_STAGES - 1; ++s0) issue(s0);
+  uint32_t af[2][4][4], bf[2][4][4];
+  auto load = [&](int buf, int kc, int ks) {
+    const half *A = As(kc % TG_STAGES), *B = Bs(kc % TG_STAGES);
+    const half* a0 = A + (aBase ^ (ks * 16));
+    const half* b0 = B + ks * 2048;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) ldsm4(af[buf][mi], a0 + mi * 512);
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) ldsm4t(bf[buf][nj], b0 + (bBase ^ (nj * 16)));
+  };
+  auto mmas = [&](int buf) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        mma16816h(accH[mi][2 * nj], af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
+        mma16816h(accH[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
+      }
+  };
+  cpWait<TG_STAGES - 2>();
+  __syncthreads();
+  issue(TG_STAGES - 1);
+  load(0, 0, 0);
+#pragma unroll 3
+  for (int kc = 0; kc < KC; ++kc) {
+    load(1, kc, 1);
+    mmas(0);
+    if (kc + 1 < KC) {
+      cpWait<TG_STAGES - 2>();
+      __syncthreads();
+      issue(kc + TG_STAGES);
+      load(0, kc + 1, 0);
+    }
+    mmas(1);
+  }
+  cpWait<0>();
+  uint32_t ovf = 0u;
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t u0 = accH[mi][j][0], u1 = accH[mi][j][1];
+      ovf |= ((u0 & 0x7C00u) == 0x7C00u) | ((u0 & 0x7C000000u) == 0x7C000000u) |
+             ((u1 & 0x7C00u) == 0x7C00u) | ((u1 & 0x7C000000u) == 0x7C000000u);
+    }
+  if (__any_sync(0xFFFFFFFFu, ovf != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+}
+
+#if LF_TRANSDOWN_H16_SM12
+// 4-warp 128x128 2x-rate f16-accum transition2 down-projection (runtime I multiple of 64 -> C multiple of 8) + BF16 residual add.
+__global__ void __launch_bounds__(128)
+transDownGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, __nv_bfloat16* __restrict__ dst,
+                 size_t rows, int I, int C, unsigned* pvOvf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  (void)X; (void)Wd; (void)dst; (void)rows; (void)I; (void)C; (void)pvOvf;
+  return;
+#else
+  const int nT = (C + 127) >> 7;
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int wm = warp & 1, wn = warp >> 1;
+  const int t = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % (unsigned)nT);
+  const size_t row0 = ((gridDim.y > 1) ? (size_t)blockIdx.y : (size_t)(blockIdx.x / (unsigned)nT)) * 128;
+  const half* Wt = Wd + (size_t)t * (size_t)I * 128;
+  uint32_t accH[4][8][2] = {};
+  h16MainLoop(X, Wt, row0, rows, I, smem, accH, pvOvf);
+  __syncthreads();
+  const int cBase = t * 128 + wn * 64;
+  if (cBase >= C) return;
+  constexpr int LDO = 72;  // 4 warps * 16 rows * 72 * 2 B = 9,216 B << 48 KB
+  half* Os = reinterpret_cast<half*>(smem) + (size_t)warp * 16 * LDO;
+  const int c8 = (lane & 7) * 8, rL = lane >> 3;
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = j * 8 + tig * 2;
+      *reinterpret_cast<uint32_t*>(Os + g * LDO + col)       = accH[mi][j][0];
+      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + col) = accH[mi][j][1];
+    }
+    __syncwarp();
+    if (cBase + c8 < C) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int rr = k * 4 + rL;
+        const size_t r = row0 + (size_t)(wm * 64 + mi * 16 + rr);
+        if (r < rows) {
+          __nv_bfloat16* dp = dst + r * (size_t)C + cBase + c8;
+          const uint4 hv = *reinterpret_cast<const uint4*>(Os + rr * LDO + c8);
+          const uint4 pv = *reinterpret_cast<const uint4*>(dp);
+          const half2* hp = reinterpret_cast<const half2*>(&hv);
+          const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&pv);
+          uint4 out4;
+          __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out4);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const float2 hf = __half22float2(hp[e]);
+            const float2 bfv = __bfloat1622float2(bp[e]);
+            op[e] = __floats2bfloat162_rn(bfv.x + hf.x, bfv.y + hf.y);
+          }
+          *reinterpret_cast<uint4*>(dp) = out4;
+        }
+      }
+    }
+    if (mi < 3) __syncwarp();
+  }
+#endif
+}
+#endif
+
+#if LF_GRIDIN_H16_SM12
+// 4-warp 128x128 2x-rate f16-accum gridAttention QKV/gate input projection (runtime K%32==0 -> N%8==0) with inline ovf guard.
+__global__ void __launch_bounds__(128)
+gridInGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, half* __restrict__ Y,
+              size_t rows, int K, int N, unsigned* pvOvf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  (void)X; (void)Wd; (void)Y; (void)rows; (void)K; (void)N; (void)pvOvf;
+  return;
+#else
+  const int nT = (N + 127) >> 7;
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int wm = warp & 1, wn = warp >> 1;
+  const int t = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % (unsigned)nT);
+  const size_t row0 = ((gridDim.y > 1) ? (size_t)blockIdx.y : (size_t)(blockIdx.x / (unsigned)nT)) * 128;
+  const half* Wt = Wd + (size_t)t * (size_t)K * 128;
+  uint32_t accH[4][8][2] = {};
+  h16MainLoop(X, Wt, row0, rows, K, smem, accH, pvOvf);
+  __syncthreads();
+  const int cBase = t * 128 + wn * 64;
+  if (cBase >= N) return;
+  constexpr int LDO = 72;  // 4 warps * 16 rows * 72 * 2 B = 9,216 B << 48 KB
+  half* Os = reinterpret_cast<half*>(smem) + (size_t)warp * 16 * LDO;
+  const int c8 = (lane & 7) * 8, rL = lane >> 3;
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = j * 8 + tig * 2;
+      *reinterpret_cast<uint32_t*>(Os + g * LDO + col)       = accH[mi][j][0];
+      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + col) = accH[mi][j][1];
+    }
+    __syncwarp();
+    if (cBase + c8 < N) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int rr = k * 4 + rL;
+        const size_t r = row0 + (size_t)(wm * 64 + mi * 16 + rr);
+        if (r < rows)
+          *reinterpret_cast<uint4*>(Y + r * (size_t)N + cBase + c8) = *reinterpret_cast<const uint4*>(Os + rr * LDO + c8);
+      }
+    }
+    if (mi < 3) __syncwarp();
+  }
+#endif
+}
+#endif
+#endif
 
 // Pack exact FP16 Wp [C, 2C], Wgate [C, 2C], Wgl [C, C] for blocked one-operand triangle input:
 //   [0 .. nAb1)            : side-1 (b) tiles, 64 ch/tile (seg 0/1 = wn0 proj/gate, seg 2/3 = wn1 proj/gate)
@@ -487,6 +720,89 @@ inline const half* transUpWeights(const half* W1, int C, int I) {
   pdlMarkPack();
   return cache[key] = w;
 }
+
+#if LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12) && defined(LF_AF3_MAIN_TU)
+inline const half* packedH16Weights(const half* W, int K, int N) {
+  static LF_TLS std::map<std::tuple<const half*, int, int>, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : cache) CK(cudaFreeAsync(kv.second, STREAM));
+      cache.clear();
+    });
+    hooked = true;
+  }
+  const auto key = std::make_tuple(W, K, N);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  if (capturingNow()) return nullptr;
+  const int nT = (N + 127) >> 7;
+  const size_t nel = (size_t)nT * (size_t)K * 128;
+  half* w = poolAllocT<half>(nel);
+  packRowMajorH16K<<<blocks(nel), 256, 0, STREAM>>>(W, K, N, w);
+  pdlMarkPack();
+  return cache[key] = w;
+}
+
+template <auto Fn>
+inline bool h16KernReady() {
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, Fn) != cudaSuccess) { cudaGetLastError(); ready = 0; }
+    else if (a.ptxVersion >= 80) { smemAttr(Fn, (int)triInGemmSmem()); ready = 1; }
+    else ready = 0;
+  }
+  return ready == 1;
+}
+
+#if LF_TRANSDOWN_H16_SM12
+template <int C>
+inline bool launchTransUpDownH16Chunk(const float* xRow, float* dstRow, const float* sc, const float* of,
+                                      const half* Wg, const half* Wd, half* xLn, P16* gated, size_t r, int I,
+                                      unsigned* ovf) {
+#if LF_PAIR_FP16
+  (void)xRow; (void)dstRow; (void)sc; (void)of; (void)Wg; (void)Wd; (void)xLn; (void)gated; (void)r; (void)I; (void)ovf;
+  return false;
+#else
+  constexpr size_t smem = triInGemmSmem();
+  const unsigned lnBlk = (unsigned)((r + 7) / 8);
+  lnRowsVecK<C, __nv_bfloat16><<<lnBlk, 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(xRow), xLn, r, sc, of);
+  half* gatedH = reinterpret_cast<half*>(gated);
+  const int nTup = I >> 6;
+  const size_t rowTiles = (r + 127) / 128;
+  const dim3 gridUp = (rowTiles <= 65535) ? dim3((unsigned)nTup, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nTup), 1u);
+  transUpGemm80K<C, half><<<gridUp, 128, smem, STREAM>>>(xLn, Wg, gatedH, r, I, ovf);
+  const int nTdn = (C + 127) >> 7;
+  const dim3 gridDn = (rowTiles <= 65535) ? dim3((unsigned)nTdn, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nTdn), 1u);
+  transDownGemm80K<<<gridDn, 128, smem, STREAM>>>(gatedH, Wd, reinterpret_cast<__nv_bfloat16*>(dstRow), r, I, C, ovf);
+  return true;
+#endif
+}
+#endif
+
+#if LF_GRIDIN_H16_SM12
+inline bool tryGridInH16(const half* X, half* Y, size_t rows, int K, int N, const half* W) {
+  if ((ccOf() != 120 && ccOf() != 121) || !lfmath::allowApprox() || !haccAllowed() ||
+      fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (rows < 16384 || K < 64 || (K & 31) != 0 || N < 64 || (N & 7) != 0) return false;
+  if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(Y)) & 15) != 0) return false;
+  const int nT = (N + 127) >> 7;
+  const size_t rowTiles = (rows + 127) / 128;
+  if (nT > 65535 || (rowTiles > 65535 && rowTiles * (size_t)nT > (size_t)INT_MAX)) return false;
+  if (!fitsSmem(triInGemmSmem()) || !h16KernReady<gridInGemm80K>()) return false;
+  const half* Wd = packedH16Weights(W, K, N);
+  if (!Wd) return false;
+  unsigned* ovf = f8a::pvHaccAcquire();
+  if (!ovf) return false;
+  constexpr size_t smem = triInGemmSmem();
+  const dim3 grid = (rowTiles <= 65535) ? dim3((unsigned)nT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nT), 1u);
+  gridInGemm80K<<<grid, 128, smem, STREAM>>>(X, Wd, Y, rows, K, N, ovf);
+  return true;
+}
+#endif
+#endif
 
 inline const half* blockedWeights(const half* Wp, const half* Wgate, const half* Wgl, int C) {
   static LF_TLS std::map<std::tuple<const half*, const half*, const half*, int>, half*> cache;
