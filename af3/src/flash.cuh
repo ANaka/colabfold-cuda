@@ -2038,6 +2038,8 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
                              size_t outRowStride = 0, size_t outPosStride = 0) {
   static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
   const int cc = ccOf();
+  // (four heads: trunk -0.5 to -1.0% at 400 tokens, level at 600, +0.3% at 1,000 on an A100; Mol-1's eight -1.1, -0.6 and -0.4%)
+  if (heads <= 4 && n > 640) return false;
   if (!bf16Kernels() || cc < 80 || cc >= 89 || !bias || n < 384 || heads <= 0 || rows == 0 || (stride % 8) != 0) return false;
   const size_t W = (size_t)heads * 32;
   if (!posStride) { rowStride = (size_t)n * 4 * W; posStride = 4 * W; outRowStride = (size_t)n * W; outPosStride = W; }
@@ -3122,6 +3124,12 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 #ifndef LF_FLASH8_2X2
 #define LF_FLASH8_2X2 1
 #endif
+// The length from which flash8 takes its SPEC form. An RTX 4500 Ada (60 SMs), the form alone changed: trunk level at 400 tokens,
+// -0.15% at 450, -0.4% at 600, -0.8% at 800, -1.2% at 1,000 (QWEN3).
+#ifndef LF_FLASH8_SPEC_SM89
+#define LF_FLASH8_SPEC_SM89 600
+#endif
+inline bool flash8Spec(int spec, int n) { return spec > 0 || (spec < 0 && n >= (ccOf() == 89 ? LF_FLASH8_SPEC_SM89 : 1024)); }
 #include "f8l2.h"
 #if LF_FLASH8_L2_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
@@ -3175,7 +3183,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
 #if LF_FLASH8_L2_SM12 && defined(LF_AF3_MAIN_TU)
   {
-    const bool useSpec = (spec > 0 || (spec < 0 && n >= 1024));
+    const bool useSpec = flash8Spec(spec, n);
 #if LF_GATE_OUT_SM12
     const bool nogate = go12::GATE_OUT12.in;
 #else
@@ -3196,7 +3204,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     static_assert(16 * MT * WARPS == BQ);
 #if LF_GATE_OUT_SM12
     if (go12::GATE_OUT12.in) {             // (go12: no gate quarter was written - the same kernel, ungated)
-      if (spec > 0 || (spec < 0 && n >= 1024)) {
+      if (flash8Spec(spec, n)) {
         static LF_TLS bool attrGS = false;
         if (!attrGS) { smemAttr((flash8<WARPS, BK, MT, RR, true, true>), bytes); attrGS = true; }
         flash8<WARPS, BK, MT, RR, true, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
@@ -3209,7 +3217,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
       return;
     }
 #endif
-    if (spec > 0 || (spec < 0 && n >= 1024)) {
+    if (flash8Spec(spec, n)) {
       static LF_TLS bool attrS = false;
       if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
       flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
