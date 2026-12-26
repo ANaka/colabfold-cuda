@@ -2681,8 +2681,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #endif
 }
 
+// (0: AlphaFold 2 with --fp8 on 81 complexes, two seeds: acceptable interfaces -0.8 points [-4.9, +3.5], one complex lost with both)
 #ifndef LF_GOUT3_RELU_E8
-#define LF_GOUT3_RELU_E8 1
+#define LF_GOUT3_RELU_E8 0
 #endif
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
 // ---- goutTrans3ReluE8K: 3-consumer-WG Hopper FP8 e4m3 ReLU+bias pair transition for cf-af2 (128->512->128)
