@@ -4363,14 +4363,17 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
         static LF_TLS bool a3 = false;
         if (!a3) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg192x256K<4, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); a3 = true; }
         static const bool upCl12 = !(getenv("AF3_UP_CL12") && !atoi(getenv("AF3_UP_CL12")));
-        if (upCl12 && (n256 % 2) == 0 && pdlNow()) {
+        if (upCl12 && (n256 % 2) == 0) {
           cudaLaunchConfig_t cfg{};
           cfg.gridDim = dim3((unsigned)m192, (unsigned)n256); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = smem3; cfg.stream = STREAM;
           cudaLaunchAttribute at[2]{};
           at[0].id = cudaLaunchAttributeClusterDimension;
           at[0].val.clusterDim.x = 1; at[0].val.clusterDim.y = 2; at[0].val.clusterDim.z = 1;
           at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[1].val.programmaticStreamSerializationAllowed = 1;
-          cfg.attrs = at; cfg.numAttrs = 2;
+          // pdlNow consumes the fresh-pack marker. A second check in pdlLaunch
+          // could re-enable early W reads before PDL_WAIT.
+          cfg.numAttrs = pdlNow() ? 2 : 0;
+          cfg.attrs = cfg.numAttrs ? at : nullptr;
           CK(cudaLaunchKernelEx(&cfg, upSwigluF16_3Wg192x256K<4, KFIX, 1>, p3));
         } else {
           pdlLaunch(upSwigluF16_3Wg192x256K<4, KFIX, 1>, dim3((unsigned)m192, (unsigned)n256), dim3(384), smem3, p3);

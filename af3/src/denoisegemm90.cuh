@@ -5098,7 +5098,45 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
           }
         }
       };
-      if constexpr (BN == 256) {
+      if constexpr (BN == 192) {
+        // #1072 (Fable whole-sector finding + ChatGPT 4-STG formula): 4 heads = 2 groups of 3 gg's,
+        // writing all 4 full 32B sectors (128B per 2 heads including 16B zero pads) so R400E8 TMA avoids RMW fetches.
+        const int t = tig;
+        const bool lo = t < 2;
+        const uint2 Z = make_uint2(0u, 0u);
+        const int grpBase = ((n0 - (isQ ? 0 : p.blkN)) / 192) * 256;
+        auto packG = [&](int gg, int o) -> uint2 {
+          const int cc = cc0 + gg * 32;
+          const int b = gg * 16;
+          float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+          if (isQ && p.qBias) {
+            const float4* qb = reinterpret_cast<const float4*>(sQb + (cc - n0));
+            b0 = qb[0]; b1 = qb[1];
+          }
+          const uint32_t u0 = e2(__fmaf_rn(acc[b+o+0], alphaQ, b0.x),  __fmaf_rn(acc[b+o+1], alphaQ, b0.y))
+                            | (e2(__fmaf_rn(acc[b+o+4], alphaQ, b0.z),  __fmaf_rn(acc[b+o+5], alphaQ, b0.w)) << 16);
+          const uint32_t u1 = e2(__fmaf_rn(acc[b+o+8], alphaQ, b1.x),  __fmaf_rn(acc[b+o+9], alphaQ, b1.y))
+                            | (e2(__fmaf_rn(acc[b+o+12], alphaQ, b1.z), __fmaf_rn(acc[b+o+13], alphaQ, b1.w)) << 16);
+          return make_uint2(u0, u1);
+        };
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const int row = side ? r1 : r0, o = side ? 2 : 0;
+            if (row < p.M) {
+              const uint2 w0 = packG(3 * i + 0, o);
+              const uint2 w1 = packG(3 * i + 1, o);
+              const uint2 w2 = packG(3 * i + 2, o);
+              uint8_t* hBase = p.qk8 + (size_t)row * 2048 + (isQ ? 0 : 1024) + grpBase + 128 * i;
+              *reinterpret_cast<uint2*>(hBase + 8 * t)            = w0;
+              *reinterpret_cast<uint2*>(hBase + 32 + 8 * t)       = lo ? w1 : Z;
+              *reinterpret_cast<uint2*>(hBase + 64 + 8 * (t ^ 2)) = lo ? w2 : w1;
+              *reinterpret_cast<uint2*>(hBase + 96 + 8 * (t ^ 2)) = lo ? Z : w2;
+            }
+          }
+        }
+      } else if constexpr (BN == 256) {
 #pragma unroll
         for (int gg = 0; gg < 4; ++gg) storeGrp(acc, gg, 0);
 #pragma unroll
@@ -6587,10 +6625,354 @@ inline bool launchMixWRes192(const uint8_t* x8, int xRows, const uint8_t* w8, in
   return true;
 }
 
+// Weight-resident FP8 QKV + gate + V^T projection with the rows of X as the A operand and whole-unit turns (fable #1062-Q; the
+// weight-resident strip is BIO-RAT's mixWRes192K, the 64-row unit deal and the request order are those of
+// upsw90::upSwigluE8WResK, the V^T word permutation is ChatGPT's and KITE's).
+//  - mixWRes192K holds the weights as A (64 weight rows a warpgroup) and feeds all three warpgroups from one ring of 192-row X
+//    chunks: they take the six chunks in step, wait for the last product together and store together, with the tensor pipe
+//    idle. Here a warpgroup owns 64 rows of X and multiplies them with all 192 weight rows of its block's strip, and the
+//    warpgroups take turns of a whole unit (six chunks): one multiplies, the one before it stores, so a unit's stores have the
+//    other two warpgroups' products as cover. (Turns of a pair of chunks, the Up kernel's ring, cover only a third of that:
+//    enough for Up's stores, not for these, which are three to six times as many.)
+//    Same products in the same K order as mixWRes192K, the operands' roles swapped: same bytes.
+//  - One ring of six 8 KiB X slots for all three warpgroups, slot = chunk. A warpgroup's six boxes are loaded while the
+//    warpgroup before it multiplies (each slot as soon as that one has finished the slot's chunk), so a turn starts with its
+//    inputs in place and one warpgroup alone keeps the pipe busy. Three issuing threads, one a warpgroup.
+//  - Work is dealt in 64-row units: unit u goes to slot u % (3 x per), slot = (warpgroup, block) with the warpgroup in the high
+//    part, per = blocks a strip. Columns 0..7 are [q | k] (e4m3 into qk8), 12..15 the gate (u8 into g8), 8..11 V^T.
+//  - [q | k] and gate: w8's rows are in perm32 order, which puts a thread's eight values of a 32-column group side by side:
+//    one 8-byte store a group a row, the epilogues of mixTile192PersistK's kinds 3 and 1.
+//  - V^T: a warp's 16 rows are one 16-key group when its first row is a multiple of 16 inside its sample. Lane (g, tig) holds
+//    [V(key g, dim 2 tig), V(g, 2 tig + 1), V(g + 8, 2 tig), V(g + 8, 2 tig + 1)] of a column group of 8; one exchange with
+//    lane g ^ 1 gives the stored word [k, k + 1, k + 8, k + 9] of one dim, and the warp's 32 words are one 128-byte line.
+//    Token counts that are no multiple of 16 deal V in units that start at a sample's 64-token tiles (rows past the sample's
+//    end are masked to zero before the exchange); multiples of 16 use the packed rows.
+//  - 6 x 24 KiB + 6 x 8 KiB + barriers = 196,864 B.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ void xa_bar_sync(int id, int n)   { __syncwarp(); asm volatile("barrier.cta.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void xa_bar_arrive(int id, int n) { __syncwarp(); asm volatile("barrier.cta.arrive %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
+#endif
+struct MixXaP {
+  CUtensorMap tmX64, tmW8, tmWv8;
+  uint8_t* vt;
+  uint8_t* qk8;
+  const float* qBias;
+  uint8_t* g8;
+  float alphaBlk[4];
+  float alphaVt;
+  float qkS;
+  int M, krows, ntok, nT64, samples, vtCont, per, perV, U, UV;
+};
+
+__global__ void __launch_bounds__(512, 1)
+mixXaWResK(const __grid_constant__ MixXaP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BN = 192, BK = 128, NCH = 6;
+  constexpr int BB = BN * BK, XB = 64 * BK;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + NCH * BB;
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(sX + NCH * XB);
+  uint64_t* xfull = wfull + NCH;
+  uint64_t* xempty = xfull + NCH;   // [warpgroup][slot]: that warpgroup has finished the slot's chunk
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int bid = (int)blockIdx.x, nQG = 12 * p.per;
+  const bool isVt = bid >= nQG;
+  int col, sj, per, U;
+  if (!isVt) {
+    const int c12 = bid / p.per;
+    col = c12 < 8 ? c12 : c12 + 4; sj = bid - c12 * p.per; per = p.per; U = p.U;
+  } else {
+    const int vb = bid - nQG, vc = vb / p.perV;
+    col = 8 + vc; sj = vb - vc * p.perV; per = p.perV; U = p.UV;
+  }
+  const bool isQk8 = col < 8;
+  const int n0 = col * BN;
+  const int wRow = isVt ? (col - 8) * BN : n0;
+  const CUtensorMap* tmW = isVt ? &p.tmWv8 : &p.tmW8;
+  const bool smpUnits = isVt && p.vtCont == 0;   // V units are the 64-token tiles of a sample
+  const int ring = 3 * per;                      // warpgroup v of this block: units sj + v * per + ring * k
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX64), "l"(tmW));
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) { mbar_init(wfull + s, 1); }
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) { mbar_init(xfull + s, 1); mbar_init(xempty + s, 1); mbar_init(xempty + NCH + s, 1); mbar_init(xempty + 2 * NCH + s, 1); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (lane != 0 || wiw == 3) return;
+    const int w = wiw;   // issuer of warpgroup w's units and of weight chunks w and w + 3
+    const bool any = sj < U;
+    const int u0 = sj + w * per;
+    if (any) {
+      mbar_expect(wfull + w, BB);
+      tma_load_2d(sW + w * BB, tmW, wfull + w, w * BK, wRow);
+    }
+    PDL_WAIT();
+    if (w == 0) { PDL_TRIGGER(); }
+    // Second weight chunk: issuers 1 and 2 have nothing else to ask for until the first turn releases slots, so at once;
+    // issuer 0 behind its first two input boxes.
+    if (any && (w != 0 || u0 >= U)) {
+      mbar_expect(wfull + w + 3, BB);
+      tma_load_2d(sW + (w + 3) * BB, tmW, wfull + w + 3, (w + 3) * BK, wRow);
+    }
+    // Turns go round the warpgroups, so slot c is free for warpgroup w's round k when the warpgroup before it in the ring has
+    // finished its chunk c: w - 1 in round k, or for w = 0 warpgroup 2 in round k - 1 (a round before another one is full).
+    // One release barrier a (warpgroup, slot): the wait's parity then names exactly one release. (A shared barrier a slot
+    // would not: turns advance by three a round and a parity cannot tell turn n - 1 from turn n - 3.)
+    uint64_t* xeP = xempty + NCH * (w == 0 ? 2 : w - 1);
+    int rk = 0;
+    for (int u = u0; u < U; u += ring, ++rk) {
+      int r0 = 64 * u;   // (rows of the box past the last row are zero-filled by the TMA and never stored)
+      if (smpUnits) { const int s = u / p.nT64; r0 = s * p.ntok + 64 * (u - s * p.nT64); }
+#pragma unroll
+      for (int ch = 0; ch < NCH; ++ch) {
+        if (w == 0 && ch == 2 && u == u0) {
+          mbar_expect(wfull + 3, BB);
+          tma_load_2d(sW + 3 * BB, tmW, wfull + 3, 3 * BK, wRow);
+        }
+        if (w != 0)      { mbar_wait(xeP + ch, (uint32_t)rk & 1u); }
+        else if (rk > 0) { mbar_wait(xeP + ch, (uint32_t)(rk - 1) & 1u); }
+        mbar_expect(xfull + ch, XB);
+        tma_load_2d(sX + ch * XB, &p.tmX64, xfull + ch, ch * BK, r0);
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  if (sj + wg * per >= U) return;   // no unit for this warpgroup (then none for the higher ones either)
+  const uint32_t sX_u = smem_u32(sX), sW_u = smem_u32(sW);
+  uint64_t* xeM = xempty + NCH * wg;
+  int turn = wg;
+  const int myBar = 1 + wg;
+  const bool rel = (wiw == 0 && lane == 0);
+  if (wg != 0) xa_bar_sync(myBar, 256);
+  for (int ub = sj; ub + wg * per < U; ub += ring, turn += 3) {   // ub: warpgroup 0's unit of this round
+    // Warpgroups 0..na-1 have a unit in this round (na < 3 only in the last one); the ring closes over those.
+    const int na = 1 + (ub + per < U ? 1 : 0) + (ub + 2 * per < U ? 1 : 0);
+    const bool lastWg = (wg + 1 == na);
+    const bool hasNext = (ub + wg * per + ring) < U;   // this warpgroup has another round
+    const bool next0 = (ub + ring) < U;                // warpgroup 0 has
+    const int nxtBar = 1 + (lastWg ? 0 : wg + 1);
+    const int un = ub + wg * per;                      // this warpgroup's unit
+    float acc[96];
+    auto runChunk = [&](auto tag) {
+      constexpr int CH = decltype(tag)::value;
+      mbar_wait(wfull + CH, 0);
+      mbar_wait(xfull + CH, (uint32_t)turn & 1u);
+      const uint64_t da = desc_sw128(sX_u + (uint32_t)(CH * XB)), db = desc_sw128(sW_u + (uint32_t)(CH * BB));
+      wgmma_fence();
+      if constexpr (CH == 0) { wgmma_fp8_n192<0>(acc, da, db); }
+      else                   { wgmma_fp8_n192<1>(acc, da, db); }
+      wgmma_fp8_n192<1>(acc, da + 2ull, db + 2ull);
+      wgmma_fp8_n192<1>(acc, da + 4ull, db + 4ull);
+      wgmma_fp8_n192<1>(acc, da + 6ull, db + 6ull);
+      wgmma_commit();
+    };
+    // A turn is a whole unit: this warpgroup's six chunks are in the ring when its turn starts (they were loaded while the
+    // warpgroup before it multiplied), and its stores have the other two warpgroups' units as cover.
+    runChunk(std::integral_constant<int, 0>{});
+    runChunk(std::integral_constant<int, 1>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive(xeM + 0);
+    runChunk(std::integral_constant<int, 2>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive(xeM + 1);
+    runChunk(std::integral_constant<int, 3>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive(xeM + 2);
+    runChunk(std::integral_constant<int, 4>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive(xeM + 3);
+    runChunk(std::integral_constant<int, 5>{});
+    wgmma_wait<1>();
+    if (rel) mbar_arrive(xeM + 4);
+    // The last warpgroup of the round hands the turn back to warpgroup 0 only if that one has another round; a warpgroup
+    // waits for its turn only if it has another round itself.
+    if (!lastWg || next0) xa_bar_arrive(nxtBar, 256);
+    wgmma_wait<0>();
+    if (rel) mbar_arrive(xeM + 5);
+
+    if (isVt) {
+      // This warp's 16 rows: sample smp, tokens tg .. tg + 15 (one 16-key group).
+      int smp, tg;
+      if (smpUnits) { smp = un / p.nT64; tg = 64 * (un - smp * p.nT64) + 16 * wiw; }
+      else          { const int row = 64 * un + 16 * wiw; smp = row / p.ntok; tg = row - smp * p.ntok; }
+      if (smp < p.samples && tg < p.ntok) {
+        const float alVt = p.alphaVt;
+        const uint32_t mk = (tg + g < p.ntok ? 0xffffu : 0u) | (tg + g + 8 < p.ntok ? 0xffff0000u : 0u);
+        const uint32_t sel = (g & 1) ? 0x3715u : 0x6240u;
+        const bool pad = (tg + 16 >= p.ntok) && !(tg & 16);   // (the group after the last one of a 32-key pair: zeros)
+        const size_t hstr = (size_t)p.nT64 * 3072;
+        uint8_t* base = p.vt + (size_t)(smp * 16 + (col - 8) * 4) * hstr + (size_t)(tg >> 6) * 3072 + ((tg >> 4) & 3) * 128
+                      + (4 * (2 * tig + (g & 1)) + (g >> 1)) * 4;
+#pragma unroll
+        for (int j = 0; j < 24; ++j) {
+          const int head = j / 6, d8 = j - 6 * head;
+          uint32_t x = dg90_cvt_e4m3x2(acc[4 * j] * alVt, acc[4 * j + 1] * alVt)
+                     | (dg90_cvt_e4m3x2(acc[4 * j + 2] * alVt, acc[4 * j + 3] * alVt) << 16);
+          x &= mk;
+          const uint32_t y = __shfl_xor_sync(~0u, x, 4);
+          uint8_t* dst = base + (size_t)head * hstr + d8 * 512;
+          *reinterpret_cast<uint32_t*>(dst) = __byte_perm(x, y, sel);
+          if (pad) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
+        }
+      }
+    } else if (isQk8) {
+      const bool isQ = n0 < 768;
+      const float alpha = (isQ ? p.alphaBlk[0] : p.alphaBlk[1]) * p.qkS, qs = p.qkS;
+      const int cc0 = n0 - (isQ ? 0 : 768) + tig * 8;   // this thread's first column of a 32-column group, in its matrix
+      const int r0 = 64 * un + wiw * 16 + g, r1 = r0 + 8;
+      const bool lo = tig < 2;
+#pragma unroll
+      for (int t = 0; t < 2; ++t) {   // (a pair of heads at a time, so that no sector is written by two stores)
+        uint2 wq[2][3];
+        int ofs[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          const int gg = 3 * t + j;
+          const int cc = cc0 + gg * 32, q6 = cc >> 3, head = q6 / 6, d = (q6 - head * 6) * 8, b = gg * 16;
+          ofs[j] = head * 64 + d;
+          float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
+          if (isQ && p.qBias) {
+            const float2* qb = reinterpret_cast<const float2*>(p.qBias + cc);
+            const float2 v0 = __ldg(qb), v1 = __ldg(qb + 1), v2 = __ldg(qb + 2), v3 = __ldg(qb + 3);
+            b0 = make_float4(__fmul_rn(v0.x, qs), __fmul_rn(v0.y, qs), __fmul_rn(v1.x, qs), __fmul_rn(v1.y, qs));
+            b1 = make_float4(__fmul_rn(v2.x, qs), __fmul_rn(v2.y, qs), __fmul_rn(v3.x, qs), __fmul_rn(v3.y, qs));
+          }
+#pragma unroll
+          for (int side = 0; side < 2; ++side) {
+            const int o = side ? 2 : 0;
+            const uint32_t w0 = dg90_cvt_e4m3x2(__fmaf_rn(acc[b+o+0], alpha, b0.x),  __fmaf_rn(acc[b+o+1], alpha, b0.y))
+                              | (dg90_cvt_e4m3x2(__fmaf_rn(acc[b+o+4], alpha, b0.z),  __fmaf_rn(acc[b+o+5], alpha, b0.w)) << 16);
+            const uint32_t w1 = dg90_cvt_e4m3x2(__fmaf_rn(acc[b+o+8], alpha, b1.x),  __fmaf_rn(acc[b+o+9], alpha, b1.y))
+                              | (dg90_cvt_e4m3x2(__fmaf_rn(acc[b+o+12], alpha, b1.z), __fmaf_rn(acc[b+o+13], alpha, b1.w)) << 16);
+            wq[side][j] = make_uint2(w0, w1);
+          }
+        }
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0;
+          if (row < p.M) {
+            uint8_t* base = p.qk8 + (size_t)row * 2048 + (isQ ? 0 : 1024);
+            // Whole 32-byte sectors a store instruction (ChatGPT's 12-19 order, plus the pads): a head is 48 bytes and 16 of
+            // zeros. Of a pair of heads A, B the four lanes hold A[0, 32) (group 0), then the low lanes A[32, 48) and the
+            // high lanes B[0, 16) (group 1), then B[16, 48) (group 2). The zeros after a head go out with the 16 data bytes
+            // before them, from the lanes that have none there. (The plane's pads are zero from its first use on; written
+            // again, no sector is left half-written, which the kernel that reads the plane pays for.)
+            const int hA = ofs[0] - tig * 8, hB = ofs[2] - 16 - tig * 8;
+            const uint2 z = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(base + ofs[0]) = wq[side][0];
+            *reinterpret_cast<uint2*>(base + (lo ? ofs[2] : ofs[1])) = lo ? wq[side][2] : wq[side][1];
+            *reinterpret_cast<uint2*>(base + (lo ? ofs[1] : hA + 48 + (tig - 2) * 8)) = lo ? wq[side][1] : z;
+            *reinterpret_cast<uint2*>(base + (lo ? hB + 48 + tig * 8 : ofs[2])) = lo ? z : wq[side][2];
+          }
+        }
+      }
+    } else {
+      // gate: s = 0.5 * tanh.approx.f16x2(0.5 * x) + 0.5, u = fma.rn.f16x2(s, 255, 1024): the u8 is the low byte (#815)
+      constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
+      const float ah = 0.5f * p.alphaBlk[3];
+      auto enc2 = [&](float x0, float x1) __attribute__((always_inline)) -> uint32_t {
+        uint32_t h = pack_h2(x0 * ah, x1 * ah), th, sv, u;
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
+        asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
+        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
+        return u;
+      };
+      const int r0 = 64 * un + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
+        if (row < p.M) {
+          uint8_t* dst8 = p.g8 + (size_t)row * 768 + (n0 - 2304) + tig * 8;
+#pragma unroll
+          for (int gg = 0; gg < 6; ++gg) {
+            const int b = gg * 16;
+            uint32_t u01 = enc2(acc[b+o+0],  acc[b+o+1]);
+            uint32_t u45 = enc2(acc[b+o+4],  acc[b+o+5]);
+            uint32_t u89 = enc2(acc[b+o+8],  acc[b+o+9]);
+            uint32_t ucd = enc2(acc[b+o+12], acc[b+o+13]);
+            uint32_t w0, w1;
+            asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w0) : "r"(u01), "r"(u45));
+            asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w1) : "r"(u89), "r"(ucd));
+            *reinterpret_cast<uint2*>(dst8 + gg * 32) = make_uint2(w0, w1);
+          }
+        }
+      }
+    }
+    if (hasNext) xa_bar_sync(myBar, 256);
+  }
+#endif
+}
+
+// mode: -1 auto (the rule below), 1 the same rule asked for by name, 2 wherever the kernel is valid.
+// Rule: at least 16 row tiles of 192 (the range of the weight-resident forms).
+inline bool launchMixXaWRes(const uint8_t* x8, int xRows, const uint8_t* w8, int n8,
+                            const float* alpha8, int blkN, int M, int K,
+                            const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
+                            uint8_t* qk8, const float* qBias, float qkS, uint8_t* g8, int mode) {
+  if (mode == 0 || K != 768 || n8 != 3072 || blkN != 768 || heads != 16 || !perm32On()) return false;
+  if (!qk8 || !g8 || !wv8 || !vt || M <= 0 || xRows <= 0 || samples <= 0 || ntok < 96) return false;
+  if ((((uintptr_t)qk8 | (uintptr_t)g8 | (uintptr_t)x8 | (uintptr_t)w8 | (uintptr_t)wv8) & 15) != 0) return false;
+  const int sms = smCount();
+  if (sms < 112) return false;
+  if (mode < 2 && (M + 191) / 192 < 16) return false;
+  const int krows = samples * ntok, nT64 = (ntok + 63) / 64;
+  const bool vtCont = (ntok % 16) == 0;
+  const int U = (M + 63) / 64, UV = vtCont ? (krows + 63) / 64 : samples * nT64;
+  // Blocks a strip: all the card has. With whole-unit turns a block's time is its unit count, ceil(units / blocks a strip),
+  // so a fuller grid ends sooner even where it does not save a round (800 tokens x 5: 132 blocks -2.9 pct diffusion, 112
+  // blocks -1.4 pct, against mixWRes192K). The four V^T strips take the SMs that 16 equal strips would leave over.
+  const int per = std::min(sms / 16, (U + 2) / 3);
+  const int perV = std::min((sms - 12 * per) / 4, (UV + 2) / 3);
+  if (per < 1 || perV < 1) return false;
+  const int gridW = 12 * per + 4 * perV;
+  if (gridW > sms) return false;
+  constexpr int smemXa = 6 * 192 * 128 + 6 * 64 * 128 + 256;
+  static_assert(smemXa <= 232448, "mixXaWResK smem");
+  MixXaP pw{};
+  makeMap2D(&pw.tmX64, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, xRows, (size_t)K, 128, 64);
+  makeMap2D(&pw.tmW8, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, n8, (size_t)K, 128, 192);
+  makeMap2D(&pw.tmWv8, CU_TENSOR_MAP_DATA_TYPE_UINT8, wv8, K, heads * 48, (size_t)K, 128, 192);
+  pw.vt = vt; pw.qk8 = qk8; pw.qBias = qBias; pw.g8 = g8;
+  for (int q = 0; q < 4; ++q) pw.alphaBlk[q] = alpha8[std::min(q, n8 / blkN - 1)];
+  pw.alphaVt = alphaVt; pw.qkS = qkS;
+  pw.M = M; pw.krows = krows; pw.ntok = ntok; pw.nT64 = nT64; pw.samples = samples; pw.vtCont = vtCont ? 1 : 0;
+  pw.per = per; pw.perV = perV; pw.U = U; pw.UV = UV;
+  static LF_TLS bool aXa = false;
+  if (!aXa) { CK(cudaFuncSetAttribute(mixXaWResK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemXa)); aXa = true; }
+  pdlLaunch(mixXaWResK, dim3((unsigned)gridW), dim3(512), smemXa, pw);
+  return true;
+}
+
 inline bool launchMixWRes144(const uint8_t* x8, int xRows, const uint8_t* w8, int n8,
                               const float* alpha8, int blkN, int M, int K,
                               const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
                               uint8_t* qk8, const float* qBias, float qkS, uint8_t* g8) {
+  // (#1062-Q: the X-as-A form first. AF3_QKV_XA=0 off, 2 wherever valid; a named AF3_QKV_WRES192 / AF3_QKV_WRES choice wins
+  //  over the automatic rule)
+  static const int qkvXa = []() {
+    const char* e = getenv("AF3_QKV_XA");
+    if (!e || !*e || strcmp(e, "auto") == 0) return -1;
+    return atoi(e);
+  }();
+  static const bool xaFree = []() {
+    const char* a = getenv("AF3_QKV_WRES192");
+    const char* b = getenv("AF3_QKV_WRES");
+    return !(a && *a && strcmp(a, "auto") != 0) && !(b && *b && strcmp(b, "auto") != 0);
+  }();
+  if (qkvXa > 0 || (qkvXa < 0 && xaFree)) {
+    if (launchMixXaWRes(x8, xRows, w8, n8, alpha8, blkN, M, K, wv8, vt, ntok, samples, heads, alphaVt, qk8, qBias, qkS, g8,
+                        qkvXa > 1 ? 2 : (qkvXa > 0 ? 1 : -1)))
+      return true;
+  }
   static const int qkvWRes192 = []() {
     const char* e = getenv("AF3_QKV_WRES192");
     if (!e || !*e || strcmp(e, "auto") == 0) return -1;

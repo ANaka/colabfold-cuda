@@ -4042,7 +4042,7 @@ struct LayTT16_3 {
   static constexpr int F_O    = 229376;            // 1,024 (128 f32 sOb + 64 u32 sGb; slabs/weights/Win ring offsets at kernel top)
   static constexpr int BAR_O  = 230400;            // 15 mbarriers = 120 B (<= 160 B before SMEM)
   static constexpr int SMEM   = 230560;            // <= 232,448
-  static constexpr int NTHR   = R * 128;
+  static constexpr int NTHR   = (R + 1) * 128;
 };
 static_assert(LayTT16_3::SMEM <= 232448, "toutgTin90K16_3WG shared memory");
 
@@ -4185,6 +4185,20 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
 
   const int stride = (int)gridDim.x * R, first0 = (int)blockIdx.x, first = first0 + wg * (int)gridDim.x;
   const int maxIter = first0 < p.tiles ? (p.tiles - first0 + stride - 1) / stride : 0;
+  if (wg == R) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+    if (wiw == 0 && lane == 0) {
+      for (int wIdx = WR; wIdx < 8 * maxIter; ++wIdx) {
+        const int sl = wIdx & 3;
+        const uint32_t ph = ((uint32_t)(wIdx - WR) >> 2) & 1u;
+        barWait(winEmpty + sl, ph);
+        barExpect(winFull + sl, 16384);
+        ldN64(su(sWinR) + (uint32_t)sl * 16384u, &p.mwin, winFull + sl, (wIdx & 7) * 64);
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
   const int nIter   = first  < p.tiles ? (p.tiles - first  + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
   const uint32_t uP  = su(smem + SP_O  + wg * 16384);
@@ -4206,14 +4220,8 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
 
   auto releaseWin = [&](int wIdx) __attribute__((always_inline)) {
     const int sl = wIdx & 3;
-    const uint32_t ph = ((uint32_t)wIdx >> 2) & 1u;
     __syncwarp();
     if (lane == 0) barArrive(winEmpty + sl);
-    if (tid == 0 && wIdx + WR < 8 * maxIter) {
-      barWait(winEmpty + sl, ph);
-      barExpect(winFull + sl, 16384);
-      ldN64(su(sWinR) + (uint32_t)sl * 16384u, &p.mwin, winFull + sl, ((wIdx + WR) & 7) * 64);
-    }
   };
 
   for (int k = 0; k < maxIter; ++k) {
