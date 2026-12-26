@@ -3852,18 +3852,22 @@ inline LF_TLS bool DT_FORK = false;
 #ifndef LF_DIFF_BLK16_SM12
 #define LF_DIFF_BLK16_SM12 1
 #endif
+#ifndef LF_DIFF_BLK16_SM89
+#define LF_DIFF_BLK16_SM89 0
+#endif
 #include "mx8diff12.h"
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff12host.cuh"
 #endif
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
-#if LF_DIFF_BLK16_SM12 && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-  return haccAllowed() && lfmath::allowApprox() && ccOf() == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  const int cc = ccOf();
+  return haccAllowed() && lfmath::allowApprox() && ((LF_DIFF_BLK16_SM12 && cc == 120) || (LF_DIFF_BLK16_SM89 && cc == 89)) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
   return false;
 #endif
 }
-#if LF_DIFF_BLK16_SM12
+#if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89
 // one flag a launch: any f16 in y[0, n) with an all-ones exponent (Inf, NaN) sets *flag
 __global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, unsigned* flag) {
   const size_t t = (size_t)blockIdx.x * 256 + threadIdx.x, stride = (size_t)gridDim.x * 256;
@@ -3887,7 +3891,7 @@ __global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, un
 template <class T>
 inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int out, const std::string& w,
                           bool transposed = false, float beta = 0.f, float alpha = 1.f) {
-#if LF_DIFF_BLK16_SM12
+#if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89
   if constexpr (std::is_same_v<T, half>) {
     static LF_TLS unsigned* ovf = nullptr;
     if (on && rows && beta == 0.f && lenW(w) == (size_t)in * out && !(!ovf && capturingNow())) {
