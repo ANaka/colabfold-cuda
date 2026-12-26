@@ -42,11 +42,11 @@ __device__ __forceinline__ float ue8m0Inv(uint32_t code) {
 #if MX8W12_DEV
 __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ float2 ldP16x2(const void* p) { return p2f(*reinterpret_cast<const P162*>(p)); }
-__device__ __forceinline__ bool finiteOut(float v) {
+__device__ __forceinline__ bool packedP162Bad(uint32_t u) {
 #if LF_PAIR_FP16
-  return fabsf(v) <= 65504.f;
+  return ((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u);
 #else
-  return isfinite(v);
+  return ((u & 0x7F80u) == 0x7F80u) || ((u & 0x7F800000u) == 0x7F800000u);
 #endif
 }
 __device__ __forceinline__ float siluT(float x) {
@@ -123,18 +123,27 @@ packW1_1PK(const half* __restrict__ W1, uint8_t* __restrict__ W1_8, uint4* __res
 #pragma unroll 1
         for (int i = 0; i < 32; ++i)
           nf |= !isfinite(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol]));
-        if (nf && ovf) atomicExch(ovf, 1u);
-        float am = 0.f;
+        if (nf) {
+          if (ovf) atomicExch(ovf, 1u);
 #pragma unroll 1
-        for (int i = 0; i < 32; ++i)
-          am = fmaxf(am, fabsf(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol])));
-        const uint32_t code = ue8m0Of(am);
-        const float inv = ue8m0Inv(code);
+          for (int i = 0; i < 32; ++i) {
+            const float v = __half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol]);
+            W1_8[(size_t)w1Row * C + k0 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
+          }
+          s16 |= 0xFFu << (8 * kk);
+        } else {
+          float am = 0.f;
 #pragma unroll 1
-        for (int i = 0; i < 32; ++i)
-          W1_8[(size_t)w1Row * C + k0 + i] =
-              (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
-        s16 |= code << (8 * kk);
+          for (int i = 0; i < 32; ++i)
+            am = fmaxf(am, fabsf(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol])));
+          const uint32_t code = ue8m0Of(am);
+          const float inv = ue8m0Inv(code);
+#pragma unroll 1
+          for (int i = 0; i < 32; ++i)
+            W1_8[(size_t)w1Row * C + k0 + i] =
+                (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * (2 * I) + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
+          s16 |= code << (8 * kk);
+        }
       }
       if (sub) out32 |= (s16 << 16);
       else     out32 |= s16;
@@ -178,18 +187,27 @@ packW2_1PK(const half* __restrict__ W2, uint8_t* __restrict__ W2_8, uint32_t* __
 #pragma unroll 1
       for (int i = 0; i < 32; ++i)
         nf |= !isfinite(__half2float(W2[(size_t)(k0 + i) * C + col]));
-      if (nf && ovf) atomicExch(ovf, 1u);
-      float am = 0.f;
+      if (nf) {
+        if (ovf) atomicExch(ovf, 1u);
 #pragma unroll 1
-      for (int i = 0; i < 32; ++i)
-        am = fmaxf(am, fabsf(__half2float(W2[(size_t)(k0 + i) * C + col])));
-      const uint32_t code = ue8m0Of(am);
-      const float inv = ue8m0Inv(code);
+        for (int i = 0; i < 32; ++i) {
+          const float v = __half2float(W2[(size_t)(k0 + i) * C + col]);
+          W2_8[(size_t)col * I + k0 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
+        }
+        s16 |= 0xFFu << (8 * kk);
+      } else {
+        float am = 0.f;
 #pragma unroll 1
-      for (int i = 0; i < 32; ++i)
-        W2_8[(size_t)col * I + k0 + i] =
-            (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + col]) * inv, __NV_SATFINITE, __NV_E4M3);
-      s16 |= code << (8 * kk);
+        for (int i = 0; i < 32; ++i)
+          am = fmaxf(am, fabsf(__half2float(W2[(size_t)(k0 + i) * C + col])));
+        const uint32_t code = ue8m0Of(am);
+        const float inv = ue8m0Inv(code);
+#pragma unroll 1
+        for (int i = 0; i < 32; ++i)
+          W2_8[(size_t)col * I + k0 + i] =
+              (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + col]) * inv, __NV_SATFINITE, __NV_E4M3);
+        s16 |= code << (8 * kk);
+      }
     }
     if (pair) packed |= (s16 << 16);
     else      packed |= s16;
@@ -360,7 +378,7 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
 
       auto quantStore8 = [&](int idx8, const float (&v)[8], const float (&sc)[8], const float (&of)[8], bool activeCol) {
         float y[8];
-        bool nf = false;
+        bool nf = liveRow && !isfinite(qd);
         if (liveRow && activeCol) {
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
@@ -552,10 +570,10 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
       storeHRow(rl1, 2, ihi);
     }
     auto pairBar = [&]() {
-      if (wm == 0)      asm volatile("bar.sync 1, 64;\n" ::: "memory");
-      else if (wm == 1) asm volatile("bar.sync 2, 64;\n" ::: "memory");
-      else if (wm == 2) asm volatile("bar.sync 3, 64;\n" ::: "memory");
-      else              asm volatile("bar.sync 4, 64;\n" ::: "memory");
+      if (wm == 0)      asm volatile("barrier.cta.sync 1, 64;\n" ::: "memory");
+      else if (wm == 1) asm volatile("barrier.cta.sync 2, 64;\n" ::: "memory");
+      else if (wm == 2) asm volatile("barrier.cta.sync 3, 64;\n" ::: "memory");
+      else              asm volatile("barrier.cta.sync 4, 64;\n" ::: "memory");
     };
     pairBar();
 
@@ -631,11 +649,11 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
             const float2 f0 = ldP16x2(&cur.x);
             const float2 f1 = ldP16x2(&cur.y);
             const float v0 = f0.x + a4.x, v1 = f0.y + a4.y, v2 = f1.x + a4.z, v3 = f1.y + a4.w;
-            bad |= !(finiteOut(v0) && finiteOut(v1) && finiteOut(v2) && finiteOut(v3));
             const P162 o0 = f2p(v0, v1);
             const P162 o1 = f2p(v2, v3);
             uint2 out2;
             memcpy(&out2.x, &o0, 4); memcpy(&out2.y, &o1, 4);
+            bad |= packedP162Bad(out2.x) || packedP162Bad(out2.y);
             *dp = out2;
           }
         }
@@ -673,18 +691,27 @@ packW1_2PK(const half* __restrict__ W1, uint8_t* __restrict__ w8, uint16_t* __re
 #pragma unroll 1
     for (int i = 0; i < 32; ++i)
       nf |= !isfinite(__half2float(W1[(size_t)(k0 + i) * outN + srcCol]));
-    if (nf && ovf) atomicExch(ovf, 1u);
-    float am = 0.f;
+    if (nf) {
+      if (ovf) atomicExch(ovf, 1u);
 #pragma unroll 1
-    for (int i = 0; i < 32; ++i)
-      am = fmaxf(am, fabsf(__half2float(W1[(size_t)(k0 + i) * outN + srcCol])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+      for (int i = 0; i < 32; ++i) {
+        const float v = __half2float(W1[(size_t)(k0 + i) * outN + srcCol]);
+        w8[(size_t)n * C + k0 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
+      }
+      word |= (uint16_t)(0xFFu << (8 * kk));
+    } else {
+      float am = 0.f;
 #pragma unroll 1
-    for (int i = 0; i < 32; ++i)
-      w8[(size_t)n * C + k0 + i] =
-          (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * outN + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
-    word |= (uint16_t)(code << (8 * kk));
+      for (int i = 0; i < 32; ++i)
+        am = fmaxf(am, fabsf(__half2float(W1[(size_t)(k0 + i) * outN + srcCol])));
+      const uint32_t code = ue8m0Of(am);
+      const float inv = ue8m0Inv(code);
+#pragma unroll 1
+      for (int i = 0; i < 32; ++i)
+        w8[(size_t)n * C + k0 + i] =
+            (uint8_t)__nv_cvt_float_to_fp8(__half2float(W1[(size_t)(k0 + i) * outN + srcCol]) * inv, __NV_SATFINITE, __NV_E4M3);
+      word |= (uint16_t)(code << (8 * kk));
+    }
   }
   sfW[(size_t)kb * Np + n] = word;
 #else
@@ -708,18 +735,27 @@ packW2_2PK(const half* __restrict__ W2, uint8_t* __restrict__ w8, uint16_t* __re
 #pragma unroll 1
     for (int i = 0; i < 32; ++i)
       nf |= !isfinite(__half2float(W2[(size_t)(k0 + i) * C + n]));
-    if (nf && ovf) atomicExch(ovf, 1u);
-    float am = 0.f;
+    if (nf) {
+      if (ovf) atomicExch(ovf, 1u);
 #pragma unroll 1
-    for (int i = 0; i < 32; ++i)
-      am = fmaxf(am, fabsf(__half2float(W2[(size_t)(k0 + i) * C + n])));
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
+      for (int i = 0; i < 32; ++i) {
+        const float v = __half2float(W2[(size_t)(k0 + i) * C + n]);
+        w8[(size_t)n * I + k0 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
+      }
+      word |= (uint16_t)(0xFFu << (8 * kk));
+    } else {
+      float am = 0.f;
 #pragma unroll 1
-    for (int i = 0; i < 32; ++i)
-      w8[(size_t)n * I + k0 + i] =
-          (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + n]) * inv, __NV_SATFINITE, __NV_E4M3);
-    word |= (uint16_t)(code << (8 * kk));
+      for (int i = 0; i < 32; ++i)
+        am = fmaxf(am, fabsf(__half2float(W2[(size_t)(k0 + i) * C + n])));
+      const uint32_t code = ue8m0Of(am);
+      const float inv = ue8m0Inv(code);
+#pragma unroll 1
+      for (int i = 0; i < 32; ++i)
+        w8[(size_t)n * I + k0 + i] =
+            (uint8_t)__nv_cvt_float_to_fp8(__half2float(W2[(size_t)(k0 + i) * C + n]) * inv, __NV_SATFINITE, __NV_E4M3);
+      word |= (uint16_t)(code << (8 * kk));
+    }
   }
   sfW[(size_t)kb * Np + n] = word;
 #else
@@ -778,7 +814,7 @@ lnQuantWide12K(const P16* __restrict__ x, uint8_t* __restrict__ X8, uint16_t* __
 
   auto quant8 = [&](int idx8, const float (&v)[8], bool activeCol) {
     float y[8];
-    bool nf = false;
+    bool nf = !isfinite(qd);
     if (activeCol) {
       const int c = idx8 * 8;
       const float4 s0 = __ldg(reinterpret_cast<const float4*>(sc + c));
@@ -1182,11 +1218,11 @@ mx8WideDownRes12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant
           const float2 f0 = ldP16x2(&cur.x);
           const float2 f1 = ldP16x2(&cur.y);
           const float v0 = f0.x + a4.x, v1 = f0.y + a4.y, v2 = f1.x + a4.z, v3 = f1.y + a4.w;
-          bad |= !(finiteOut(v0) && finiteOut(v1) && finiteOut(v2) && finiteOut(v3));
           const P162 o0 = f2p(v0, v1);
           const P162 o1 = f2p(v2, v3);
           uint2 out2;
           memcpy(&out2.x, &o0, 4); memcpy(&out2.y, &o1, 4);
+          bad |= packedP162Bad(out2.x) || packedP162Bad(out2.y);
           *dp = out2;
         }
       }
