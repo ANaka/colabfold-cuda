@@ -1599,20 +1599,44 @@ inline CUtensorMap atomFqQkvMap(half* pw) {
 }
 // can the whole stack run so? (a single yes for every block: the state between them has one form)
 inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& blocks, size_t q1, int C, int Wd, bool noRes, bool chiral, bool part) {
-  if (!ATOM_HALF || !lfmath::allowApprox() || ADA_RAW || NS != 5 || C != 128 || Wd != 128 || noRes || chiral || part || blocks.size() < 2 ||
-      !affn90::fq::takes((size_t)NS * q1, q1)) return false;
+  if (!ATOM_HALF || ADA_RAW || NS != 5 || C != 128 || Wd != 128 || noRes || chiral || part || blocks.size() < 2) return false;
+  if (affn90::fq::takes((size_t)NS * q1, q1)) {
+    if (!lfmath::allowApprox()) return false;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+      const std::string B = E + ".blocks." + std::to_string(b);
+      int I = C * 2; bool up; upGatedTransition1(B, C, I, up);
+      if (blocks[b].chained || !blocks[b].fSS || up || I != 256 || !hasW(B + ".Transition2")) return false;
+    }
+    return true;
+  }
+#if LF_ATOM80 && LF_ATOM80_S5
+  if (!atom80::useFq80(q1)) return false;
   for (size_t b = 0; b < blocks.size(); ++b) {
     const std::string B = E + ".blocks." + std::to_string(b);
     int I = C * 2; bool up; upGatedTransition1(B, C, I, up);
-    if (blocks[b].chained || !blocks[b].fSS || up || I != 256 || !hasW(B + ".Transition2")) return false;
+    if (up || I < 32 || (I % 32) != 0 || !hasW(B + ".Transition2")) return false;
+    if (blocks[b].chained && !LF_ATOM80_CHAINED) return false;
   }
   return true;
+#else
+  return false;
+#endif
 }
 inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc, size_t q1, const float* q, const float* x, const int* idx,
                         const float* gmask, const float* qMask, const float* Wp, size_t n, int dense, __nv_bfloat16* act16) {
   const size_t A = (size_t)NS * q1;
-  bool fresh = false;
   half* qg = scratch<half>("ab.qgkv", 2 * A * 2 * 128);
+#if LF_ATOM80 && LF_ATOM80_S5
+  if (atom80::useFq80(q1)) {
+    const std::string actName = (src == 0) ? (B0.substr(0, B0.size() - 9) + ".act") : std::string("dec.act");
+    float* act = scratch<float>(actName, A * 128);
+    atom80::runStartQkv80(src, act, bc.qScale, bc.qShift, bc.kScale, bc.kShift, qg, qg + A * 2 * 128,
+                          Wh(B0 + ".qProjection"), Wh(B0 + ".gatingQuery"), Wh(B0 + ".kProjection"), Wh(B0 + ".vProjection"),
+                          q, x, idx, gmask, qMask, Wp, (int)q1, n, dense, bc.chained);
+    return;
+  }
+#endif
+  bool fresh = false;
   affn90::fq::QkvStParams p{};
   p.tm_w = atomFqQkvMap(atomFqQkvW(B0, fresh));
   p.qScSh16 = bc.qSS; p.kScSh16 = bc.kSS; p.qg = qg; p.kv = qg + A * 2 * 128;
@@ -1621,8 +1645,28 @@ inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc
   affn90::fq::tu_launchStart(p, src, fresh, STREAM, pdlOn());
 }
 inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCache& bc, size_t q1, const half* gathered, const float* mask,
-                      float* act, half* act16Out) {
+                      float* act, half* act16Out, bool deferAdd = true) {
   const size_t A = (size_t)NS * q1;
+#if LF_ATOM80 && LF_ATOM80_S5
+  if (atom80::useFq80(q1)) {
+    int I = 256; bool up; std::string w1 = upGatedTransition1(B, 128, I, up);
+    if (fq.next) {
+      half* qg = scratch<half>("ab.qgkv", 2 * A * 2 * 128);
+      atom80::runFfnQkv80(act, gathered, bc.zg, bc.ffwScale, bc.ffwShift,
+                          Wh(B + ".Transition2"), Wh(w1), Wh(B + ".ffwTransition2"), bc.tg, mask,
+                          fq.next->qScale, fq.next->qShift, fq.next->kScale, fq.next->kShift,
+                          Wh(fq.nextB + ".qProjection"), Wh(fq.nextB + ".gatingQuery"),
+                          Wh(fq.nextB + ".kProjection"), Wh(fq.nextB + ".vProjection"),
+                          qg, qg + A * 2 * 128, (int)q1, I, fq.next->chained);
+    } else {
+      atom80::runFfnLast80(act, gathered, bc.zg, bc.ffwScale, bc.ffwShift,
+                           Wh(B + ".Transition2"), Wh(w1), Wh(B + ".ffwTransition2"), bc.tg, mask,
+                           act16Out, (int)q1, I, deferAdd);
+    }
+    return;
+  }
+#endif
+  (void)deferAdd;
   struct Packed { half *up = nullptr, *dn = nullptr; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -1728,10 +1772,10 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       fusedQkv = true;
     }
 #if LF_ATOM80
-    else if ((!st.noResidual || canFuseFfn80) && !bc.chained && !part && atom80::useQkvLn(C, Wd, R, q1, preNormed)) {
+    else if (!fq && (!st.noResidual || canFuseFfn80) && (!bc.chained || (LF_ATOM80_CHAINED && atom80::onAmpere())) && !part && atom80::useQkvLn(C, Wd, R, q1, preNormed)) {
       atom80::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
                        Wh(B + ".qProjection"), Wh(B + ".gatingQuery"), Wh(B + ".kProjection"), Wh(B + ".vProjection"),
-                       (int)R, (int)q1, preNormed, ADA_RAW, prevAtt, prevAttGate);
+                       (int)R, (int)q1, preNormed, ADA_RAW, prevAtt, prevAttGate, bc.chained);
       fusedQkv = true;
     }
 #endif
@@ -1850,6 +1894,15 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           const bool packedOn = atomU4On() && sh.subsets <= 1024;
           const size_t fullPer = (size_t)sh.subsets * heads * 32 * 128;
           const uint16_t* packedIds = packedOn ? (reinterpret_cast<const uint16_t*>(bc.pairLogits + fullPer / 2) + k0) : nullptr;
+#if LF_ATOM80 && LF_ATOM80_ATT2H
+          if (atom80::useAtt2H80(heads, subs)) {
+            atom80::runAtt2H80((const half*)qg, qBias, (const half*)kvAtomAll,
+                               st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
+                               plH, gathered, heads, 1.f / sqrtf((float)D), subs, NS, outScale,
+                               packedIds, pdl && fusedQkv && qBias != nullptr && pdlOn());
+          } else
+#endif
+          {
           static const int vec = 2;
           auto k = sf ? (packedOn ? (vec == 2 ? atomAttentionMMA1WH2<32, 128, true, true, true, true>
                                               : vec ? atomAttentionMMA1WH2<32, 128, true, true, true, false>
@@ -1865,6 +1918,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           else k<<<gridH2, 64, 0, STREAM>>>(
             qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
             plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds, atomOrd);
+          }
         }
         }
       } else {
@@ -1888,7 +1942,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   }
 #if defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) if (fq) {
-    atomFqFfn(*fq, B, bc, q1, gathered, deferAdd ? foldMask : postMask, act, deferAdd ? nullptr : act16Out);
+    atomFqFfn(*fq, B, bc, q1, gathered, deferAdd ? foldMask : postMask, act, deferAdd ? nullptr : act16Out, deferAdd);
     if (didFold) *didFold = true;
     if (!deferAdd && act16Out && didAct16Out) *didAct16Out = true;
     return;
