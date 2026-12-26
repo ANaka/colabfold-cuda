@@ -2171,8 +2171,10 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       void* pa = e8 ? (void*)scratch<uint8_t>("ftri.a8", cs8 * C) : (void*)scratch<__nv_bfloat16>("ftri.abf", cs8 * C);
       void* pb = e8 ? (void*)scratch<uint8_t>("ftri.b8", cs8 * C) : (void*)scratch<__nv_bfloat16>("ftri.bbf", cs8 * C);
       const half* wk = ptc::kMajor(w.wpg, C, 4 * C);
+      // Explicit AF2 16-bit opt-in: tin90 caches a bit-preserving reorder of wk;
+      // the FP32 biases stay in global memory. --fp8 keeps the 2-WG path (measured faster).
       const bool ran = e8 ? tin90::run(true, pair, maskIn, ls, lo, nullptr, nullptr, nullptr, (uint8_t*)pa, (uint8_t*)pb, nullptr, L, np8, !outgoing, wk, w.bias)
-                          : tin90::run16(true, pair, maskIn, ls, lo, nullptr, nullptr, (__nv_bfloat16*)pa, (__nv_bfloat16*)pb, L, np8, !outgoing, wk, w.bias);
+                          : tin90::run16(true, pair, maskIn, ls, lo, nullptr, nullptr, (__nv_bfloat16*)pa, (__nv_bfloat16*)pb, L, np8, !outgoing, wk, w.bias, LF_AF2_TIN3WG != 0);
       if (ran) {
         __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
         triContractTN(m, np8, cs8, np8, cs8, C, 1.f, outgoing ? pa : pb, outgoing ? pb : pa, prod, e8, L);
