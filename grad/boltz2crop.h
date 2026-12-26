@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -26,10 +27,33 @@ namespace b2crop {
 
 struct Token { int asym, res; std::array<double, 3> c; bool resolved; int atoms; };
 
+namespace detail {
+// Keep ordinary squared distances unchanged. At either end of the range, shift by a
+// power of two before squaring, leaving room to sum three squared components.
+inline int distanceExponent(double length) {
+  if (length >= std::sqrt(std::numeric_limits<double>::min()) &&
+      length <= std::sqrt(std::numeric_limits<double>::max()) / 2) return 0;
+  int e = 0;
+  if (length > 0 && std::isfinite(length)) std::frexp(length, &e);
+  return e;
+}
+inline double squaredDistance(const std::array<double, 3>& p, const std::array<double, 3>& q, int e) {
+  double d2 = 0;
+  for (int k = 0; k < 3; ++k) {
+    double d = p[k] - q[k];
+    if (e) d = std::ldexp(d, -e);
+    d2 += d * d;
+  }
+  return d2;
+}
+}  // namespace detail
+
 // the chain pairs (low, high) with present atoms within `cutoff` of each other - a 5 A grid
 inline std::vector<std::pair<int, int>> interfaces(const std::vector<std::array<double, 3>>& x, const std::vector<int>& chain,
                                                    double cutoff = 5.0) {
   if (!(cutoff > 0.0) || !std::isfinite(cutoff)) return {};
+  const int e = detail::distanceExponent(cutoff);
+  const double radius = e ? std::ldexp(cutoff, -e) : cutoff;
   auto finitePt = [&](const std::array<double, 3>& p) {
     return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
            std::fabs(p[0] / cutoff) < 1e15 && std::fabs(p[1] / cutoff) < 1e15 && std::fabs(p[2] / cutoff) < 1e15;
@@ -48,8 +72,8 @@ inline std::vector<std::pair<int, int>> interfaces(const std::vector<std::array<
       if (it == grid.end()) continue;
       for (int j : it->second) {
         if (chain[j] == chain[i]) continue;
-        double d2 = 0; for (int k = 0; k < 3; ++k) d2 += (x[i][k] - x[j][k]) * (x[i][k] - x[j][k]);
-        if (d2 <= cutoff * cutoff) out.insert({std::min(chain[i], chain[j]), std::max(chain[i], chain[j])});   // (query_radius: <=)
+        const double d2 = detail::squaredDistance(x[i], x[j], e);
+        if (d2 <= radius * radius) out.insert({std::min(chain[i], chain[j]), std::max(chain[i], chain[j])});   // (query_radius: <=)
       }
     }
   }
@@ -81,7 +105,11 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
 }
 
 inline double dist(const std::array<double, 3>& p, const std::array<double, 3>& q) {
-  double v = 0; for (int k = 0; k < 3; ++k) v += (p[k] - q[k]) * (p[k] - q[k]); return std::sqrt(v);
+  double largest = 0;
+  for (int k = 0; k < 3; ++k) largest = std::max(largest, std::fabs(p[k] - q[k]));
+  const int e = detail::distanceExponent(largest);
+  const double d = std::sqrt(detail::squaredDistance(p, q, e));
+  return e ? std::ldexp(d, e) : d;
 }
 
 // the crop: the kept tokens' indices, ascending. `draw(n)` is a uniform draw in [0, n) - numpy's randint(n), and
