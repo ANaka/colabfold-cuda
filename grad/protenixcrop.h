@@ -137,7 +137,14 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
   }
   // spatial: the reference chains' tokens, their centre distances to every token (scipy's cdist in double, then a
   // float32 tensor)
-  std::vector<int> ref; for (int t = 0; t < n; ++t) if (std::count(refChains.begin(), refChains.end(), tok[t].chain)) ref.push_back(t);
+  std::vector<int> ref;
+  for (int t = 0; t < n; ++t) {
+    // Every resolved centre can enter the distance sort. NaN keys break its strict weak ordering.
+    if (tok[t].resolved) {
+      for (float x : tok[t].c) if (!std::isfinite(x)) throw std::runtime_error("Non-finite resolved crop centre");
+    }
+    if (std::count(refChains.begin(), refChains.end(), tok[t].chain)) ref.push_back(t);
+  }
   auto distance = [&](int a, int b) {
     double v = 0; for (int k = 0; k < 3; ++k) { const double e = (double)tok[a].c[k] - (double)tok[b].c[k]; v += e * e; }
     return (float)std::sqrt(v);
