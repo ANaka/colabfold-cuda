@@ -1080,6 +1080,10 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
 }
 }  // namespace widegemm80
 #include "fp8host.cuh"
+#include "triprod8h.h"
+#if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
+#include "triprod8hhost.cuh"
+#endif
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
 #ifndef LF_TC5_FP8
 #define LF_TC5_FP8 1
@@ -1892,16 +1896,29 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // triangleOutK 81 -> 66 ms at 522 residues on the same card)
           // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
           // f16 path finds it at its own size)
+          const int K = live::planes(pre, C);
           const bool t28 = !tcIn && CC == 128 && f8a::triIn8Applies(C);
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
+#if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
+          unsigned* tp8Ovf = nullptr;
+          const float* tp8Sc = (t28 && C == 128)
+              ? triprod8h::plan(np8, cs8, C, K, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                Wh(pre + ".projection"), a8, b8, pb, &tp8Ovf)
+              : nullptr;
+          const bool in8 = t28 && (tp8Sc
+              ? triprod8h::runIn(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
+                                 pair, mask, (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C, tp8Sc)
+              : f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
+                            pair, mask, (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C));
+#else
           const bool in8 = t28 &&
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
+#endif
           // (a Hopper card: tin90.cuh - the planes e4m3, the gate f16)
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
-          const int K = live::planes(pre, C);
 #if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
           const bool inMx12 = !tcIn && !tcWide && !in8 && !in90 && CC >= 256 && C == CC &&
             mx8ti12::run(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -1925,8 +1942,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             });
           }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
+#if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
+          if (tp8Sc && in8)
+            triprod8h::runProd(np8, cs8, K, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, tp8Sc + 2 * C, tp8Ovf);
+          else if (outgoing) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
+          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
+#else
           if (outgoing) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
+#endif
           if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8, nullptr, {}, nullptr, true, K);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
