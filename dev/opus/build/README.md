@@ -72,6 +72,27 @@ builds all objects from source and scans every side. A missing hint can
 cause a retry. An unnecessary active hint can change the final layout.
 Use this option on its own, without `--previous`, `--replay` or `--discover-pins`.
 
+If a nearby revision adds many specializations, you can also export a prediction
+for new names. This is an experimental cold-build option. Run the exporter on
+the machine with the complete old split. It replays that split before writing JSON.
+
+```sh
+python3 -B "$tools/export-family.py" "$base" > "$work/family.json"
+```
+
+After a successful export, copy just `family.json` to the new machine. Use a fresh
+build directory and pass `--family-hints /path/to/family.json` by itself in place
+of `--pin-hints`. The JSON holds symbols and family names. Use a trusted export.
+
+The first assignment keeps still-assignable pins in main and previously side-owned
+names on a side part. Its number depends on `--parts`. A new name goes to a side
+part only if every old specialization of its qualified function name was on the
+side. Otherwise it starts in main. All objects are rebuilt and the
+usual side scans, retries and link still run. The prediction can save a compiler
+pass, but can also overweight main or change placement. Prefer ordinary pin
+hints for the same revision. Verify the resulting images before timing.
+Run `python3 -B "$tools/check-family.py"` for the CPU-only tests with GNU binutils.
+
 For a first build where most side parts will need to move templates to main,
 try `--discover-pins`. It compiles temporary device images for the side parts
 with `nvcc --cubin` to find initial pins without compiling disposable host code.
