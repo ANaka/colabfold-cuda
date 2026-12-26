@@ -3125,7 +3125,7 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 #define LF_FLASH8_2X2 1
 #endif
 // The length from which flash8 takes its SPEC form. On an RTX 4500 Ada (60 SMs) SPEC from 600 tokens takes 0.4 to 1.2% off the trunk
-// (0.7% of the fold at 1,000), but at ten recycles and five samples the one input tried lost confidence (QWEN3): kept at 1,024.
+// (0.7% of the fold at 1,000; QWEN3). Not scored against known structures below 1,024 yet: kept there.
 #ifndef LF_FLASH8_SPEC_SM89
 #define LF_FLASH8_SPEC_SM89 1024
 #endif
