@@ -412,6 +412,7 @@ mx8TriOut1PK(const __grid_constant__ CUtensorMap tmW, const uint4* sfW,
       }
       if (__any_sync(~0u, badQuant) && lane == 0 && ovf) atomicExch(ovf, 1u);
     }
+    if (rnd + 1 == ROUNDS) fence_async_smem();
     __syncthreads();
   }
 
