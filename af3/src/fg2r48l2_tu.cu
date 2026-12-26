@@ -180,13 +180,12 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   const bool warpLive = q0 + warp * 16 * MT < n;
   uint32_t qa[MT][3][4];
   {
-    const float qs = scale * LOG2E;
     auto q2 = [&](int i, int e) -> uint32_t {
       if (i >= n) return 0u;
       const half2 v = *reinterpret_cast<const half2*>(base + (size_t)i * W4 + e);
       float2 f = __half22float2(v);
       if (qBias) { f.x += qBias[h * D + e]; f.y += qBias[h * D + e + 1]; }
-      return pack2(f.x * qs, f.y * qs);
+      return pack2(f.x * scale * LOG2E, f.y * scale * LOG2E);
     };
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
