@@ -100,7 +100,7 @@ inline bool tokB8Takes(int n, int heads) {
   return false;
 #endif
 }
-inline bool tok16B8Env() { static const bool v = !(getenv("AF3_TOK16_B8") && !atoi(getenv("AF3_TOK16_B8"))); return v; }
+inline bool tok16B8Env() { static const bool v = !(getenv("AF3_TOK16_B8") && !atoi(getenv("AF3_TOK16_B8"))); return !fp8TriHopper() && v; }
 inline bool tok16B8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
