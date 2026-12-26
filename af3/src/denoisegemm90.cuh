@@ -3313,7 +3313,7 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
 #endif
 }
 
-// 2-WG FP16 X @ W^T (BM=128, BN=96, BK=64, ST=6, 256 thr, 172 KiB SMEM) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL + HACC.
+// 2-WG FP16 X @ W^T (BM=128, BN=96, BK=64, ST=6, 256 thr, 172 KiB SMEM) with PERM32 + ZeroY STG.128 + PRE_W=3 + PDL + HACC.
 // At L=400 (M=2000, N=768): 16 x 8 = 128 CTAs (97% SM fill in 1 wave), replacing FP32 SMEM-epilogue f16CtK.
 template <int ST, int KFIX = 0, bool HACC = false, int PRE_W = 3>
 __global__ void __launch_bounds__(256, 1)

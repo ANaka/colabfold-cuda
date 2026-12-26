@@ -98,9 +98,14 @@ inline bool tokB8Takes(int n, int heads) {
   return false;
 #endif
 }
+inline float tokPv8Shift() {
+  static const bool on = !(getenv("AF3_TOK_PV8_9") && !atoi(getenv("AF3_TOK_PV8_9")));
+  return (lfmath::allowApprox2() && on) ? 9.f : 11.f;
+}
 struct VtParams : Params {
   CUtensorMap mvt;           // [samples * heads][nT64 * 24][128 B] e4m3 V^T, unswizzled
   float vtScale = 0.f;
+  float pv8Shift = 11.f;     // (#1044: 9.f under --approx=2, 11.f under --approx=1 or AF3_TOK_PV8_9=0)
   int qtEven = 0;
   int g8 = 0;                // (#815: 1 = p.mg is [samples][n][768] uint8_t round_even(255 * sigmoid(gate)))
 };
@@ -7056,7 +7061,7 @@ __global__ void __launch_bounds__(Lay6WgVT::THREADS, 1) tok90_6wg_pv8tK(const __
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
         const float2 sf = __half22float2(both);
-        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
+        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - p.pv8Shift), __float2half_ru(ceilf(sf.y) - p.pv8Shift));
         const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
         const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
         if constexpr (!FIRST_M) {
@@ -7341,7 +7346,7 @@ __global__ void __launch_bounds__(Lay5WgVT::THREADS, 1) tok90_5wg_pv8tK(const __
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
         const float2 sf = __half22float2(both);
-        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
+        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - p.pv8Shift), __float2half_ru(ceilf(sf.y) - p.pv8Shift));
         const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
         const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
         if constexpr (!FIRST_M) {
@@ -7696,7 +7701,7 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
+      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - p.pv8Shift), __float2half_ru(ceilf(sf.y) - p.pv8Shift));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
       if constexpr (!FIRST_M) {
@@ -7844,6 +7849,7 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
 struct R3VtParams : R2TailParams {
   CUtensorMap mvt;
   float vtScale;
+  float pv8Shift;
 };
 
 struct LayR3VT {
@@ -7975,7 +7981,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3_pv8tK(const __grid_constant__ 
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
+      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - p.pv8Shift), __float2half_ru(ceilf(sf.y) - p.pv8Shift));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
       if constexpr (!FIRST_M) {
@@ -8147,6 +8153,7 @@ inline void launchR3Pv8t(const R2TailParams& pt, dim3 grid) {
                    { 128ull, (uint64_t)nT64 * (uint64_t)VT_RAW },
                    { 128u, 24u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(pt.n));
   pv.vtScale = TOK90_VT8_SCALE;
+  pv.pv8Shift = tokPv8Shift();
   auto go = [&](auto e8Tag) {
     auto k = tok90R3_pv8tK<decltype(e8Tag)::value>;
     static LF_TLS bool ready = false;
@@ -9397,7 +9404,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
+      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - p.pv8Shift), __float2half_ru(ceilf(sf.y) - p.pv8Shift));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
       if constexpr (!FIRST_M) {
@@ -10832,7 +10839,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
       __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1)); both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
+      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - p.pv8Shift), __float2half_ru(ceilf(sf.y) - p.pv8Shift));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
       if constexpr (!FIRST_M) {
@@ -11015,6 +11022,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                      { 128ull, (uint64_t)nT64 * (uint64_t)VT_RAW },
                      { 128u, 24u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
     pv.vtScale = TOK90_VT8_SCALE;
+    pv.pv8Shift = tokPv8Shift();
     {   // (#519: only tok90_5s3q_pv8tK reads it among the VT8 kernels this branch launches)
       static const bool biasPre5 = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE"))) &&
                                    !(getenv("AF3_TOK_BPRE5") && !atoi(getenv("AF3_TOK_BPRE5")));

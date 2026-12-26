@@ -969,11 +969,12 @@ FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
 // fold sits one unit above c (1..2 above the true maximum: fewer rescales) and b = (1152 - 64 c) x 2^-24 is exact for every |c| <= 1025
 // (a multiple of 64; the old 0x04be on a raw peak rounded). For P6, b = (288 - 16 c) x 2^-24 is exact for every |c| <= 1025.
 template <bool P6 = false>
-FL90_DEVI uint32_t foldB192s(uint32_t x) {
+FL90_DEVI uint32_t foldB192s(uint32_t x, bool p6D4 = false) {
   uint32_t b;
-  if constexpr (P6)
-    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80108010u), "r"(0x01200120u));
-  else
+  if constexpr (P6) {
+    const uint32_t add = p6D4 ? 0x00e000e0u : 0x01200120u;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80108010u), "r"(add));
+  } else
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
   return b;
 }
@@ -1001,7 +1002,7 @@ FL90_DEVI uint32_t ex2h2Fold279(uint32_t s, uint32_t b) {
 template <bool IS_FIRST, int N, bool ONE_FENCE = false, bool P6 = false>
 FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
                              __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
-                             uint32_t startBaseS, uint32_t startStepS, float thOff = 4.5f) {
+                             uint32_t startBaseS, uint32_t startStepS, float thOff = 4.5f, bool p6D4 = false) {
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
   for (int nb = 1; nb < N / 8; ++nb) {
@@ -1043,7 +1044,7 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
       acc.scaleH(__low2half2(sch), __high2half2(sch));
     }
     threshold = __hadd2(cNew, kOff);
-    bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+    bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), p6D4);
     peaks = cNew;
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -1084,9 +1085,10 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
 // its own warpgroup (ldmatrix.trans of the f16 V/256 stage, x16 -> e4m3(V/16)), into a K-major 64B-swizzled [40][64] e4m3 tile
 // whose rows 32..39 hold the '|1' column (2^-4): O = sum 2^d V, l = sum 2^d, output scale 1 (= #195's). The keys inside each
 // 16 are permuted (0 1 8 9 2 3 10 11 ..) so the f16 score layout packs into the k32 A fragment with one PRMT per four.
-FL90_DEVI uint32_t foldBpv8(uint32_t c) {   // (80 - 8c) x 2^-24, exact for c in [-1025, 1000]
+FL90_DEVI uint32_t foldBpv8(uint32_t c, float thOff) {   // (#1042/#1043: (64 - 8c) x 2^-24 at thOff=6.5, (80 - 8c) x 2^-24 at <=4.5; code <= 124)
   uint32_t b;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00500050u));
+  const uint32_t add = (thOff > 4.5f) ? 0x00400040u : 0x00500050u;
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(add));
   return b;
 }
 FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {
@@ -1133,7 +1135,7 @@ FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc<true>& acc, __half2& threshol
       acc.scaleH(__low2half2(sch), __high2half2(sch));
     }
     threshold = __hadd2(cNew, kOff);
-    bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+    bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -4014,7 +4016,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EF == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && p.use195);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4173,7 +4175,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && p.use195);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4654,7 +4656,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -4671,7 +4673,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -4717,7 +4719,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -4734,7 +4736,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
         }
         wgWait0(); fenceR(C); accPrev.fence();                 // (PV0 retired: C and the first row's accumulator are free)
         loadBiasT(1, t, s, C, W64, std::false_type{});
@@ -4923,7 +4925,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5642,7 +5644,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-        const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+        const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
         const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
         __half2 cOld = kLow;
         if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -5659,7 +5661,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+        bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
         peaks = cNew;
       }
       // 2. Issue 4x LDSM for next Q-tile RIGHT BEFORE 16x ex2h2Fold192s + 4x PV!
@@ -5694,7 +5696,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5796,7 +5798,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-            const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+            const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
             const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
             __half2 cOld = kLow;
             if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -5813,7 +5815,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               acc.scaleH(__low2half2(sch), __high2half2(sch));
             }
             threshold = __hadd2(cNew, kOff);
-            bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+            bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
           }
           const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
           const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -5999,7 +6001,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t sBaseR = startBaseBs + (uint32_t)r * startStepR;
         if constexpr (!BS16_INTERLEAVE) {
           uint32_t ovfTmp = 0u;
-          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? true : p.use195) ? 8.5f : 4.5f);
+          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
           if (ovfTmp) {
             if (ovfTmp & 0x00008000u) ovfPack |= (1u << (2 * r));
             if (ovfTmp & 0x80000000u) ovfPack |= (2u << (2 * r));
@@ -6013,7 +6015,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6030,7 +6032,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -6094,7 +6096,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6111,7 +6113,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
         }
           const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
           const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -6345,7 +6347,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-                const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+                const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
                 const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
                 __half2 cOld = kLow;
                 if constexpr (!IS_FIRST) { cOld = __hsub2(thresh2, kOff); both = __hmax2_nan(both, cOld); }
@@ -6362,7 +6364,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                   a2.scaleH(__low2half2(sch), __high2half2(sch));
                 }
                 thresh2 = __hadd2(cNew, kOff);
-                bFold2 = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+                bFold2 = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
               }
               const uint32_t b0 = asU32(__low2half2(asH2(bFold2)));
               const uint32_t b1 = asU32(__high2half2(asH2(bFold2)));
@@ -8328,7 +8330,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
       }
       loadBiasOnly(tqNext, t, s, Snext, widthTag, lastTag);
       __syncwarp();
@@ -8395,7 +8397,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
       }
       barWait(full + sNext, phNext);                 // (claude PREB_NEXT: the next STEP's first bias tile, early, as PreB does within a step)
       loadBiasOnly(0, tNext, sNext, Snext, nextWidthTag, nextLastTag);
@@ -8501,7 +8503,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
+        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
       }
       if constexpr (NEXT_STAGE) {   // (the next stage's held blocks; the old ones died with row 3's seed)
         barWait(full + sQK, phNext);
@@ -10272,7 +10274,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               p.outSc = pl8.outScale();
               p.use195 = pl8.use195;
-              p.pv8Th = CONF_LAST_BLOCK ? 2.5f : (p.n > 1400 ? 3.5f : 4.5f);   // (common.cuh CONF_LAST_BLOCK; above 1,400: fl195Max8)
+              static const bool pv8Th65 = !(getenv("AF3_PV8_65") && !atoi(getenv("AF3_PV8_65")));
+              p.pv8Th = CONF_LAST_BLOCK ? 2.5f : (p.n > 1400 ? 3.5f : ((lfmath::allowApprox2() && pv8Th65) ? 6.5f : 4.5f));   // (#1042/#1043 a2-only; CONF_LAST_BLOCK / >1400 keep 80)
               p.use246 = pl8.use246;
               p.kvf = kvFirst(true, pl8.mode == 3);
               vsg.ok = true;

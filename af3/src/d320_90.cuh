@@ -179,16 +179,19 @@ inline void launchF16Tile320x128_5Wg(const half* x, const half* wKMajorPerm32, h
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM;
   const dim3 gr((unsigned)p.mTiles, (unsigned)(N / BN));
+  const bool useCl = zyCl12On() && (gr.y % 2) == 0;
   if (dgHaccOn(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16Tile320x128_5WgZeroYK<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
-    pdlLaunch(f16Tile320x128_5WgZeroYK<ST, KFIX, true>, gr, dim3(640), smem, p);
+    if (useCl) pdlLaunchCl2D(f16Tile320x128_5WgZeroYK<ST, KFIX, true>, gr, dim3(1, 2, 1), dim3(640), smem, p);
+    else       pdlLaunch(f16Tile320x128_5WgZeroYK<ST, KFIX, true>, gr, dim3(640), smem, p);
     return;
   }
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(f16Tile320x128_5WgZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-  pdlLaunch(f16Tile320x128_5WgZeroYK<ST, KFIX>, gr, dim3(640), smem, p);
+  if (useCl) pdlLaunchCl2D(f16Tile320x128_5WgZeroYK<ST, KFIX>, gr, dim3(1, 2, 1), dim3(640), smem, p);
+  else       pdlLaunch(f16Tile320x128_5WgZeroYK<ST, KFIX>, gr, dim3(640), smem, p);
 }
 // 16a2 HACC only (--approx=0/1 and the f32 overflow retry keep the existing forms); one full wave: M 6337..7040 on 132 SMs (Bench7 1400).
 // Timed on 132-SM cards only: on 114 SMs (H100 PCIe) the one-wave window moves to M 5377..6080, untimed, so those keep 192x256.
@@ -208,5 +211,7 @@ inline void launchF16Tile320x128_5WgFuseRes(const half* x, const half* wKMajorPe
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = fr.liveM;
   p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff; p.ldg = fr.ldg; p.period = fr.period; p.aProp = fr.aProp;
-  pdlLaunch(fn, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(640), smem, p);
+  const dim3 gr((unsigned)p.mTiles, (unsigned)(N / BN));
+  if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fn, gr, dim3(1, 2, 1), dim3(640), smem, p);
+  else                               pdlLaunch(fn, gr, dim3(640), smem, p);
 }

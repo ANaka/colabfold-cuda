@@ -4362,7 +4362,19 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
         p3.mTiles = m192; p3.nTiles = n256; p3.numTiles = m192 * n256;
         static LF_TLS bool a3 = false;
         if (!a3) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg192x256K<4, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); a3 = true; }
-        pdlLaunch(upSwigluF16_3Wg192x256K<4, KFIX, 1>, dim3((unsigned)m192, (unsigned)n256), dim3(384), smem3, p3);
+        static const bool upCl12 = !(getenv("AF3_UP_CL12") && !atoi(getenv("AF3_UP_CL12")));
+        if (upCl12 && (n256 % 2) == 0 && pdlNow()) {
+          cudaLaunchConfig_t cfg{};
+          cfg.gridDim = dim3((unsigned)m192, (unsigned)n256); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = smem3; cfg.stream = STREAM;
+          cudaLaunchAttribute at[2]{};
+          at[0].id = cudaLaunchAttributeClusterDimension;
+          at[0].val.clusterDim.x = 1; at[0].val.clusterDim.y = 2; at[0].val.clusterDim.z = 1;
+          at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[1].val.programmaticStreamSerializationAllowed = 1;
+          cfg.attrs = at; cfg.numAttrs = 2;
+          CK(cudaLaunchKernelEx(&cfg, upSwigluF16_3Wg192x256K<4, KFIX, 1>, p3));
+        } else {
+          pdlLaunch(upSwigluF16_3Wg192x256K<4, KFIX, 1>, dim3((unsigned)m192, (unsigned)n256), dim3(384), smem3, p3);
+        }
         return;
       }
     }
