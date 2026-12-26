@@ -2150,6 +2150,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_MXFP8_TRANS_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8trans12host.cuh"
 #endif
+#include "mx8wide12.h"
+#if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+#include "mx8wide12host.cuh"
+#endif
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
@@ -2171,6 +2175,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // (an FP8 card at 128 channels under --approx: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form; else the f16 fused kernel)
 #if LF_MXFP8_TRANS_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && mx8tr12::run(x, rows, C, I, pre)) return;
+#endif
+#if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8w12::run(x, into(x), rows, C, I, pre)) return;
 #endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
