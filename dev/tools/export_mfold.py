@@ -74,20 +74,24 @@ FRAME = {"contactsV1": "<contacts-v1>", "beginSequence": "<begin_sequence>", "be
          "contact": "<contact>", "end": "<end>", "nTerm": "<n-term>", "cTerm": "<c-term>", "unk": "<UNK>"}
 
 
+def shard_paths(path):
+    return glob.glob(os.path.join(glob.escape(os.fspath(path)), "*.safetensors"))
+
+
 def find_checkpoint(path, prefix=None):
     """<path> itself or a cached download subfolder if it holds the checkpoint, else download the HF bucket folder."""
     prefix = PREFIX if prefix is None else prefix
-    if glob.glob(os.path.join(path, "*.safetensors")):
+    if shard_paths(path):
         return path
     cached_root = os.path.join(path, prefix)
-    if glob.glob(os.path.join(cached_root, "*.safetensors")):
+    if shard_paths(cached_root):
         return cached_root
     if os.path.isdir(cached_root):
         cached_steps = []
         for entry in os.listdir(cached_root):
             m = re.fullmatch(r"step-(\d+)", entry)
             cand = os.path.join(cached_root, entry)
-            if m and os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.safetensors")):
+            if m and os.path.isdir(cand) and shard_paths(cand):
                 cached_steps.append((int(m.group(1)), cand))
         if cached_steps:
             return max(cached_steps, key=lambda item: item[0])[1]
@@ -106,7 +110,7 @@ def find_checkpoint(path, prefix=None):
 def read_tensors(path):
     from safetensors.numpy import load_file
     t = {}
-    for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+    for f in sorted(shard_paths(path)):
         t.update(load_file(f))
     if not t:
         raise SystemExit("no *.safetensors in %s" % path)
