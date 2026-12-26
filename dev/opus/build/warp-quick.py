@@ -2706,8 +2706,12 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     require("#define LF_TLS\n" in c, "Unexpected driver storage model for STREAM")
     src = zy16_host(s) + "#include <type_traits>\n#include <array>\n#include <cstddef>\n"
     shift = "inline float tokPv8Shift()" in s and not (short or r4 or full)
-    if shift or (not vt and not r4 and "lfmath::allowApprox2" in s):
+    # C287's S192 gate also reaches R4, which does not pull in tokPv8Shift.
+    guards = block(s, "inline void runR4OneWave(", "\n}") if r4 else s
+    if shift or (not vt and "lfmath::allowApprox2" in guards):
         src += level2_guard(c)
+    if not vt and "fp8TriHopper(" in guards:
+        src += "bool fp8TriHopper();\n"
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += "\nnamespace tc5a {\n" + block(tc, "using EncodeFn =", ";") + "EncodeFn encoder();\n}\n"
