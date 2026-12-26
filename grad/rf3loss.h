@@ -112,6 +112,18 @@ inline int binOf(double v, double maxValue, int n) {
   int b = 0; for (int k = 0; k < n - 1; ++k) b += w + (maxValue - 2 * w) * k / (n - 2) <= v;
   return b;
 }
+
+namespace detail {
+inline bool finiteXYZ(const std::vector<double>& xyz, size_t atom) {
+  if (atom >= xyz.size() / 3) return false;
+  const size_t i = atom * 3;
+  return std::isfinite(xyz[i]) && std::isfinite(xyz[i + 1]) && std::isfinite(xyz[i + 2]);
+}
+inline bool resolvedXYZ(int atom, const std::vector<double>& gm, const std::vector<double>& xt) {
+  return atom >= 0 && (size_t)atom < gm.size() && gm[atom] > 0 && finiteXYZ(xt, atom);
+}
+}  // namespace detail
+
 // RF3's crop cap (atomworks crop.py resize_crop_info_if_too_many_atoms, max_atoms_in_crop 5000), after either crop and
 // with none: past maxAtoms atoms, the tokens nearest the crop's centre atom - a spatial crop's (its centre token's centre
 // atom), else the mean of the kept tokens' centres - while their atoms fit. A token's centre its centre atom (CA, C1',
@@ -126,7 +138,8 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
   if (atomsIn) *atomsIn = atoms;
   if (atoms <= maxAtoms) return keep;
   auto cAtom = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
-  auto resolved = [&](int t) { const int a = cAtom(t); return a >= 0 && gm[a] > 0; };
+  // Keep missing and non-finite centres on the unresolved path. NaN is not a valid sort key.
+  auto resolved = [&](int t) { return detail::resolvedXYZ(cAtom(t), gm, xt); };
   double c[3] = {0, 0, 0}; bool cOk = true;
   if (centre >= 0) {
     if (centre >= L.n || !resolved(centre)) cOk = false;
@@ -137,8 +150,11 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
   for (size_t k = 0; k < keep.size(); ++k) {
     double d = std::numeric_limits<double>::infinity();
     if (cOk && resolved(keep[k])) {
-      d = 0; for (int q = 0; q < 3; ++q) { const double e = xt[(size_t)cAtom(keep[k]) * 3 + q] - c[q]; d += e * e; }
-      d = std::sqrt(d);
+      const size_t i = (size_t)cAtom(keep[k]) * 3;
+      const double dx = xt[i] - c[0], dy = xt[i + 1] - c[1], dz = xt[i + 2] - c[2];
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      // Keep the usual rounding, but avoid false ties with zero or infinity when squaring loses range.
+      d = std::isnormal(d2) ? std::sqrt(d2) : std::hypot(std::hypot(dx, dy), dz);
     }
     by.push_back({d, k});
   }
@@ -399,10 +415,11 @@ inline void rigidFrom3(const double* N, const double* Ca, const double* C, doubl
 template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   std::vector<char> fi(n, 0), tj(n, 0);
+  // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
+  auto usable = [&](int a) { return detail::resolvedXYZ(a, gm, xt) && detail::finiteXYZ(x, a); };
   for (int t = 0; t < n; ++t) {
-    fi[t] = F.has[t] && F.f[t][0] >= 0 && F.f[t][1] >= 0 && F.f[t][2] >= 0 &&
-            gm[F.f[t][0]] > 0 && gm[F.f[t][1]] > 0 && gm[F.f[t][2]] > 0;
-    tj[t] = F.ca[t] >= 0 && gm[F.ca[t]] > 0;
+    fi[t] = F.has[t] && usable(F.f[t][0]) && usable(F.f[t][1]) && usable(F.f[t][2]);
+    tj[t] = usable(F.ca[t]);
   }
   double cnt = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) cnt += fi[i] && tj[j];
   const double den = cnt + 1e-6;
