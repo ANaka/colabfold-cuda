@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
 #include "of3perm.h"
 
@@ -144,6 +145,7 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   auto resolved = [&](int i, size_t p) { return P.gm[atomsOf[i][p]] > 0; };
   std::map<int, double> nmod;
   for (int i : iids) { double c = 0; for (size_t p = 0; p < atomsOf[i].size(); ++p) c += inCrop(i, p); nmod[i] = c; }
+  if (iids.empty()) return;   // no source to align, as for an empty transform list
   int src = iids[0]; for (int i : iids) if (nmod[i] > nmod[src]) src = i;
   auto T = [&](int i, size_t p) { std::array<double, 3> v; for (int q = 0; q < 3; ++q) v[q] = P.xt[atomsOf[i][p] * 3 + q]; return v; };
   auto X = [&](int i, size_t p) { std::array<double, 3> v; for (int q = 0; q < 3; ++q) v[q] = x[(size_t)cropAt[atomsOf[i][p]] * 3 + q]; return v; };
@@ -187,25 +189,32 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return byEquiv[a] < byEquiv[b]; });
   double bestCost = 0; std::map<int, int> best;
   for (int t = 0; t < nT; ++t) {
-    double cost = 0; std::map<int, int> asg; for (int i : toAssign) asg[i] = i;
+    double cost = 0; std::map<int, int> asg;
     for (int e_ : order) {
       const auto& in = byEnt[e_];
       const int nI = (int)in.size();
       int nRes = 0; for (int i : in) nRes += nmod[i] > 0;
+      if (!nRes) continue;
+      const double unavailable = std::numeric_limits<double>::infinity();
       std::vector<double> w((size_t)nI * nI);
       for (int a = 0; a < nI; ++a) for (int b = 0; b < nI; ++b) {
         const double v = dist[(size_t)t * N * N + (size_t)idx[in[a]] * N + idx[in[b]]];
-        w[(size_t)a * nI + b] = std::isnan(v) ? 1e9 : v;
+        w[(size_t)a * nI + b] = std::isfinite(v) ? v : unavailable;
       }
+      // Swap sources in a full permutation. If comparable centres run out,
+      // an unmatched copy cannot keep a source already claimed by a match.
+      std::vector<int> source = in;
       for (int k = 0; k < nRes; ++k) {
         size_t pn = 0; for (size_t u = 1; u < w.size(); ++u) if (w[u] < w[pn]) pn = u;
-        if (w[pn] == 1e9) break;
+        if (w[pn] == unavailable) break;
         cost += w[pn] * nmod[in[k]];
         const int iNat = (int)(pn / nI), iPred = (int)(pn % nI);
-        asg[in[iPred]] = in[iNat];
-        for (int b = 0; b < nI; ++b) w[(size_t)iNat * nI + b] = 1e6;
-        for (int a = 0; a < nI; ++a) w[(size_t)a * nI + iPred] = 1e6;
+        auto owner = std::find(source.begin(), source.end(), in[iNat]);
+        std::swap(source[iPred], *owner);
+        for (int b = 0; b < nI; ++b) w[(size_t)iNat * nI + b] = unavailable;
+        for (int a = 0; a < nI; ++a) w[(size_t)a * nI + iPred] = unavailable;
       }
+      for (int b = 0; b < nI; ++b) if (nmod[in[b]] > 0) asg[in[b]] = source[b];
     }
     if (t == 0 || cost < bestCost) { bestCost = cost; best = asg; }
   }
@@ -233,14 +242,29 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
     if (it == P.perms.end() || it->second.size() < 2) continue;
     std::map<std::string, int> slot;
     for (int a : ts) for (int k = 0; k < D; ++k) { const auto& nm = P.name[(size_t)keep[a] * D + k]; if (!nm.empty()) slot[nm] = a * D + k; }
-    std::vector<std::vector<int>> g;
-    for (const auto& naming : it->second) {
-      std::vector<int> row; bool ok = true;
-      for (size_t q = 0; q < naming.size() && ok; ++q) {
-        if (!slot.count(it->second[0][q])) continue;   // (an atom of the component that the residue lacks: an amino acid's OXT)
-        if ((ok = slot.count(naming[q]))) row.push_back(slot[naming[q]]);
+    // Project the identity once, omitting absent atoms (e.g. OXT). Each
+    // alternative must permute exactly these slots in the crop.
+    const auto& base = it->second.front();
+    std::vector<size_t> cols;
+    std::vector<std::vector<int>> g(1);
+    for (size_t q = 0; q < base.size(); ++q) {
+      auto s = slot.find(base[q]);
+      if (s == slot.end()) continue;
+      cols.push_back(q); g[0].push_back(s->second);
+    }
+    const std::set<int> members(g[0].begin(), g[0].end());
+    if (members.empty() || members.size() != cols.size()) continue;
+    for (size_t j = 1; j < it->second.size(); ++j) {
+      const auto& naming = it->second[j];
+      if (naming.size() != base.size()) continue;
+      auto remaining = members;
+      std::vector<int> row;
+      for (size_t q : cols) {
+        auto s = slot.find(naming[q]);
+        if (s == slot.end() || !remaining.erase(s->second)) break;
+        row.push_back(s->second);
       }
-      if (ok) g.push_back(row);
+      if (remaining.empty()) g.push_back(std::move(row));
     }
     if (g.size() > 1) out.push_back(g);
   }
