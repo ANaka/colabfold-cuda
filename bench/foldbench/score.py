@@ -22,6 +22,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 
 import biotite.structure.io.pdbx as pdbx
 
@@ -220,12 +221,23 @@ for t in present:
     summed.append(t)
 if not summed:
     sys.exit("no task has a scored target")
-r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
-                    "--output_path", os.path.join(run, "summary.csv"), "--algorithm_names", NAME,
-                    "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
-open(os.path.join(ev, "summary.log"), "w").write(r.stdout + r.stderr)
-if r.returncode:
-    sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
+# A successful exit alone cannot distinguish a new summary from one left by a previous run.
+with tempfile.TemporaryDirectory(dir=run) as tmp:
+    summary = os.path.join(tmp, "summary.csv")
+    r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
+                        "--output_path", summary, "--algorithm_names", NAME,
+                        "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
+    with open(os.path.join(ev, "summary.log"), "w") as log:
+        log.write(r.stdout + r.stderr)
+    if r.returncode:
+        sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
+    if not os.path.isfile(summary):
+        sys.exit(f"task_score_summary.py did not write summary.csv: see {ev}/summary.log")
+    with open(summary) as f:
+        summary_text = f.read()
+    if not summary_text.strip():
+        sys.exit(f"task_score_summary.py wrote an empty summary.csv: see {ev}/summary.log")
+    os.replace(summary, os.path.join(run, "summary.csv"))
 
 # an unscored one FoldBench cannot score even with the crystal as the prediction (7uyn's modified DNA: DockQ v2 fails on
 # the crystal against itself; 8ork's selenomethionines, which every AF3-family model writes as MET) is no model's
@@ -275,7 +287,7 @@ with open(os.path.join(run, "coverage.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(cov[0]))
     w.writeheader()
     w.writerows(cov)
-print(open(os.path.join(run, "summary.csv")).read())
+print(summary_text)
 for c in cov:
     print(f"{c['task']:28s} scored {c['scored']} of {c['asked']}"
           + (f"  ({c['unscorable']} unscorable, even the crystal as an AF3-family model writes it: {c['unscorable_ids']})" if c["unscorable"] else ""))

@@ -39,6 +39,9 @@ def has_output(out):
 
 
 def clear_stale_outputs(out_dir, pdb_id):
+    # Only the generated sample patterns are globs. A run such as run[1] must never match run1.
+    out_dir = glob.escape(os.fspath(out_dir))
+    pdb_id = glob.escape(pdb_id)
     patterns = (
         f"{pdb_id}.cif",
         f"{pdb_id}_ranking_scores.csv",

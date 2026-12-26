@@ -104,7 +104,7 @@ CCD = chemical_components.Ccd()
 os.makedirs(os.path.join(args.out, "jobs"), exist_ok=True)
 
 tasks = {}
-for path in sorted(glob.glob(os.path.join(args.foldbench, "targets", "*.csv"))):
+for path in sorted(glob.glob(os.path.join(glob.escape(args.foldbench), "targets", "*.csv"))):
     task = os.path.basename(path)[:-4]
     for row in csv.DictReader(open(path)):
         tasks.setdefault(row["pdb_id"], set()).add(task)
