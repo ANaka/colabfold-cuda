@@ -221,10 +221,11 @@ struct AtomBlockCache {
   bool chained = false;     // the keys' adaptive LN reads the normalised queries (OpenDDE, protenix2)
 };
 // Native SM90 FP8 atom attention (8a2 --approx=2 multi-wave): 512 B/atom qg8/kv8 + atomAttentionWg90E8K. AF3_ATOM_E8=0: off.
-inline bool atomAttE8On() {
+inline bool atomAttE8Env() {
   static const bool on = !(getenv("AF3_ATOM_E8") && !atoi(getenv("AF3_ATOM_E8")));
   return on;
 }
+inline bool atomAttE8On() { return atomAttE8Env() && !lfmath::DIFF_LATE_1A; }
 inline std::map<const half*, const float*>& atomQBiasByWq() {
   static LF_TLS std::map<const half*, const float*> m;
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { m.clear(); }), true);
@@ -304,7 +305,7 @@ inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond,
       packAtomScSh16K<<<blocks(n4), 256, 0, STREAM>>>(c.qScale, c.qShift, c.qScSh16, n4);
       packAtomScSh16K<<<blocks(n4), 256, 0, STREAM>>>(c.kScale, c.kShift, c.kScSh16, n4);
     }
-    if (fp8TriHopper() && lfmath::allowApprox2() && atomAttE8On() && !M.flag(B + ".keyMaskedAtomAttention")) {
+    if (fp8TriHopper() && lfmath::allowApprox2() && atomAttE8Env() && !M.flag(B + ".keyMaskedAtomAttention")) {
       if (hasW(B + ".qProjection") && hasW(B + ".qBias") && !hasW(B + ".queryLayerNormScale"))
         atomQBiasByWq()[Wh(B + ".qProjection")] = W(B + ".qBias");
     }
@@ -2140,6 +2141,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
             (!wgWantF16 || haccOk))
           wgPlan = atomwg::plan(sh.subsets, sh.keys, sh.queries, q1);
         if (gotOut8 && wgPlan.ok) {
+          lfmath::ATOM_E8_USED = true;
           atomwg::ParamsE8 wp8{};
           wp8.mKv8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<uint8_t*>(kvAtomAll),
                                 {256, (uint64_t)wgPlan.rows, (uint64_t)NS},

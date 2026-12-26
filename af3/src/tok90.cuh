@@ -613,6 +613,15 @@ inline bool tokUseR3_400(int n, int heads, size_t rows, int sms) {
 inline bool tokR4FullEnv()     { static const bool v = !(getenv("AF3_TOK_R4_FULL") && !atoi(getenv("AF3_TOK_R4_FULL"))); return v; }
 inline bool tokR4FullS192Env() { static const bool v = !getenv("AF3_TOK_R4_FULL_S192") || atoi(getenv("AF3_TOK_R4_FULL_S192")) > 0; return v; }
 inline bool tokR4_128Env()     { static const bool v = !(getenv("AF3_TOK_R4_128") && atoi(getenv("AF3_TOK_R4_128")) <= 0); return v; }
+// (#1095 / #1119a: S192 anchor in 16a2, and opt-in AF3_TOK_S192_8A2=1 in 8a2 short-length R3/R4 one-wave kernels)
+inline float tokS192DVal(float e8, bool allow8a2 = false) {
+  static const bool on8a2 = getenv("AF3_TOK_S192_8A2") && atoi(getenv("AF3_TOK_S192_8A2")) != 0;
+  const bool ok = lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                  ((e8 == 0.f && !fp8TriHopper()) || (allow8a2 && on8a2 && fp8TriHopper()));
+  if (!ok) return 18.f;
+  static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10;
+  return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f);
+}
 inline bool tokR4LongTail(int n) { return (n + 63) / 64 == 4 && n - 3 * 64 > 16; }   // four 64-key tiles, more than 16 keys in the last
 inline bool tokUseR4_200(int n, int heads, size_t rows, int sms) {
   return tokR4_200Env() && sms >= 132 && rows == 5 && heads == 16 && (n + 63) / 64 == 4 &&
@@ -2849,7 +2858,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   p.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = (p.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = tokS192DVal(p.e8, true); TOK90_RAN = true;
   p.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
@@ -4626,7 +4635,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
   pt.out = out; pt.qBias = qBias; pt.outRowStride = (size_t)n * W; pt.outPosStride = W;
-  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.halfEpi = tokH2EpiOn(); pt.s192D = (pt.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
+  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.halfEpi = tokH2EpiOn(); pt.s192D = tokS192DVal(pt.e8, true); TOK90_RAN = true;
   pt.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   pt.biasPre = biasPre && TOK90_BIASPRE;
@@ -6808,6 +6817,13 @@ FL90_DEVI void mmaO56_E8(uint32_t (&d)[14], const uint32_t* a, uint64_t b) {
                  "+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13])
                : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"l"(b));
 }
+FL90_DEVI void mmaO56_E5E4(uint32_t (&d)[14], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n56k32.f16.e5m2.e4m3 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13}, {%14,%15,%16,%17}, %18, 1, 1, 1;\n"
+               : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),
+                 "+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13])
+               : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"l"(b));
+}
 FL90_DEVI uint32_t ex2_e4m3_pack4(uint32_t sLo, uint32_t sHi, uint32_t b) {
   uint32_t r0, r1, out;
   asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r0) : "r"(sLo), "r"(0x00080008u), "r"(b));
@@ -6815,7 +6831,18 @@ FL90_DEVI uint32_t ex2_e4m3_pack4(uint32_t sLo, uint32_t sHi, uint32_t b) {
   asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(out) : "r"(r0), "r"(r1));
   return out;
 }
+FL90_DEVI uint32_t ex2_e5m2_pack4(uint32_t sLo, uint32_t sHi, uint32_t b) {
+  uint32_t r0, r1, out;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r0) : "r"(sLo), "r"(0x00040004u), "r"(b));
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r1) : "r"(sHi), "r"(0x00040004u), "r"(b));
+  asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(out) : "r"(r0), "r"(r1));
+  return out;
+}
 #endif
+inline bool tokPv8E5On() {
+  static const bool on = !(getenv("AF3_TOK_PV8_E5") && !atoi(getenv("AF3_TOK_PV8_E5")));
+  return on;
+}
 
 struct Lay6WgVT {
   static constexpr int NST = 4;
@@ -6830,7 +6857,7 @@ struct Lay6WgVT {
 };
 static_assert(Lay6WgVT::BYTES <= 232448, "Lay6WgVT smem");
 
-template <bool E8, int LAST_W, bool QK8 = false>
+template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay6WgVT::THREADS, 1) tok90_6wg_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay6WgVT;
@@ -7068,27 +7095,36 @@ __global__ void __launch_bounds__(Lay6WgVT::THREADS, 1) tok90_6wg_pv8tK(const __
 #pragma unroll
           for (int et = 0; et < 7; ++et) { acc[2 * et] = asU32(__hmul2(asH2(acc[2 * et]), c0h)); acc[2 * et + 1] = asU32(__hmul2(asH2(acc[2 * et + 1]), c1h)); }
         }
-        threshold = __halves2half2(__float2half_rd(uf.x + 14.5f), __float2half_rd(uf.y + 14.5f));
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80088008u));
+        threshold = __halves2half2(__float2half_rd(uf.x + (PV8_E5 ? 22.5f : 14.5f)), __float2half_rd(uf.y + (PV8_E5 ? 22.5f : 14.5f)));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
         peaks = uNew;
       }
       const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+      auto pk4 = [&](uint32_t lo, uint32_t hi, uint32_t b) __attribute__((always_inline)) {
+        if constexpr (PV8_E5) return ex2_e5m2_pack4(lo, hi, b);
+        else                  return ex2_e4m3_pack4(lo, hi, b);
+      };
       uint32_t p8[8];
-      p8[0] = ex2_e4m3_pack4(S[0], S[2], b0); p8[1] = ex2_e4m3_pack4(S[1], S[3], b1);
+      p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
       if constexpr (keys >= 32) {
-        p8[2] = ex2_e4m3_pack4(S[4], S[6], b0); p8[3] = ex2_e4m3_pack4(S[5], S[7], b1);
+        p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1);
       } else { p8[2] = 0u; p8[3] = 0u; }
       if constexpr (keys == 64) {
-        p8[4] = ex2_e4m3_pack4(S[8], S[10], b0);  p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
-        p8[6] = ex2_e4m3_pack4(S[12], S[14], b0); p8[7] = ex2_e4m3_pack4(S[13], S[15], b1);
+        p8[4] = pk4(S[8], S[10], b0);  p8[5] = pk4(S[9], S[11], b1);
+        p8[6] = pk4(S[12], S[14], b0); p8[7] = pk4(S[13], S[15], b1);
       } else if constexpr (keys == 48) {
-        p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
+        p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
         p8[6] = 0u; p8[7] = 0u;
       } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
       fenceR14(acc); fenceR(p8); wgFence();
       const uint32_t vLo = vd0 + cSD;
-      mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
-      if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+      if constexpr (PV8_E5) {
+        mmaO56_E5E4(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+        if constexpr (keys > 32) mmaO56_E5E4(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+      } else {
+        mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+        if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+      }
       wgCommit(); wgWait0(); fenceR14(acc);
       if (lane == 0) barArrive(empty + cs);
       if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
@@ -7170,7 +7206,7 @@ struct Lay5WgVT {
 };
 static_assert(Lay5WgVT::BYTES <= 232448, "Lay5WgVT smem");
 
-template <bool E8, int LAST_W, bool QK8 = false>
+template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay5WgVT::THREADS, 1) tok90_5wg_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay5WgVT;
@@ -7353,27 +7389,36 @@ __global__ void __launch_bounds__(Lay5WgVT::THREADS, 1) tok90_5wg_pv8tK(const __
 #pragma unroll
           for (int et = 0; et < 7; ++et) { acc[2 * et] = asU32(__hmul2(asH2(acc[2 * et]), c0h)); acc[2 * et + 1] = asU32(__hmul2(asH2(acc[2 * et + 1]), c1h)); }
         }
-        threshold = __halves2half2(__float2half_rd(uf.x + 14.5f), __float2half_rd(uf.y + 14.5f));
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80088008u));
+        threshold = __halves2half2(__float2half_rd(uf.x + (PV8_E5 ? 22.5f : 14.5f)), __float2half_rd(uf.y + (PV8_E5 ? 22.5f : 14.5f)));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
         peaks = uNew;
       }
       const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+      auto pk4 = [&](uint32_t lo, uint32_t hi, uint32_t b) __attribute__((always_inline)) {
+        if constexpr (PV8_E5) return ex2_e5m2_pack4(lo, hi, b);
+        else                  return ex2_e4m3_pack4(lo, hi, b);
+      };
       uint32_t p8[8];
-      p8[0] = ex2_e4m3_pack4(S[0], S[2], b0); p8[1] = ex2_e4m3_pack4(S[1], S[3], b1);
+      p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
       if constexpr (keys >= 32) {
-        p8[2] = ex2_e4m3_pack4(S[4], S[6], b0); p8[3] = ex2_e4m3_pack4(S[5], S[7], b1);
+        p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1);
       } else { p8[2] = 0u; p8[3] = 0u; }
       if constexpr (keys == 64) {
-        p8[4] = ex2_e4m3_pack4(S[8], S[10], b0);  p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
-        p8[6] = ex2_e4m3_pack4(S[12], S[14], b0); p8[7] = ex2_e4m3_pack4(S[13], S[15], b1);
+        p8[4] = pk4(S[8], S[10], b0);  p8[5] = pk4(S[9], S[11], b1);
+        p8[6] = pk4(S[12], S[14], b0); p8[7] = pk4(S[13], S[15], b1);
       } else if constexpr (keys == 48) {
-        p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
+        p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
         p8[6] = 0u; p8[7] = 0u;
       } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
       fenceR14(acc); fenceR(p8); wgFence();
       const uint32_t vLo = vd0 + cSD;
-      mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
-      if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+      if constexpr (PV8_E5) {
+        mmaO56_E5E4(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+        if constexpr (keys > 32) mmaO56_E5E4(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+      } else {
+        mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+        if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+      }
       wgCommit(); wgWait0(); fenceR14(acc);
       if (lane == 0) barArrive(empty + cs);
       if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
@@ -7454,7 +7499,7 @@ struct Lay7WgVT {
 };
 static_assert(Lay7WgVT::BYTES <= 232448, "Lay7WgVT smem");
 
-template <bool E8, int LAST_W, bool QK8 = false>
+template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay7WgVT;
@@ -7708,26 +7753,35 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
 #pragma unroll
         for (int et = 0; et < 7; ++et) { acc[2 * et] = asU32(__hmul2(asH2(acc[2 * et]), c0h)); acc[2 * et + 1] = asU32(__hmul2(asH2(acc[2 * et + 1]), c1h)); }
       }
-      threshold = __halves2half2(__float2half_rd(uf.x + 14.5f), __float2half_rd(uf.y + 14.5f));
-      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80088008u));
+      threshold = __halves2half2(__float2half_rd(uf.x + (PV8_E5 ? 22.5f : 14.5f)), __float2half_rd(uf.y + (PV8_E5 ? 22.5f : 14.5f)));
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
       peaks = uNew;
     }
     const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+    auto pk4 = [&](uint32_t lo, uint32_t hi, uint32_t b) __attribute__((always_inline)) {
+      if constexpr (PV8_E5) return ex2_e5m2_pack4(lo, hi, b);
+      else                  return ex2_e4m3_pack4(lo, hi, b);
+    };
     uint32_t p8[8];
-    p8[0] = ex2_e4m3_pack4(S[0], S[2], b0); p8[1] = ex2_e4m3_pack4(S[1], S[3], b1);
-    if constexpr (keys >= 32) { p8[2] = ex2_e4m3_pack4(S[4], S[6], b0); p8[3] = ex2_e4m3_pack4(S[5], S[7], b1); }
+    p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
+    if constexpr (keys >= 32) { p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1); }
     else { p8[2] = 0u; p8[3] = 0u; }
     if constexpr (keys == 64) {
-      p8[4] = ex2_e4m3_pack4(S[8], S[10], b0);  p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
-      p8[6] = ex2_e4m3_pack4(S[12], S[14], b0); p8[7] = ex2_e4m3_pack4(S[13], S[15], b1);
+      p8[4] = pk4(S[8], S[10], b0);  p8[5] = pk4(S[9], S[11], b1);
+      p8[6] = pk4(S[12], S[14], b0); p8[7] = pk4(S[13], S[15], b1);
     } else if constexpr (keys == 48) {
-      p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
+      p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
     fenceR14(acc); fenceR(p8); wgFence();
     const uint32_t vLo = vd0 + cSD;
-    mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
-    if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    if constexpr (PV8_E5) {
+      mmaO56_E5E4(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+      if constexpr (keys > 32) mmaO56_E5E4(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    } else {
+      mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+      if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    }
     wgCommit(); wgWait0(); fenceR14(acc);
     if (lane == 0) barArrive(empty + cs);
     if (++cs == NST) { cs = 0; cph ^= 1u; cStOff = 0u; cSD = 0u; } else { cStOff += STAGE_B; cSD += STAGE_D; }
@@ -8988,7 +9042,7 @@ struct Lay5s3qVT {
 static_assert(Lay5s3qVT<false>::BYTES <= 232448, "Lay5s3qVT<false> smem");
 static_assert(Lay5s3qVT<true>::BYTES <= 232448, "Lay5s3qVT<true> smem");
 
-template <bool E8, int LAST_W, bool W4 = false, bool QK8 = false>
+template <bool E8, int LAST_W, bool W4 = false, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay5s3qVT<QK8>;
@@ -9417,25 +9471,34 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
 #pragma unroll
         for (int et = 0; et < 7; ++et) { acc[2 * et] = asU32(__hmul2(asH2(acc[2 * et]), c0h)); acc[2 * et + 1] = asU32(__hmul2(asH2(acc[2 * et + 1]), c1h)); }
       }
-      threshold = __halves2half2(__float2half_rd(uf.x + 14.5f), __float2half_rd(uf.y + 14.5f));
-      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80088008u));
+      threshold = __halves2half2(__float2half_rd(uf.x + (PV8_E5 ? 22.5f : 14.5f)), __float2half_rd(uf.y + (PV8_E5 ? 22.5f : 14.5f)));
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
       peaks = uNew;
     }
     const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+    auto pk4 = [&](uint32_t lo, uint32_t hi, uint32_t b) __attribute__((always_inline)) {
+      if constexpr (PV8_E5) return ex2_e5m2_pack4(lo, hi, b);
+      else                  return ex2_e4m3_pack4(lo, hi, b);
+    };
     uint32_t p8[8];
-    p8[0] = ex2_e4m3_pack4(S[0], S[2], b0); p8[1] = ex2_e4m3_pack4(S[1], S[3], b1);
-    if constexpr (keys >= 32) { p8[2] = ex2_e4m3_pack4(S[4], S[6], b0); p8[3] = ex2_e4m3_pack4(S[5], S[7], b1); }
+    p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
+    if constexpr (keys >= 32) { p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1); }
     else { p8[2] = 0u; p8[3] = 0u; }
     if constexpr (keys == 64) {
-      p8[4] = ex2_e4m3_pack4(S[8], S[10], b0);  p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
-      p8[6] = ex2_e4m3_pack4(S[12], S[14], b0); p8[7] = ex2_e4m3_pack4(S[13], S[15], b1);
+      p8[4] = pk4(S[8], S[10], b0);  p8[5] = pk4(S[9], S[11], b1);
+      p8[6] = pk4(S[12], S[14], b0); p8[7] = pk4(S[13], S[15], b1);
     } else if constexpr (keys == 48) {
-      p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
+      p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
     fenceR14(acc); fenceR(p8); wgFence();
-    mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
-    if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    if constexpr (PV8_E5) {
+      mmaO56_E5E4(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+      if constexpr (keys > 32) mmaO56_E5E4(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    } else {
+      mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+      if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    }
     wgCommit();
   };
 
@@ -10555,7 +10618,7 @@ struct Lay6Wg2qVT {
 };
 static_assert(Lay6Wg2qVT::BYTES <= 232448, "Lay6Wg2qVT #469v2 smem");
 
-template <int LAST_W>
+template <int LAST_W, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay6Wg2qVT;
@@ -10852,25 +10915,34 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
 #pragma unroll
         for (int et = 0; et < 7; ++et) { acc[2 * et] = asU32(__hmul2(asH2(acc[2 * et]), c0h)); acc[2 * et + 1] = asU32(__hmul2(asH2(acc[2 * et + 1]), c1h)); }
       }
-      threshold = __halves2half2(__float2half_rd(uf.x + 14.5f), __float2half_rd(uf.y + 14.5f));
-      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(0x80088008u));
+      threshold = __halves2half2(__float2half_rd(uf.x + (PV8_E5 ? 22.5f : 14.5f)), __float2half_rd(uf.y + (PV8_E5 ? 22.5f : 14.5f)));
+      asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(bFold) : "r"(asU32(__hmax2(uNew, kLow))), "r"(PV8_E5 ? 0x80048004u : 0x80088008u));
       peaks = uNew;
     }
     const uint32_t b0 = asU32(__low2half2(asH2(bFold))), b1 = asU32(__high2half2(asH2(bFold)));
+    auto pk4 = [&](uint32_t lo, uint32_t hi, uint32_t b) __attribute__((always_inline)) {
+      if constexpr (PV8_E5) return ex2_e5m2_pack4(lo, hi, b);
+      else                  return ex2_e4m3_pack4(lo, hi, b);
+    };
     uint32_t p8[8];
-    p8[0] = ex2_e4m3_pack4(S[0], S[2], b0); p8[1] = ex2_e4m3_pack4(S[1], S[3], b1);
-    if constexpr (keys >= 32) { p8[2] = ex2_e4m3_pack4(S[4], S[6], b0); p8[3] = ex2_e4m3_pack4(S[5], S[7], b1); }
+    p8[0] = pk4(S[0], S[2], b0); p8[1] = pk4(S[1], S[3], b1);
+    if constexpr (keys >= 32) { p8[2] = pk4(S[4], S[6], b0); p8[3] = pk4(S[5], S[7], b1); }
     else { p8[2] = 0u; p8[3] = 0u; }
     if constexpr (keys == 64) {
-      p8[4] = ex2_e4m3_pack4(S[8], S[10], b0);  p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
-      p8[6] = ex2_e4m3_pack4(S[12], S[14], b0); p8[7] = ex2_e4m3_pack4(S[13], S[15], b1);
+      p8[4] = pk4(S[8], S[10], b0);  p8[5] = pk4(S[9], S[11], b1);
+      p8[6] = pk4(S[12], S[14], b0); p8[7] = pk4(S[13], S[15], b1);
     } else if constexpr (keys == 48) {
-      p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
+      p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
     fenceR14(acc); fenceR(p8); wgFence();
-    mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
-    if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    if constexpr (PV8_E5) {
+      mmaO56_E5E4(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+      if constexpr (keys > 32) mmaO56_E5E4(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    } else {
+      mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
+      if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
+    }
     wgCommit();
   };
 
@@ -11041,6 +11113,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     const bool canB8 = useQk8 && pv.e8 > 0.f && TOK90_BIAS8 != nullptr
                        && TOK90_BIAS8_STRIDE >= stride && (TOK90_BIAS8_STRIDE & 63) == 0
                        && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+    const bool usePv8E5 = tokPv8E5On() && (pv.pv8Shift == 9.f)
+                          && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
     const bool canG8 = canB8 && TOK90_G8 != nullptr && tokG8Env() && tokH2EpiOn();
     auto setB8Map = [&]() {
       const uint64_t s8 = (uint64_t)TOK90_BIAS8_STRIDE;
@@ -11060,24 +11134,26 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     static const int tokQt11_7wg = getenv("AF3_TOK_QT11_7WG") ? atoi(getenv("AF3_TOK_QT11_7WG")) : 1;
     if ((QT == 10 || (QT == 11 && tokQt11_7wg > 0 && rows == 5 && heads == 16 && useQk8 && canB8 && pv.e8 > 0.f)) && sms >= 128 && tok7wg600Env() && vt8_7wgOn() && (!useQk8 || pv.e8 > 0.f)) {
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
-      auto go7v = [&](auto e8Tag, auto lwTag, auto qk8Tag) {
-        auto kernel = tok90_7wg600_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value>;
+      auto go7v = [&](auto e8Tag, auto lwTag, auto qk8Tag, auto e5Tag) {
+        auto kernel = tok90_7wg600_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7WgVT::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3(128u), dim3(Lay7WgVT::THREADS), (size_t)Lay7WgVT::BYTES, pv);
       };
-      auto disp7v = [&](auto e8Tag, auto qk8Tag, auto offTag) {
+      auto disp7v = [&](auto e8Tag, auto qk8Tag, auto offTag, auto e5Tag) {
         constexpr int OFF = decltype(offTag)::value;
-        if (last <= 16)      go7v(e8Tag, std::integral_constant<int, OFF + 16>{}, qk8Tag);
-        else if (last <= 32) go7v(e8Tag, std::integral_constant<int, OFF + 32>{}, qk8Tag);
-        else if (last <= 48) go7v(e8Tag, std::integral_constant<int, OFF + 48>{}, qk8Tag);
-        else                 go7v(e8Tag, std::integral_constant<int, OFF + 64>{}, qk8Tag);
+        if (last <= 16)      go7v(e8Tag, std::integral_constant<int, OFF + 16>{}, qk8Tag, e5Tag);
+        else if (last <= 32) go7v(e8Tag, std::integral_constant<int, OFF + 32>{}, qk8Tag, e5Tag);
+        else if (last <= 48) go7v(e8Tag, std::integral_constant<int, OFF + 48>{}, qk8Tag, e5Tag);
+        else                 go7v(e8Tag, std::integral_constant<int, OFF + 64>{}, qk8Tag, e5Tag);
       };
       if (useQk8) {
-        if (canB8) disp7v(std::true_type{}, std::true_type{}, std::integral_constant<int, 100>{});
-        else       disp7v(std::true_type{}, std::true_type{}, std::integral_constant<int, 0>{});
-      } else if (pv.e8 > 0.f) disp7v(std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
-      else                  disp7v(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+        if (canB8) {
+          if (usePv8E5) disp7v(std::true_type{}, std::true_type{}, std::integral_constant<int, 100>{}, std::true_type{});
+          else          disp7v(std::true_type{}, std::true_type{}, std::integral_constant<int, 100>{}, std::false_type{});
+        } else          disp7v(std::true_type{}, std::true_type{}, std::integral_constant<int, 0>{},   std::false_type{});
+      } else if (pv.e8 > 0.f) disp7v(std::true_type{},  std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
+      else                    disp7v(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
       return;
     }
     const int t5s3q = tok5s3qEnv(), t5s3q800 = tok5s3q800Env(), t5s3qW4 = tok5s3qW4Env(), t469 = tok469Env();
@@ -11086,27 +11162,27 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     if (t469 > 0 && t5s3q > 0 && rows == 5 && heads == 16 && ((QT == 19 && sms >= 132) || use6wgQt1718) && useQk8 && pv.e8 > 0.f) {
       pv.items = (QT == 19) ? 132 : 128;
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
-      auto go62v = [&](auto lwTag) {
-        auto kernel = tok90_6wg2q_pv8tK<decltype(lwTag)::value>;
+      auto go62v = [&](auto lwTag, auto e5Tag) {
+        auto kernel = tok90_6wg2q_pv8tK<decltype(lwTag)::value, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg2qVT::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay6Wg2qVT::THREADS), (size_t)Lay6Wg2qVT::BYTES, pv);
       };
+      auto disp62v = [&](auto offTag, auto e5Tag) {
+        constexpr int OFF = decltype(offTag)::value;
+        if (last <= 16)      go62v(std::integral_constant<int, OFF + 16>{}, e5Tag);
+        else if (last <= 32) go62v(std::integral_constant<int, OFF + 32>{}, e5Tag);
+        else if (last <= 48) go62v(std::integral_constant<int, OFF + 48>{}, e5Tag);
+        else                 go62v(std::integral_constant<int, OFF + 64>{}, e5Tag);
+      };
       if (QT != 19) {
-        if (last <= 16)      go62v(std::integral_constant<int, 216>{});
-        else if (last <= 32) go62v(std::integral_constant<int, 232>{});
-        else if (last <= 48) go62v(std::integral_constant<int, 248>{});
-        else                 go62v(std::integral_constant<int, 264>{});
+        if (usePv8E5) disp62v(std::integral_constant<int, 200>{}, std::true_type{});
+        else          disp62v(std::integral_constant<int, 200>{}, std::false_type{});
       } else if (canB8) {
-        if (last <= 16)      go62v(std::integral_constant<int, 116>{});
-        else if (last <= 32) go62v(std::integral_constant<int, 132>{});
-        else if (last <= 48) go62v(std::integral_constant<int, 148>{});
-        else                 go62v(std::integral_constant<int, 164>{});
+        if (usePv8E5) disp62v(std::integral_constant<int, 100>{}, std::true_type{});
+        else          disp62v(std::integral_constant<int, 100>{}, std::false_type{});
       } else {
-        if (last <= 16)      go62v(std::integral_constant<int, 16>{});
-        else if (last <= 32) go62v(std::integral_constant<int, 32>{});
-        else if (last <= 48) go62v(std::integral_constant<int, 48>{});
-        else                 go62v(std::integral_constant<int, 64>{});
+        disp62v(std::integral_constant<int, 0>{}, std::false_type{});
       }
       return;
     }
@@ -11123,34 +11199,39 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int perH = pairPlan ? nPair : ((QT - 2 * nPair) / 3 + nPair);
       pv.items = heads * perH;
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
-      auto go5s3 = [&](auto e8Tag, auto lwTag, auto w4Tag, auto qk8Tag) {
+      auto go5s3 = [&](auto e8Tag, auto lwTag, auto w4Tag, auto qk8Tag, auto e5Tag) {
         constexpr bool Q8 = decltype(qk8Tag)::value;
-        auto kernel = tok90_5s3q_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(w4Tag)::value, Q8>;
+        auto kernel = tok90_5s3q_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(w4Tag)::value, Q8, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT<Q8>::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s3qVT<Q8>::THREADS), (size_t)Lay5s3qVT<Q8>::BYTES, pv);
       };
-      auto disp5s3 = [&](auto e8Tag, auto w4Tag, auto qk8Tag, auto offTag) {
+      auto disp5s3 = [&](auto e8Tag, auto w4Tag, auto qk8Tag, auto offTag, auto e5Tag) {
         constexpr int OFF = decltype(offTag)::value;
-        if (last <= 16)      go5s3(e8Tag, std::integral_constant<int, OFF + 16>{}, w4Tag, qk8Tag);
-        else if (last <= 32) { if constexpr (!decltype(e8Tag)::value || decltype(w4Tag)::value || (OFF == 100 && decltype(qk8Tag)::value)) go5s3(e8Tag, std::integral_constant<int, OFF + 32>{}, w4Tag, qk8Tag); }
-        else if (last <= 48) go5s3(e8Tag, std::integral_constant<int, OFF + 48>{}, w4Tag, qk8Tag);
-        else                 go5s3(e8Tag, std::integral_constant<int, OFF + 64>{}, w4Tag, qk8Tag);
+        if (last <= 16)      go5s3(e8Tag, std::integral_constant<int, OFF + 16>{}, w4Tag, qk8Tag, e5Tag);
+        else if (last <= 32) { if constexpr (!decltype(e8Tag)::value || decltype(w4Tag)::value || (OFF == 100 && decltype(qk8Tag)::value)) go5s3(e8Tag, std::integral_constant<int, OFF + 32>{}, w4Tag, qk8Tag, e5Tag); }
+        else if (last <= 48) go5s3(e8Tag, std::integral_constant<int, OFF + 48>{}, w4Tag, qk8Tag, e5Tag);
+        else                 go5s3(e8Tag, std::integral_constant<int, OFF + 64>{}, w4Tag, qk8Tag, e5Tag);
       };
       if (useQk8) {
         if (canB8) {
-          if (useW4) disp5s3(std::true_type{}, std::true_type{},  std::true_type{}, std::integral_constant<int, 100>{});
-          else       disp5s3(std::true_type{}, std::false_type{}, std::true_type{}, std::integral_constant<int, 100>{});
+          if (useW4) {
+            if (usePv8E5) disp5s3(std::true_type{}, std::true_type{},  std::true_type{}, std::integral_constant<int, 100>{}, std::true_type{});
+            else          disp5s3(std::true_type{}, std::true_type{},  std::true_type{}, std::integral_constant<int, 100>{}, std::false_type{});
+          } else {
+            if (usePv8E5) disp5s3(std::true_type{}, std::false_type{}, std::true_type{}, std::integral_constant<int, 100>{}, std::true_type{});
+            else          disp5s3(std::true_type{}, std::false_type{}, std::true_type{}, std::integral_constant<int, 100>{}, std::false_type{});
+          }
         } else {
-          if (useW4) disp5s3(std::true_type{}, std::true_type{},  std::true_type{}, std::integral_constant<int, 0>{});
-          else       disp5s3(std::true_type{}, std::false_type{}, std::true_type{}, std::integral_constant<int, 0>{});
+          if (useW4) disp5s3(std::true_type{}, std::true_type{},  std::true_type{}, std::integral_constant<int, 0>{}, std::false_type{});
+          else       disp5s3(std::true_type{}, std::false_type{}, std::true_type{}, std::integral_constant<int, 0>{}, std::false_type{});
         }
       } else if (useW4) {
-        if (pv.e8 > 0.f) disp5s3(std::true_type{},  std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
-        else             disp5s3(std::false_type{}, std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+        if (pv.e8 > 0.f) disp5s3(std::true_type{},  std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
+        else             disp5s3(std::false_type{}, std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
       } else {
-        if (pv.e8 > 0.f) disp5s3(std::true_type{},  std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
-        else             disp5s3(std::false_type{}, std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+        if (pv.e8 > 0.f) disp5s3(std::true_type{},  std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
+        else             disp5s3(std::false_type{}, std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
       }
       return;
     }
@@ -11164,44 +11245,48 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int perH = c6 + (rem6 == 1 ? 6 : (rem6 == 4 ? 4 : 0));
       pv.items = heads * perH; pv.perH = perH; pv.c6 = c6; pv.rem = rem6;
       const unsigned gr = (unsigned)std::min(pv.items, sms);
-      auto go6v = [&](auto e8Tag, auto lwTag, auto qk8Tag) {
-        auto kernel = tok90_6wg_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value>;
+      auto go6v = [&](auto e8Tag, auto lwTag, auto qk8Tag, auto e5Tag) {
+        auto kernel = tok90_6wg_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6WgVT::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3(gr), dim3(Lay6WgVT::THREADS), (size_t)Lay6WgVT::BYTES, pv);
       };
-      auto disp6v = [&](auto e8Tag, auto qk8Tag) {
-        if (last <= 16)      go6v(e8Tag, std::integral_constant<int, 16>{}, qk8Tag);
-        else if (last <= 32) go6v(e8Tag, std::integral_constant<int, 32>{}, qk8Tag);
-        else if (last <= 48) go6v(e8Tag, std::integral_constant<int, 48>{}, qk8Tag);
-        else                 go6v(e8Tag, std::integral_constant<int, 64>{}, qk8Tag);
+      auto disp6v = [&](auto e8Tag, auto qk8Tag, auto e5Tag) {
+        if (last <= 16)      go6v(e8Tag, std::integral_constant<int, 16>{}, qk8Tag, e5Tag);
+        else if (last <= 32) go6v(e8Tag, std::integral_constant<int, 32>{}, qk8Tag, e5Tag);
+        else if (last <= 48) go6v(e8Tag, std::integral_constant<int, 48>{}, qk8Tag, e5Tag);
+        else                 go6v(e8Tag, std::integral_constant<int, 64>{}, qk8Tag, e5Tag);
       };
-      if (useQk8)           disp6v(std::true_type{},  std::true_type{});
-      else if (pv.e8 > 0.f) disp6v(std::true_type{},  std::false_type{});
-      else                  disp6v(std::false_type{}, std::false_type{});
+      if (useQk8) {
+        if (usePv8E5) disp6v(std::true_type{},  std::true_type{},  std::true_type{});
+        else          disp6v(std::true_type{},  std::true_type{},  std::false_type{});
+      } else if (pv.e8 > 0.f) disp6v(std::true_type{},  std::false_type{}, std::false_type{});
+      else                    disp6v(std::false_type{}, std::false_type{}, std::false_type{});
       return;
     } else {
       const int qtEven = (QT + 1) & ~1;
       pv.qtEven = qtEven; pv.items = heads * qtEven;
       const unsigned gr = (unsigned)std::min(pv.items, sms);
-      auto go5v = [&](auto e8Tag, auto lwTag, auto qk8Tag) {
-        auto kernel = tok90_5wg_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value>;
+      auto go5v = [&](auto e8Tag, auto lwTag, auto qk8Tag, auto e5Tag) {
+        auto kernel = tok90_5wg_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5WgVT::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3(gr), dim3(Lay5WgVT::THREADS), (size_t)Lay5WgVT::BYTES, pv);
       };
-      auto disp5v = [&](auto e8Tag, auto qk8Tag) {
-        if (last <= 16)      go5v(e8Tag, std::integral_constant<int, 16>{}, qk8Tag);
-        else if (last <= 32) go5v(e8Tag, std::integral_constant<int, 32>{}, qk8Tag);
-        else if (last <= 48) go5v(e8Tag, std::integral_constant<int, 48>{}, qk8Tag);
-        else                 go5v(e8Tag, std::integral_constant<int, 64>{}, qk8Tag);
+      auto disp5v = [&](auto e8Tag, auto qk8Tag, auto e5Tag) {
+        if (last <= 16)      go5v(e8Tag, std::integral_constant<int, 16>{}, qk8Tag, e5Tag);
+        else if (last <= 32) go5v(e8Tag, std::integral_constant<int, 32>{}, qk8Tag, e5Tag);
+        else if (last <= 48) go5v(e8Tag, std::integral_constant<int, 48>{}, qk8Tag, e5Tag);
+        else                 go5v(e8Tag, std::integral_constant<int, 64>{}, qk8Tag, e5Tag);
       };
       if (useQk8) {
-        if (pv.e8 > 0.f) disp5v(std::true_type{},  std::true_type{});
-        else             disp5v(std::false_type{}, std::true_type{});
+        if (pv.e8 > 0.f) {
+          if (usePv8E5) disp5v(std::true_type{},  std::true_type{}, std::true_type{});
+          else          disp5v(std::true_type{},  std::true_type{}, std::false_type{});
+        } else          disp5v(std::false_type{}, std::true_type{}, std::false_type{});
       } else {
-        if (pv.e8 > 0.f) disp5v(std::true_type{},  std::false_type{});
-        else             disp5v(std::false_type{}, std::false_type{});
+        if (pv.e8 > 0.f) disp5v(std::true_type{},  std::false_type{}, std::false_type{});
+        else             disp5v(std::false_type{}, std::false_type{}, std::false_type{});
       }
       return;
     }

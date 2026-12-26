@@ -8387,9 +8387,12 @@ struct OutDownXaP {
   uint64_t aProp;
   float alpha;
   int M, liveM, ldg, period, per, U;
+  unsigned* pvOvf;       // (#1112: FP16-accum overflow flag -> fl90::pvOvfPtr())
+  unsigned* pvDiag;      // (#1112: dedicated diagnostic mask -> fl90::diffHacc8OvfPtr(), bit 0x40)
+  unsigned forceInf;     // (#1112: AF3_DIFF_HACC8_FORCE_OVF path bitmask)
 };
 
-template <int KFIX>
+template <int KFIX, bool HACC8 = false>
 __global__ void __launch_bounds__(512, 1)
 outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -8477,6 +8480,13 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
   int turn = wg;
   const int myBar = 1 + wg;
   const bool rel = (wiw == 0 && lane == 0);
+  uint32_t ovfBits = 0u;
+  const uint32_t alphaH2 = HACC8 ? pack_h2(p.alpha, p.alpha) : 0u;
+  const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
+  uint64_t aPol = 0;
+  if constexpr (HACC8) { asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp)); }
+  const half* gateBase = HACC8 ? (p.gate + (p.dtOff ? p.dtOff[1] : 0ull)) : nullptr;
+  const int g = lane >> 2, tig = lane & 3;
   if (wg != 0) xa_bar_sync(myBar, 256);
   for (int ub = sj; ub + wg * p.per < p.U; ub += ring, turn += 3) {
     const int na = 1 + (ub + p.per < p.U ? 1 : 0) + (ub + 2 * p.per < p.U ? 1 : 0);
@@ -8485,14 +8495,22 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
     const bool next0 = (ub + ring) < p.U;
     const int nxtBar = 1 + (lastWg ? 0 : wg + 1);
     const int un = ub + wg * p.per;
-    float acc[64];
+    float acc[HACC8 ? 1 : 64];
+    uint32_t accH[HACC8 ? 32 : 1];
     auto issue4 = [&](auto sdTag, uint64_t da, uint64_t db) __attribute__((always_inline)) {
       constexpr int SD = decltype(sdTag)::value;
       wgmma_fence();
-      wgmma_fp8_n128<SD>(acc, da,        db);
-      wgmma_fp8_n128<1> (acc, da + 2ull, db + 2ull);
-      wgmma_fp8_n128<1> (acc, da + 4ull, db + 4ull);
-      wgmma_fp8_n128<1> (acc, da + 6ull, db + 6ull);
+      if constexpr (HACC8) {
+        wgmma_fp8_n128_h<SD>(accH, da,        db);
+        wgmma_fp8_n128_h<1> (accH, da + 2ull, db + 2ull);
+        wgmma_fp8_n128_h<1> (accH, da + 4ull, db + 4ull);
+        wgmma_fp8_n128_h<1> (accH, da + 6ull, db + 6ull);
+      } else {
+        wgmma_fp8_n128<SD>(acc, da,        db);
+        wgmma_fp8_n128<1> (acc, da + 2ull, db + 2ull);
+        wgmma_fp8_n128<1> (acc, da + 4ull, db + 4ull);
+        wgmma_fp8_n128<1> (acc, da + 6ull, db + 6ull);
+      }
       wgmma_commit();
     };
     if constexpr (NSX == NCH) {
@@ -8553,8 +8571,117 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
       if (rel) mbar_arrive(xempty + ((baseStep + NCH - 1) & 3));
     }
 
-    dgFuseResFp8<3, BN, false>(acc, nullptr, p, 64 * un, n0, 0, wiw, lane);
+    if constexpr (HACC8) {
+      if (__builtin_expect((p.forceInf & 0x40u) != 0u && blockIdx.x == 0 && wg == 0 && wiw == 0 && lane == 0 && ub == sj, 0)) {
+        accH[0] = 0x7c000000u;
+      }
+      const int r0 = 64 * un + wiw * 16 + g, r1 = r0 + 8;
+      const bool ok0 = r0 < p.liveM, ok1 = r1 < p.liveM;
+      half* act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
+      half* act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
+      const half* gate0 = ok0 ? gateBase + (size_t)dgFuseRowTok(r0, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+      const half* gate1 = ok1 ? gateBase + (size_t)dgFuseRowTok(r1, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+      uint4 pa[2], pg[2];
+      if (ok0) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
+          pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
+        }
+#pragma unroll
+        for (int j = 0; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
+      }
+      if (ok1) {
+#pragma unroll
+        for (int j = 1; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
+      }
+      uint32_t yH0[16], yH1[16];
+#pragma unroll
+      for (int gg = 0; gg < 4; ++gg) {
+        const int bh = gg * 8;
+        yH0[gg*4+0] = dg90_hmul2(accH[bh+0], alphaH2);
+        yH0[gg*4+1] = dg90_hmul2(accH[bh+2], alphaH2);
+        yH0[gg*4+2] = dg90_hmul2(accH[bh+4], alphaH2);
+        yH0[gg*4+3] = dg90_hmul2(accH[bh+6], alphaH2);
+        yH1[gg*4+0] = dg90_hmul2(accH[bh+1], alphaH2);
+        yH1[gg*4+1] = dg90_hmul2(accH[bh+3], alphaH2);
+        yH1[gg*4+2] = dg90_hmul2(accH[bh+5], alphaH2);
+        yH1[gg*4+3] = dg90_hmul2(accH[bh+7], alphaH2);
+      }
+      if (ok0) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          uint4 na[2], ng[2];
+          if (c == 0) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+              na[k] = dgFuseLdAct(act0 + 64 + k * 32, aPol);
+              ng[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + 64 + k * 32));
+            }
+          } else if (ok1) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+              na[k] = dgFuseLdAct(act1 + k * 32, aPol);
+              ng[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + k * 32));
+            }
+          }
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const int gg = c * 2 + k;
+            uint4 a = pa[k], gv = pg[k];
+            a.x = dgFuseHfmaU32(yH0[gg*4+0], dgFuseSigmU32(gv.x, h05, h05_64), a.x);
+            a.y = dgFuseHfmaU32(yH0[gg*4+1], dgFuseSigmU32(gv.y, h05, h05_64), a.y);
+            a.z = dgFuseHfmaU32(yH0[gg*4+2], dgFuseSigmU32(gv.z, h05, h05_64), a.z);
+            a.w = dgFuseHfmaU32(yH0[gg*4+3], dgFuseSigmU32(gv.w, h05, h05_64), a.w);
+            dgFuseStAct(act0 + gg * 32, a, aPol);
+          }
+          if (c == 0 || ok1) {
+            pa[0] = na[0]; pa[1] = na[1]; pg[0] = ng[0]; pg[1] = ng[1];
+          }
+        }
+      } else if (ok1) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          pa[k] = dgFuseLdAct(act1 + k * 32, aPol);
+          pg[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + k * 32));
+        }
+      }
+      if (ok1) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          uint4 na[2], ng[2];
+          if (c == 0) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+              na[k] = dgFuseLdAct(act1 + 64 + k * 32, aPol);
+              ng[k] = __ldca(reinterpret_cast<const uint4*>(gate1 + 64 + k * 32));
+            }
+          }
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const int gg = c * 2 + k;
+            uint4 a = pa[k], gv = pg[k];
+            a.x = dgFuseHfmaU32(yH1[gg*4+0], dgFuseSigmU32(gv.x, h05, h05_64), a.x);
+            a.y = dgFuseHfmaU32(yH1[gg*4+1], dgFuseSigmU32(gv.y, h05, h05_64), a.y);
+            a.z = dgFuseHfmaU32(yH1[gg*4+2], dgFuseSigmU32(gv.z, h05, h05_64), a.z);
+            a.w = dgFuseHfmaU32(yH1[gg*4+3], dgFuseSigmU32(gv.w, h05, h05_64), a.w);
+            dgFuseStAct(act1 + gg * 32, a, aPol);
+          }
+          if (c == 0) {
+            pa[0] = na[0]; pa[1] = na[1]; pg[0] = ng[0]; pg[1] = ng[1];
+          }
+        }
+      }
+    } else {
+      dgFuseResFp8<3, BN, false>(acc, nullptr, p, 64 * un, n0, 0, wiw, lane);
+    }
     if (hasNext) xa_bar_sync(myBar, 256);
+  }
+  if constexpr (HACC8) {
+    if (__builtin_expect((ovfBits & 0x80008000u) != 0u, 0)) {
+      if (p.pvOvf) atomicOr(p.pvOvf, 1u);
+      if (p.pvDiag) atomicOr(p.pvDiag, 0x40u);
+    }
   }
 #endif
 }
@@ -8578,14 +8705,23 @@ inline bool launchOutDownXaFp8(const uint8_t* x8, const uint8_t* w8Perm32, int M
   // Upper-edge cliff guard (U=110->111 at L=1408->1409 on 132 SMs jumps 5->6 turns, dropping coverage 100%->84.1%).
   if (!allowHighU && U > 5 * per) return false;
   const int grid = nStrips * per;
+  static const bool xaHaccOn = !(getenv("AF3_OUTDOWN_XA_HACC8") && !atoi(getenv("AF3_OUTDOWN_XA_HACC8")));
+  const bool hacc8 = xaHaccOn && tri90::diffHacc8Active(fr.liveM);
   OutDownXaP p{};
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, KFIX, M, (size_t)KFIX, BK, 64);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, KFIX, hacc8 ? fr.liveM : M, (size_t)KFIX, BK, 64);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, KFIX, 768, (size_t)KFIX, BK, BN);
   p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff; p.aProp = fr.aProp;
   p.alpha = alpha; p.M = M; p.liveM = fr.liveM; p.ldg = fr.ldg; p.period = fr.period; p.per = per; p.U = U;
+  if (hacc8) {
+    fl90::PV_HACC_USED = true; p.pvOvf = fl90::pvOvfPtr(); p.pvDiag = fl90::diffHacc8OvfPtr(); p.forceInf = tri90::diffHacc8ForceMask();
+    static LF_TLS bool attrH = false;
+    if (!attrH) { CK(cudaFuncSetAttribute(outDownXaFp8K<KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
+    pdlLaunch(outDownXaFp8K<KFIX, true>, dim3((unsigned)grid), dim3(512), smem, p);
+    return true;
+  }
   static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(outDownXaFp8K<KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-  pdlLaunch(outDownXaFp8K<KFIX>, dim3((unsigned)grid), dim3(512), smem, p);
+  if (!attr) { CK(cudaFuncSetAttribute(outDownXaFp8K<KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  pdlLaunch(outDownXaFp8K<KFIX, false>, dim3((unsigned)grid), dim3(512), smem, p);
   return true;
 }
 

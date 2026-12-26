@@ -2910,7 +2910,7 @@ static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory")
 // would be a multiply a value in a kernel that is bound by its instructions), so the accumulators and the epilogue are the
 // f16 form's. A warpgroup's two weights are 32 KiB, so both sit in its slot from the start and nothing is reloaded; 4 QGMMA
 // a product where the f16 form has 8 HGMMA. Outputs f16 as before.
-template <bool PRE_NORMED, bool COND16, bool ACT16_IN, bool E8 = false>
+template <bool PRE_NORMED, bool COND16, bool ACT16_IN, bool E8 = false, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   constexpr bool S5 = !PRE_NORMED;
@@ -3258,13 +3258,13 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     }
   }
   __syncthreads();             // Xq is dead in both warpgroups
-  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true); else stageAndStore(p.qg); }
+  if constexpr (E8 && OUT8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true);
   else stageAndStore(p.qg);
   // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
   if constexpr (!E8) barWait(full + wg, 1);
   product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
-  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false); else stageAndStore(p.kv); }
+  if constexpr (E8 && OUT8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false);
   else stageAndStore(p.kv);
 #else
   if (threadIdx.x == 0) __trap();
@@ -3272,7 +3272,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 }
 
 // atomQkvSt90Ln2K (fable 12-21, #545b / #545c; gemini #588 COND16/ACT16_OUT/SKIP16/E8): atomQkvSt90LnK at two blocks an SM
-template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false>
+template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p) {
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, ACT16_IN = false;
@@ -3650,13 +3650,13 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     }
   }
   __syncthreads();             // Xq is dead in both warpgroups
-  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true); else stageAndStore(p.qg); }
+  if constexpr (E8 && OUT8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true);
   else stageAndStore(p.qg);
   // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
   if constexpr (!E8) barWait(full + wg, 1);
   product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
-  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false); else stageAndStore(p.kv); }
+  if constexpr (E8 && OUT8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false);
   else stageAndStore(p.kv);
 #else
   if (threadIdx.x == 0) __trap();
@@ -3670,7 +3670,7 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 // sums there, warpgroup 0's weights at 80 KiB (slot 1, free after chunk 2: asked for then), warpgroup 1's at 48 KiB
 // (slot 0's down third + slot 1's head, free after chunk 3), warpgroup 0's output stage at 32 KiB. Two blocks an SM, 256
 // threads, 114,752 B as before. Same arithmetic, rounding points and stores as the two kernels.
-template <bool ACT16_IN, bool E8>
+template <bool ACT16_IN, bool E8, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p) {
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
@@ -4335,13 +4335,13 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           }
         }
         __syncthreads();             // Xq is dead in both warpgroups
-        if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true); else stageAndStore(p.qg); }
+        if constexpr (E8 && OUT8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true);
         else stageAndStore(p.qg);
         // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
         if constexpr (!E8) barWait(fullQ + wg, 1);
         product(su(sXk), E8 ? 16384u : 0u);
         __syncwarp();   // the warp's row stores of the first output are issued
-        if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false); else stageAndStore(p.kv); }
+        if constexpr (E8 && OUT8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false);
         else stageAndStore(p.kv);
       }
     } else {
@@ -5094,19 +5094,25 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
             CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Q2Lay::SMEM));
             CK(cudaFuncSetAttribute(kf, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
           };
-          setA(atomQkv90Ln2K<false, true,  true,  true>); setA(atomQkv90Ln2K<false, true,  false, true>);
-          setA(atomQkv90Ln2K<false, false, true,  true>); setA(atomQkv90Ln2K<false, false, false, true>);
+          setA(atomQkv90Ln2K<false, true,  true,  true, false>); setA(atomQkv90Ln2K<false, true,  false, true, false>);
+          setA(atomQkv90Ln2K<false, false, true,  true, false>); setA(atomQkv90Ln2K<false, false, false, true, false>);
+          setA(atomQkv90Ln2K<false, true,  true,  true, true>);  setA(atomQkv90Ln2K<false, true,  false, true, true>);
+          setA(atomQkv90Ln2K<false, false, true,  true, true>);  setA(atomQkv90Ln2K<false, false, false, true, true>);
           attr8 = true;
         }
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        bool didOut8 = false;
         if (FUSEQ.reqOut8 && FUSEQ.reqQBias) {
           p.qBias8 = FUSEQ.reqQBias; p.pvOvf8 = FUSEQ.reqOvf; p.qPreScale8 = FUSEQ.reqQScale;
-          FUSEQ.lastOut8 = true;
+          FUSEQ.lastOut8 = true; didOut8 = true;
         }
         FUSEQ.reqOut8 = false;
         if (useCond16 && useAct16 && fuseQkvRoute(A, q1, qg, kv) != 3) fuseMismatch();
-        auto k8 = useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true,  true> : atomQkv90Ln2K<false, true,  false, true>)
-                            : (useAct16 ? atomQkv90Ln2K<false, false, true,  true> : atomQkv90Ln2K<false, false, false, true>);
+        auto k8 = didOut8
+                ? (useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true,  true, true>  : atomQkv90Ln2K<false, true,  false, true, true>)
+                             : (useAct16 ? atomQkv90Ln2K<false, false, true,  true, true>  : atomQkv90Ln2K<false, false, false, true, true>))
+                : (useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true,  true, false> : atomQkv90Ln2K<false, true,  false, true, false>)
+                             : (useAct16 ? atomQkv90Ln2K<false, false, true,  true, false> : atomQkv90Ln2K<false, false, false, true, false>));
         if (pdl64 && !fresh8) pdlLaunch(k8, dim3(grid64), dim3(Q2Lay::THREADS), (size_t)Q2Lay::SMEM, p);
         else k8<<<grid64, Q2Lay::THREADS, Q2Lay::SMEM, STREAM>>>(p);
         return;
@@ -5122,11 +5128,14 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
           setA(atomQkvSt90Ln2K<1, false, false, false, false>);
           setA(atomQkvSt90Ln2K<1, false, false, true,  false>);
           setA(atomQkvSt90Ln2K<0, true,  true,  false, false>);
-          setA(atomQkvSt90Ln2K<0, true,  true,  false, true>);
+          setA(atomQkvSt90Ln2K<0, true,  true,  false, true, false>);
+          setA(atomQkvSt90Ln2K<0, true,  true,  false, true, true>);
           setA(atomQkvSt90Ln2K<1, true,  true,  false, false>);
           setA(atomQkvSt90Ln2K<1, true,  true,  true,  false>);
-          setA(atomQkvSt90Ln2K<1, true,  true,  false, true>);
-          setA(atomQkvSt90Ln2K<1, true,  true,  true,  true>);
+          setA(atomQkvSt90Ln2K<1, true,  true,  false, true, false>);
+          setA(atomQkvSt90Ln2K<1, true,  true,  false, true, true>);
+          setA(atomQkvSt90Ln2K<1, true,  true,  true,  true, false>);
+          setA(atomQkvSt90Ln2K<1, true,  true,  true,  true, true>);
           attrS2 = true;
         }
         if (!(pdl64 && preNormed) || startRoute(A, q1, qg, kv) != 2) { fprintf(stderr, "atom start fusion: route\n"); lfExit(1); }
@@ -5137,7 +5146,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         const bool useStE8 = e8Q && useSt16;
         QkvStParams ps{};
         static_cast<QkvLnParams&>(ps) = p;
-        bool fresh8 = fresh;
+        bool fresh8 = fresh, didStOut8 = false;
         if (useStE8) {
           uint8_t*& w8 = packed8[wq];
           fresh8 = fresh || !w8;
@@ -5148,7 +5157,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
           ps.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
           if (FUSEQ.reqOut8 && FUSEQ.reqQBias) {
             ps.qBias8 = FUSEQ.reqQBias; ps.pvOvf8 = FUSEQ.reqOvf; ps.qPreScale8 = FUSEQ.reqQScale;
-            FUSEQ.lastOut8 = true;
+            FUSEQ.lastOut8 = true; didStOut8 = true;
           }
         }
         FUSEQ.reqOut8 = false;
@@ -5156,12 +5165,15 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         ps.stX = r.stX; ps.stIdx = r.idx; ps.stGmask = r.gmask; ps.stQMask = r.qMask; ps.stWp = r.Wp; ps.stN = r.n; ps.stDense = r.dense;
         if (useSt16 && didStAct16) *didStAct16 = true;
         auto ks = (r.src == 0)
-                ? (useSt16 ? (useStE8 ? atomQkvSt90Ln2K<0, true, true, false, true>
+                ? (useSt16 ? (useStE8 ? (didStOut8 ? atomQkvSt90Ln2K<0, true, true, false, true, true>
+                                                   : atomQkvSt90Ln2K<0, true, true, false, true, false>)
                                       : atomQkvSt90Ln2K<0, true, true, false, false>)
                            : atomQkvSt90Ln2K<0, false, false, false, false>)
-                : (useSt16 ? (useStSkip16 ? (useStE8 ? atomQkvSt90Ln2K<1, true, true, true,  true>
+                : (useSt16 ? (useStSkip16 ? (useStE8 ? (didStOut8 ? atomQkvSt90Ln2K<1, true, true, true, true, true>
+                                                                  : atomQkvSt90Ln2K<1, true, true, true, true, false>)
                                                      : atomQkvSt90Ln2K<1, true, true, true,  false>)
-                                          : (useStE8 ? atomQkvSt90Ln2K<1, true, true, false, true>
+                                          : (useStE8 ? (didStOut8 ? atomQkvSt90Ln2K<1, true, true, false, true, true>
+                                                                  : atomQkvSt90Ln2K<1, true, true, false, true, false>)
                                                      : atomQkvSt90Ln2K<1, true, true, false, false>))
                            : (useStSkip16 ? atomQkvSt90Ln2K<1, false, false, true,  false>
                                           : atomQkvSt90Ln2K<1, false, false, false, false>));
@@ -5239,6 +5251,10 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   else           atomQkv90LnK<false><<<grid64, 512, Q4LN_SMEM, STREAM>>>(p);
 }
 
+inline bool atomFfnLate1AOn() {
+  static const bool on = getenv("AF3_ATOM_FFN_LATE1A") && atoi(getenv("AF3_ATOM_FFN_LATE1A")) != 0;
+  return on;
+}
 inline bool useLn(int C, int H, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AFFN90") && !atoi(getenv("AF3_AFFN90")));
   return on && C == 128 && H >= 64 && (H & 63) == 0 && A >= 64;
@@ -5427,8 +5443,9 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         // (fable 12-19, level 2 only and never under --no-fp8: the up and down products e4m3. AF3_ATOM_FFN_E8=0: the f16 form; AF3_ATOM_FFN_HS: the
         //  scale of the hidden tile, a power of two)
         static const bool e8Env = fp8TriHopper() && !(getenv("AF3_ATOM_FFN_E8") && !atoi(getenv("AF3_ATOM_FFN_E8")));
-        const bool e8On = e8Env && lfmath::allowApprox2() && !atomFfnKeepsF16((size_t)A);  // (the level is a job's, not the process's: asked at every dispatch)
+        const bool e8On = e8Env && lfmath::allowApprox2() && !atomFfnKeepsF16((size_t)A) && !(atomFfnLate1AOn() && lfmath::DIFF_LATE_1A);  // (the level is a job's, not the process's: asked at every dispatch)
         if (e8On && useCond16) {
+          lfmath::ATOM_FFN_E8_USED = true;
           static const float hS = [] {                    // (a power of two from 1/16 to 64; anything else is the default)
             const float v = getenv("AF3_ATOM_FFN_HS") ? (float)atof(getenv("AF3_ATOM_FFN_HS")) : 4.f;
             for (float t = 0.0625f; t <= 64.f; t *= 2.f) if (v == t) return v;
@@ -5467,7 +5484,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                 CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Ln2Lay::SMEM));
                 CK(cudaFuncSetAttribute(kf, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
               };
-              setA(atomFfnQkv90Ln2K<false, true>); setA(atomFfnQkv90Ln2K<true, true>);
+              setA(atomFfnQkv90Ln2K<false, true, false>); setA(atomFfnQkv90Ln2K<true, true, false>);
+              setA(atomFfnQkv90Ln2K<false, true, true>);  setA(atomFfnQkv90Ln2K<true, true, true>);
               attrQ2 = true;
             }
             LnQParams pq{};
@@ -5480,8 +5498,9 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
               didOut8 = true;
             }
             FUSEQ.nextOut8 = false;
-            if (useAct16In) pdlLaunch(atomFfnQkv90Ln2K<true, true>, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
-            else            pdlLaunch(atomFfnQkv90Ln2K<false, true>, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
+            auto kq = didOut8 ? (useAct16In ? atomFfnQkv90Ln2K<true, true, true>  : atomFfnQkv90Ln2K<false, true, true>)
+                              : (useAct16In ? atomFfnQkv90Ln2K<true, true, false> : atomFfnQkv90Ln2K<false, true, false>);
+            pdlLaunch(kq, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
             FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 3; FUSEQ.f.eps = eps; FUSEQ.f.out8 = didOut8; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
             return;
           }

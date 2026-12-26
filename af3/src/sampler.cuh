@@ -1041,10 +1041,29 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double previous = levels[s], level = levels[s + 1];
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
   }
+  // (#405 / #1114: fine-sigma phase from the first step ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
+  //  switches #405 FP8 atom attention back to f16 (160+40 on default geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A,
+  //  3 captures; Fable 12/12 bond SDs <=0.81%; non-default --schedule=karras is untested for bonds at 0.08 A), and optionally
+  //  switches atom FFN to f16 when AF3_ATOM_FFN_LATE1A=1 (default OFF). Always reset on exit.)
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; } } late1AReset;
+  static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
+  const bool lateEligible = lateSigma > 0.0 && fp8TriHopper() && lfmath::allowApprox2() &&
+                            (atomAttE8Env() || affn90::atomFfnLate1AOn()) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  auto isLate = [&](int step) -> bool {
+    return lateEligible && levels[step] < lateSigma;
+  };
+  int cutStep = steps + 1;
+  for (int step = 1; step <= steps; ++step) {
+    if (isLate(step)) { cutStep = step; break; }
+  }
+  bool monoLate = true;
+  for (int step = cutStep; step <= steps; ++step) {
+    if (!isLate(step)) { monoLate = false; break; }
+  }
 #if CUDART_VERSION >= 12040
   static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
   const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
-                        !realign && !opt.multistep && steps >= 2;
+                        !realign && !opt.multistep && steps >= 2 && monoLate;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
   static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
@@ -1069,6 +1088,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
     // Step 1 eagerly (allocates every denoiser buffer).
     DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;   // (#516: no plan crosses folds)
+    lfmath::DIFF_LATE_1A = isLate(1);
+    lfmath::ATOM_E8_USED = false;
+    lfmath::ATOM_FFN_E8_USED = false;
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
@@ -1187,6 +1209,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       }
       DT_LN_CAPTURE = false;
+      static const int forceOvfPhase = getenv("AF3_LOOP_FORCE_OVF_PHASE") ? atoi(getenv("AF3_LOOP_FORCE_OVF_PHASE")) : 0;
+      if (forceOvfPhase && !fl90::PV_HACC_OFF && forceOvfPhase == (lfmath::DIFF_LATE_1A ? 2 : 1)) {
+        fl90::PV_HACC_USED = true;
+        CK(cudaMemsetAsync(fl90::pvOvfPtr(), 1, 1, STREAM));
+      }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       cudaGraphExec_t exec = nullptr;
       CK(cudaGraphInstantiate(&exec, outer, 0));
@@ -1195,19 +1222,62 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       };
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
-      cudaGraphExec_t headExec = nullptr;
-      if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
-      dfOpt->graph = buildLoop(steps, unroll);
+      const bool wantSplit = lateEligible && cutStep > 2 && cutStep <= steps &&
+                             (lfmath::ATOM_E8_USED || (affn90::atomFfnLate1AOn() && lfmath::ATOM_FFN_E8_USED));
+      if (!wantSplit) {
+        lfmath::DIFF_LATE_1A = (lateEligible && cutStep <= 2);
+        cudaGraphExec_t headExec = nullptr;
+        if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+        dfOpt->graph = buildLoop(steps, unroll);
+        dfOpt->graphInput = nullptr;
+        CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+        lfmath::DIFF_LATE_1A = false;
+        std::vector<float> positions = download(dX, all3);
+        // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
+        if (headExec) CK(cudaGraphExecDestroy(headExec));
+        return positions;
+      }
+      // Two-phase captured loop: Phase 0 (steps 2..cutStep-1, sigma >= lateSigma) then Phase 1 (steps cutStep..steps, sigma < lateSigma).
+      // Every body is whole-body aligned (never stops mid-body, never launches a 0-step WHILE), and Phase 1 capture hides behind Phase 0 GPU execution.
+      const int p0End = cutStep - 1;
+      const int p0N = p0End - 1;       // >= 1
+      const int p1N = steps - p0End;   // >= 1
+      cudaGraphExec_t p0HeadExec = nullptr, p0MainExec = nullptr, p1HeadExec = nullptr, p1MainExec = nullptr;
+      lfmath::DIFF_LATE_1A = false;
+      if (unroll > 1 && p0N >= 3 * unroll) {
+        const int p0Head = p0N % unroll + 2 * unroll;
+        p0HeadExec = buildLoop(1 + p0Head, 1);
+        CK(cudaGraphLaunch(p0HeadExec, STREAM));
+        p0MainExec = buildLoop(p0End, unroll);
+        CK(cudaGraphLaunch(p0MainExec, STREAM));
+      } else {
+        p0MainExec = buildLoop(p0End, 1);
+        CK(cudaGraphLaunch(p0MainExec, STREAM));
+      }
+      lfmath::DIFF_LATE_1A = true;
+      const int p1Rem = (unroll > 1 && p1N >= unroll) ? (p1N % unroll) : p1N;
+      const int p1Main = p1N - p1Rem;
+      if (p1Rem > 0) {
+        p1HeadExec = buildLoop(p0End + p1Rem, 1);
+        CK(cudaGraphLaunch(p1HeadExec, STREAM));
+      }
+      if (p1Main > 0) {
+        p1MainExec = buildLoop(steps, unroll);
+        CK(cudaGraphLaunch(p1MainExec, STREAM));
+      }
+      lfmath::DIFF_LATE_1A = false;
+      dfOpt->graph = p1MainExec ? p1MainExec : p1HeadExec;
       dfOpt->graphInput = nullptr;
-      CK(cudaGraphLaunch(dfOpt->graph, STREAM));
       std::vector<float> positions = download(dX, all3);
-      // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
-      if (headExec) CK(cudaGraphExecDestroy(headExec));
+      if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
+      if (p0MainExec) CK(cudaGraphExecDestroy(p0MainExec));
+      if (p1MainExec && p1HeadExec) CK(cudaGraphExecDestroy(p1HeadExec));
       return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
+      lfmath::DIFF_LATE_1A = isLate(step);
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
@@ -1216,6 +1286,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
 #endif
   for (int step = 1; step <= steps; ++step) {
+    lfmath::DIFF_LATE_1A = isLate(step);
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
