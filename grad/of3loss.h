@@ -263,10 +263,14 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
 
 // cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
 template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
-  double mx = -1e300; for (int k = 0; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-  double z = 0; for (int k = 0; k < K; ++k) z += std::exp(lg[k] - mx);
-  if (g) for (int k = 0; k < K; ++k) g[k] += scale * (std::exp(lg[k] - mx) / z - (k == bin));
-  return -(lg[bin] - mx - std::log(z));
+  double mx = (double)lg[0]; for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  // Keep the other bins separate: when the target dominates, z can round to 1 and p_target - 1 to 0.
+  double other = 0;
+  for (int k = 0; k < K; ++k) if (k != bin) other += std::exp(lg[k] - mx);
+  const double target = lg[bin] - mx, z = std::exp(target) + other;
+  if (g) for (int k = 0; k < K; ++k)
+    g[k] += scale * ((k == bin ? -other : std::exp(lg[k] - mx)) / z);
+  return target == 0 ? std::log1p(other) : std::log(z) - target;
 }
 // the nearest of K bin centres lo + (k + 1/2) (hi - lo) / K (binned_one_hot)
 inline int nearestBin(double v, double lo, double hi, int K) {
