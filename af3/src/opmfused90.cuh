@@ -18,7 +18,8 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
               half* Lt16, half* Rt16, int S, int Sp, int n, int Cm,
               half* lnAtt, const float* lnS1, const float* lnO1,
               cudaStream_t stream, bool usePdl,
-              int nPad = 0, float scaleL = 1.f, float scaleR = 1.f);
+              int nPad = 0, float scaleL = 1.f, float scaleR = 1.f,
+              const float* bL = nullptr, const float* bR = nullptr);
 
 void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
                  const float* bias, const float* norm, float* pair,
@@ -30,7 +31,8 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
                const half* wl, const half* wr, const float* mask,
                uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8,
                half* lnAtt, const float* lnS1, const float* lnO1,
-               cudaStream_t stream, bool usePdl, int nPad = 0);
+               cudaStream_t stream, bool usePdl, int nPad = 0,
+               const float* bL = nullptr, const float* bR = nullptr);
 
 void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
                   const float* bias, const float* norm, float* pair,

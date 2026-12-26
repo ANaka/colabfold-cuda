@@ -2049,6 +2049,12 @@ inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.
 #include "opmfused12host.cuh"
 #endif
 
+// Hopper fused outerProductMean with left/right projection biases (RoseTTAFold3):
+// 0 = off, 1 = FP16 fused OPM (default), 2 = FP16 + FP8 fused OPM (opt-in).
+#ifndef LF_OPM90_BIAS
+#define LF_OPM90_BIAS 1
+#endif
+
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
@@ -2070,26 +2076,36 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
   // (Hopper FP8 e4m3 OPM: gopm8::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
   // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
+  const bool hasBiasL = hasW(pre + ".leftProjectionBias");
+  const bool hasBiasR = hasW(pre + ".rightProjectionBias");
+  const bool hasProjBias = hasBiasL || hasBiasR;
+  const bool allowBias16 = LF_OPM90_BIAS >= 1;
+  const bool allowBias8 = LF_OPM90_BIAS >= 2;
+  const float* bL = hasBiasL ? W(pre + ".leftProjectionBias") : nullptr;
+  const float* bR = hasBiasR ? W(pre + ".rightProjectionBias") : nullptr;
   bool opm8 = false, opm8Fused = false, opm8_3Wg = false;
   int Sp8 = 0, np8 = 0;
   static const int opmP8Env = 1;
   constexpr float opmP8Sc = 0.125f;
   if constexpr (std::is_same_v<T, half>) {
     const bool opm8On = fp8TriHopper() || (LF_OPM8_SM89 && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox());
-    opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm8::hasPlain8(Cm, O, lnGiven != nullptr);
+    const bool opm8Base = opm8On && S > OPM_SHALLOW && gopm8::hasPlain8(Cm, O, lnGiven != nullptr);
+    opm8 = opm8Base && !hasProjBias;
     static const bool opm8FusedOn = true;
-    if (opm8 && opm8FusedOn && hopperKernels()
-        && opmFused90::canRunShape(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
+    if (opm8Base && opm8FusedOn && hopperKernels()
+        && opmFused90::canRunShape(t.p16, n, S, Cm, O, C, hasProjBias && !allowBias8, sharded(t))
         && (lnGiven || Cm == 64)) {
       Sp8 = (S + 127) & ~127;
       opm8_3Wg = LF_OPM8_3WG && S > 1024 && opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
                  && opmFused90::canRun3Wg(lfmath::allowApprox(), n);
       np8 = opm8_3Wg ? std::max(((n + 23) / 24) * 24, (n + 15) & ~15) : ((n + 15) & ~15);
       const size_t lr8Bytes = (size_t)2 * np8 * O * Sp8;
-      if (roomFor(lr8Bytes, {"opm.lr8", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
+      if (roomFor(lr8Bytes, {"opm.lr8", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"})) {
         opm8Fused = true;
-      else
+        opm8 = true;
+      } else {
         opm8_3Wg = false;
+      }
     }
     if (opm8 && !opm8Fused) {
       // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
@@ -2102,7 +2118,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   int Sp16 = 0, np16 = 0;
   if constexpr (std::is_same_v<T, half>) {
     if (!opm8 && hopperKernels()
-        && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
+        && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasProjBias && !allowBias16, sharded(t))
         && (lnGiven || Cm == 64)) {
       Sp16 = (S + 63) & ~63;
       opm16_3Wg = opmFused90::canRun3Wg(lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, n);
@@ -2117,12 +2133,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // normalised copy of the MSA at all)
   bool fusedIn = false;
   if constexpr (std::is_same_v<T, half>)
-    fusedIn = !opm8 && !opm16Fused && !lnGiven && opmin::applies(Cm, O) && !hasW(pre + ".leftProjectionBias") &&
-              !hasW(pre + ".rightProjectionBias");
+    fusedIn = !opm8 && !opm16Fused && !lnGiven && opmin::applies(Cm, O) && !hasProjBias;
   bool fusedInWide = false;
   if constexpr (std::is_same_v<T, half>)
-    fusedInWide = !opm8 && !opm16Fused && !fusedIn && !lnGiven && msa80::canOpmInWide(Cm, O) &&
-                  !hasW(pre + ".leftProjectionBias") && !hasW(pre + ".rightProjectionBias");
+    fusedInWide = !opm8 && !opm16Fused && !fusedIn && !lnGiven && msa80::canOpmInWide(Cm, O) && !hasProjBias;
   T* ln = (lnGiven || fusedIn || fusedInWide || opm8 || opm16Fused) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
   half* Lt16 = nullptr; half* Rt16 = nullptr;
@@ -2142,7 +2156,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                             lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
                             Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8ScUse,
                             lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
-                            (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(), np8);
+                            (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(), np8, bL, bR);
       e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * np8 * O * Sp8);
     }
   } else if (opm8) {
@@ -2178,7 +2192,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt16, Rt16, S, Sp16, n, Cm,
                            lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
                            (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(),
-                           np16, scL, scR);
+                           np16, scL, scR, bL, bR);
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -2209,15 +2223,21 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     for (size_t r0 = 0; r0 < rows; r0 += brows) {
       const size_t cr = std::min(brows, rows - r0);
       const T* lnc = lnGiven ? lnGiven + r0 * Cm : ln;
-      if (!lnGiven) layerNorm2<float, T>(t.msa + r0 * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+      if (!lnGiven) {
+        if (lnAttOut)
+          layerNormDual2<float, T>(t.msa + r0 * Cm, ln, lnAttOut + r0 * Cm, cr, Cm,
+                                   pre + ".layerNormInputScale", pre + ".layerNormInputOffset", attLnScale, attLnOffset);
+        else
+          layerNorm2<float, T>(t.msa + r0 * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+      }
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, O, (int)cr, Cm, &one, Wp, cudaType<T>(), O,
          (long long)Cm * O, lnc, cudaType<T>(), Cm, 0, &zero, lr + r0 * O, cudaType<T>(), O, (long long)rows * O, 2,
          CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
   }
-  if (!opm8 && !opm16Fused && hasW(pre + ".leftProjectionBias")) {      // rosettafold3's biased projections, before the mask
-    biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
-    biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
+  if (!opm8 && !opm16Fused && hasProjBias) {      // rosettafold3's biased projections, before the mask
+    if (hasBiasL) biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, bL, rows, O);
+    if (hasBiasR) biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, bR, rows, O);
   }
   if (!opm8 && !opm16Fused && !fusedIn && !fusedInWide) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
@@ -3357,10 +3377,16 @@ void msaBlock(Trunk& t, int k, bool last) {
       const bool opm8On = fp8TriHopper() || (LF_OPM8_SM89 && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox());
       static const bool opm16FuseOn = true;
       const int Oopm = (int)M.meta(B + ".outerProductMean.outerChannels", 32);
-      const bool noBias = !hasW(B + ".outerProductMean.leftProjectionBias");
-      const bool willOpm8 = opm8On && t.S > OPM_SHALLOW && noBias && gopm8::hasPlain8(t.Cm, Oopm, false);
+      const bool hasProjBias = hasW(B + ".outerProductMean.leftProjectionBias")
+                            || hasW(B + ".outerProductMean.rightProjectionBias");
+      const bool noBias = !hasProjBias;
+      const bool biasFusedShape = hasProjBias && hopperKernels() && t.Cm == 64
+                               && opmFused90::canRunShape(t.p16, t.n, t.S, t.Cm, Oopm, t.C, false, sharded(t));
+      const bool biasFused8 = biasFusedShape && (LF_OPM90_BIAS >= 2);
+      const bool biasFused16 = biasFusedShape && (LF_OPM90_BIAS >= 1);
+      const bool willOpm8 = opm8On && t.S > OPM_SHALLOW && (noBias || biasFused8) && gopm8::hasPlain8(t.Cm, Oopm, false);
       opm8FuseLast = last && msaLastLnOpt && willOpm8;
-      opm16Fuse = hopperKernels() && opm16FuseOn && !willOpm8 && noBias && gopm8::hasPlain(t.Cm, Oopm);
+      opm16Fuse = hopperKernels() && opm16FuseOn && !willOpm8 && (noBias || biasFused16) && gopm8::hasPlain(t.Cm, Oopm);
       opm8Dual = !last && willOpm8 && gopm8::hasDual8(t.Cm, 128);
       static const int msa8Env = 3;
       const bool willMsa8Ln = !last && t.Cm == 192 && !M.flag("trunk.dialect.chaiMsaFeatures") && ccMajor() >= 8 &&
@@ -3370,7 +3396,6 @@ void msaBlock(Trunk& t, int k, bool last) {
       // (not where the 8-bit product runs on the normalised rows it is given: 128 and 192 channels with FP8, Protenix-2 and Mol-1)
       const bool given8 = opm8On && t.S > OPM_SHALLOW && noBias && gopm8::hasPlain8(t.Cm, Oopm, true);
       const bool opm16Wide = !willOpm8 && !given8 && !opm16Fuse && noBias &&
-                             !hasW(B + ".outerProductMean.rightProjectionBias") &&
                              msa80::canOpmInWide(t.Cm, Oopm);
       const bool wideMsa8Ln = willMsa8Ln && !hasW(B + ".msaAttention1.outputProjectionBias") &&
                               fitsSmem(msa8cm::smemVg<192, true>()) && fitsSmem(msa8cm::smemOut<192>());
