@@ -3124,10 +3124,10 @@ inline bool wideE8Attn(int n, int C) { return LF_WIDE_E8 && n >= WIDE_E8_MIN && 
 #ifndef LF_FLASH8_2X2
 #define LF_FLASH8_2X2 1
 #endif
-// The length from which flash8 takes its SPEC form. An RTX 4500 Ada (60 SMs), the form alone changed: trunk level at 400 tokens,
-// -0.15% at 450, -0.4% at 600, -0.8% at 800, -1.2% at 1,000 (QWEN3).
+// The length from which flash8 takes its SPEC form. On an RTX 4500 Ada (60 SMs) SPEC from 600 tokens takes 0.4 to 1.2% off the trunk
+// (0.7% of the fold at 1,000), but at ten recycles and five samples the one input tried lost confidence (QWEN3): kept at 1,024.
 #ifndef LF_FLASH8_SPEC_SM89
-#define LF_FLASH8_SPEC_SM89 600
+#define LF_FLASH8_SPEC_SM89 1024
 #endif
 inline bool flash8Spec(int spec, int n) { return spec > 0 || (spec < 0 && n >= (ccOf() == 89 ? LF_FLASH8_SPEC_SM89 : 1024)); }
 #include "f8l2.h"
