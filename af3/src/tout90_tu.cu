@@ -209,7 +209,19 @@ void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const
   }
 }
 
-void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8) {
+  if (out8) {
+    if (useEdge) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K16<true, true, false, true>), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F,O8>");
+      lf_tu::launchPdl((toutgTin90K16<true, true, false, true>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((toutgTin90K16<false, true, false, true>), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F,O8>");
+      lf_tu::launchPdl((toutgTin90K16<false, true, false, true>), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+    }
+    return;
+  }
   static const bool ttHacc = haccAllowed();
   if (useEdge) {
     if (fold && ttHacc) {

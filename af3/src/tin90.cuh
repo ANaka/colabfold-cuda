@@ -1489,7 +1489,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                 const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr,
-                [[maybe_unused]] bool af2Standalone = false) {
+                [[maybe_unused]] bool af2Standalone = false, const half* wpgBiased = nullptr) {
   static const bool hopper = hopperKernels();
   static const bool tinSwzEnv = true;
   static const bool tinFoldEnv = true;
@@ -1498,7 +1498,8 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
 #if LF_AF2_TIN3WG
   if (launches && !t2 && af2Standalone && packedW && bias && threeGroups()) af2W3 = packedAf2Three(packedW);
 #endif
-  const bool tin3 = af2W3 || (!t2 && threeGroups() && !packedW && !bias);
+  const bool af2Fold8 = launches && !t2 && !packedW && wpgBiased && threeGroups();
+  const bool tin3 = af2W3 || af2Fold8 || (!t2 && threeGroups() && !packedW && !bias);
   const bool tinSwz = tin3 && tinSwzEnv && !af2W3;
   const bool tinFold = tin3 && tinFoldEnv && !af2W3;
   Params p;
@@ -1510,7 +1511,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = af2Fold8 ? nullptr : bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinFast = true;
   p.pk = tinFast;
   static const int trig = 0;
@@ -1539,9 +1540,9 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     static const bool tin8HaccEnv = haccAllowed();
     const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
         ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528));
-    const bool useTin8Hacc = tin8HaccEnv && L >= 384 && tin3 && tinSwz && tinFold && tinFast && !packedW && !useEdge8;
+    const bool useTin8Hacc = tin8HaccEnv && L >= 384 && tin3 && tinSwz && tinFold && tinFast && !packedW && !af2Fold8 && !useEdge8;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                      af2W3 ? af2W3 : (packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))))),
+                      af2W3 ? af2W3 : (af2Fold8 ? packed4iFoldedBiased(wpgBiased, lnScale, lnOffset, bias) : (packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                       { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if !defined(LF_AF3_MAIN_TU)

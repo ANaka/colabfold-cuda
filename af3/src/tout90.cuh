@@ -2470,6 +2470,8 @@ struct FuseTin16 {
   const half *packedWin = nullptr;
   __nv_bfloat16 *a16 = nullptr, *b16 = nullptr;
   int L = 0, Lp = 0;
+  bool out8 = false;
+  uint8_t *a8 = nullptr, *b8 = nullptr;
 };
 inline LF_TLS FuseTin16 FUSE_TIN16;
 
@@ -2497,7 +2499,7 @@ struct ParamsTT16 {
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
-template <bool EDGE, bool FOLD = false, bool HACC = false>
+template <bool EDGE, bool FOLD = false, bool HACC = false, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p) {
 #if LF_GIN90
   using namespace tr90;
@@ -2574,12 +2576,22 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
   if constexpr (EDGE) {
     const int pad = p.bodyCols * 64 + 16;
     if (pad < p.Lp) {
-      for (int k = blockIdx.x * 256 + tid; k < tout90::C * p.L; k += gridDim.x * 256) {
-        const size_t offset = ((size_t)(k / tout90::C) + (size_t)(k % tout90::C) * p.Lp) * p.Lp + pad;
-        *reinterpret_cast<uint4*>(p.a + offset) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(p.a + offset + 8) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(p.b + offset) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(p.b + offset + 8) = make_uint4(0, 0, 0, 0);
+      if constexpr (OUT8) {
+        uint8_t* a8 = reinterpret_cast<uint8_t*>(p.a);
+        uint8_t* b8 = reinterpret_cast<uint8_t*>(p.b);
+        for (int k = blockIdx.x * 256 + tid; k < tout90::C * p.L; k += gridDim.x * 256) {
+          const size_t offset = ((size_t)(k / tout90::C) + (size_t)(k % tout90::C) * p.Lp) * p.Lp + pad;
+          *reinterpret_cast<uint4*>(a8 + offset) = make_uint4(0, 0, 0, 0);
+          *reinterpret_cast<uint4*>(b8 + offset) = make_uint4(0, 0, 0, 0);
+        }
+      } else {
+        for (int k = blockIdx.x * 256 + tid; k < tout90::C * p.L; k += gridDim.x * 256) {
+          const size_t offset = ((size_t)(k / tout90::C) + (size_t)(k % tout90::C) * p.Lp) * p.Lp + pad;
+          *reinterpret_cast<uint4*>(p.a + offset) = make_uint4(0, 0, 0, 0);
+          *reinterpret_cast<uint4*>(p.a + offset + 8) = make_uint4(0, 0, 0, 0);
+          *reinterpret_cast<uint4*>(p.b + offset) = make_uint4(0, 0, 0, 0);
+          *reinterpret_cast<uint4*>(p.b + offset + 8) = make_uint4(0, 0, 0, 0);
+        }
       }
     }
   }
@@ -3054,11 +3066,42 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
           issueP(k + 1);
         }
       }
-      if constexpr (piece == 2) {
+      if constexpr (!OUT8 && piece == 2) {
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + wg);
       }
-      if constexpr (HACC) {
+      if constexpr (OUT8) {
+        const float* gates = acc + 32;
+        const uint32_t hmAB = packH(0.5f * mkA, 0.5f * mkB);
+        // Mask post-pack in 32-bit (NOT pre-pack uint16_t): ptxas 12.8 drops the low-half LOP3 during PRMT fusion!
+        const uint32_t keep32 = (mkA != 0.f ? 0x00FF00FFu : 0u) | (mkB != 0.f ? 0xFF00FF00u : 0u);
+        const uint32_t sA = sYu + (uint32_t)(blk * 8192);
+#pragma unroll
+        for (int n4 = 0; n4 < 8; n4 += 4) {
+          uint32_t pk[4];
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            const int nb = n4 + m, nbb = nb ^ 1;
+            auto gateE8 = [](float p0, float p1, float g0, float g1, uint32_t hm) -> uint16_t {
+              uint32_t h, t, r;
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(packH(g0, g1)), "r"(0x38003800u));
+              asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
+              asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packH(p0, p1)), "r"(t));
+              uint16_t e;
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(r));
+              return e;
+            };
+            const uint16_t ea = gateE8(acc[4 * nb],      acc[4 * nb + 2],      gates[4 * nb],      gates[4 * nb + 2],      hmAB);
+            const uint16_t eb = gateE8(acc[4 * nbb + 1], acc[4 * nbb + 3],     gates[4 * nbb + 1], gates[4 * nbb + 3],     hmAB);
+            pk[m] = ((uint32_t)ea | ((uint32_t)eb << 16)) & keep32;
+          }
+          const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
+          const uint32_t at = ((mrow & 1) ? 4096u : 0u) + 64u * ch + 16u * (wiw ^ (isEdge ? 0u : ((ch >> 1) & 3u)));
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"(sA + at + 256u * (uint32_t)(off + n4)), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+        }
+      } else if constexpr (HACC) {
         const uint32_t* gatesH = acc + 16;
         const uint32_t hmA = packH(0.5f * mkA, 0.5f * mkA), hmB = packH(0.5f * mkB, 0.5f * mkB);
         auto gate2h = [](uint32_t v, uint32_t gg, uint32_t hm) {
@@ -3138,8 +3181,14 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          store3(isEdge ? &p.maE : &p.ma, sYu, i0, j, 64 * blk);
-          store3(isEdge ? &p.mbE : &p.mb, sYu + 8192u, i0, j, 64 * blk);
+          if constexpr (OUT8) {
+            const uint32_t sA = sYu + (uint32_t)(blk * 8192);
+            store3(isEdge ? &p.maE : &p.ma, sA,         i0, j, 64 * blk);
+            store3(isEdge ? &p.mbE : &p.mb, sA + 4096u, i0, j, 64 * blk);
+          } else {
+            store3(isEdge ? &p.maE : &p.ma, sYu, i0, j, 64 * blk);
+            store3(isEdge ? &p.mbE : &p.mb, sYu + 8192u, i0, j, 64 * blk);
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
       }
@@ -3205,7 +3254,7 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #endif
 }
 #else
-void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl);
+void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -3217,7 +3266,9 @@ inline bool canFuseTin16(int L, int Lp) {
 inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
                           const half* Wout, const half* Wg, float* pair, int L, int Lp,
                           const float* ob = nullptr, const float* gb = nullptr) {
-  if (!canFuseTin16(L, Lp) || !FUSE_TIN16.a16 || !FUSE_TIN16.b16) return false;
+  const bool out8 = FUSE_TIN16.out8;
+  if (!canFuseTin16(L, Lp)) return false;
+  if (out8 ? (!FUSE_TIN16.a8 || !FUSE_TIN16.b8) : (!FUSE_TIN16.a16 || !FUSE_TIN16.b16)) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   const bool useEdge = (L % 64) >= 1 && (L % 64) <= 16;
   ParamsTT16 p{};
@@ -3235,7 +3286,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
 #else
   constexpr bool fold = false;
 #endif
-  if (!fold && (ob || gb)) return false;
+  if (!fold && (ob || gb || out8)) return false;
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
   if (fold) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   p.mwo    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fo.w : ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
@@ -3244,17 +3295,38 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwin   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_TIN16.packedWin, { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ma     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mb     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.maE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-  p.mbE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
-                        { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  if (out8) {
+    if (L < Lp) {
+      static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed8;
+      static LF_TLS const bool hookZ8 = (FORGET_HOOKS.push_back([] { zeroed8.clear(); }), true);
+      (void)hookZ8;
+      if (zeroed8.insert(std::make_tuple((const void*)FUSE_TIN16.a8, (const void*)FUSE_TIN16.b8, L, Lp)).second) {
+        CK(cudaMemsetAsync(FUSE_TIN16.a8, 0, plane * C, STREAM));
+        CK(cudaMemsetAsync(FUSE_TIN16.b8, 0, plane * C, STREAM));
+      }
+    }
+    p.ma  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN16.a8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane },
+                       { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.mb  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN16.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane },
+                       { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.maE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN16.a8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane },
+                       { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.mbE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN16.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane },
+                       { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.a = reinterpret_cast<uint16_t*>(FUSE_TIN16.a8); p.b = reinterpret_cast<uint16_t*>(FUSE_TIN16.b8);
+  } else {
+    p.ma  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                       { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mb  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                       { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.maE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.a16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                       { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.mbE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, FUSE_TIN16.b16, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 },
+                       { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.a = reinterpret_cast<uint16_t*>(FUSE_TIN16.a16); p.b = reinterpret_cast<uint16_t*>(FUSE_TIN16.b16);
+  }
   p.gc = gc; p.bc = fold ? fo.bias : bc; p.gi = gi; p.bi = fold ? fg.bias : bi; p.g_in = FUSE_TIN16.g_in; p.b_in = FUSE_TIN16.b_in; p.mask = FUSE_TIN16.mask;
   p.prodPtr = reinterpret_cast<const uint8_t*>(prodT);
-  p.a = reinterpret_cast<uint16_t*>(FUSE_TIN16.a16); p.b = reinterpret_cast<uint16_t*>(FUSE_TIN16.b16);
   p.L = L; p.Lp = Lp;
   static const bool tt8Lcols = true;
   p.bodyCols = useEdge ? (L / 64) : (tt8Lcols ? ((L + 63) / 64) : ((Lp + 63) / 64));
@@ -3266,9 +3338,19 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
-  tu_launchToutTin16(useEdge, fold, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
+  tu_launchToutTin16(useEdge, fold, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), out8);
 #else
-  if (useEdge) {
+  if (out8) {
+    if (useEdge) {
+      static LF_TLS bool a = false;
+      if (!a) { smemAttrNamed((toutgTin90K16<true, true, false, true>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F,O8>"); a = true; }
+      trunkPdlLaunch<1>(toutgTin90K16<true, true, false, true>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    } else {
+      static LF_TLS bool a = false;
+      if (!a) { smemAttrNamed((toutgTin90K16<false, true, false, true>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F,O8>"); a = true; }
+      trunkPdlLaunch<1>(toutgTin90K16<false, true, false, true>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    }
+  } else if (useEdge) {
     static LF_TLS bool attrE = false;
     if (!attrE) { smemAttrNamed((toutgTin90K16<true, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
                   smemAttrNamed((toutgTin90K16<true, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F>"); attrE = true; }
