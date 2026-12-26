@@ -63,7 +63,7 @@ struct Params {
   int n, a0, tilesRow, tiles; bool tr;
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -166,7 +166,7 @@ struct ParamsG {
   const float* ob; const float* qb; const float* gamma; const float* beta;
   int n, a0, tilesRow, tiles; bool tr;
 };
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <int RG, int NS>
 __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ ParamsG p) {
 #if LF_GIN90
@@ -337,7 +337,7 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
   p.ob = ob; p.qb = go.qb; p.gamma = go.gamma; p.beta = go.beta;
   p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = (n + 63) / 64; p.tiles = (int)(rows / n) * p.tilesRow; p.tr = tr;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   tu_launchGoutGate(p, sms, STREAM);
 #else
   static LF_TLS bool attr = false;
@@ -433,7 +433,7 @@ struct ParamsTE : ParamsT {
   int ec = 1;                 // edge column chunks per er-row strip: 1 (rem 1..32) or 3 (rem 33..48: 3 x 4x16 subtiles)
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 #if LF_GIN90
 template <int OFFB>
 TR90_DEVI void mmaRS64(float (&d)[32], const uint32_t (&a)[4], uint32_t blo, uint32_t bhi) {
@@ -911,7 +911,7 @@ struct LayT3W2 {
   static_assert(SMEM <= 232448, "goutTrans3K W2RES shared memory");
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false, bool FOLD = false, bool HACC_W2 = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
 #if LF_GIN90
@@ -2685,7 +2685,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #ifndef LF_GOUT3_RELU_E8
 #define LF_GOUT3_RELU_E8 0
 #endif
-#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
+#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU) && !defined(LF_GOUT90_TU)
 // ---- goutTrans3ReluE8K: 3-consumer-WG Hopper FP8 e4m3 ReLU+bias pair transition for cf-af2 (128->512->128)
 // Keeps Wout and Wg in exact FP16 (preserving p.qb / p.ob support); streams W1 [512][128] & W2 [128][512] in e4m3
 // (PER = 2, 4 steps x 128 hidden in 64-col halves, XN_SCALE = 16, MID_SCALE = 8 matching af2/src/fp8pair.cuh).
@@ -3652,7 +3652,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   static const bool gtWpackEnv = true;
   static const bool gtFoldEnv = true;
   const bool biased = gridbias90::enabled() && (go.qb || ob);
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
 #if LF_RF3_FUSE
   const auto launchTrans = biased ? tu_launchGoutTransBias : tu_launchGoutTrans;
 #else
@@ -3799,7 +3799,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                              : std::array<uint64_t, 3>{ (uint64_t)C, (uint64_t)n, (uint64_t)(p.a0 + rowCount) },
                           { (uint64_t)C * 2, (uint64_t)n * C * 2 },
                           tr ? std::array<uint32_t, 3>{ 64, 1, (uint32_t)ew } : std::array<uint32_t, 3>{ 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
     static const bool w1hOn = true;
     static const int gt3E8Env = 1;
     const bool useW1h = lfmath::allowApprox() && w1hOn;
@@ -3823,6 +3823,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
       launchTrans(true, true, gt3Ab(), useW1h, goE8, 0, nullptr, &p, sms, STREAM, usePdl, go.gatherE8);
+#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
+    } else if (e8Relu) {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
+      static LF_TLS bool attr3RE = false;
+      if (!attr3RE) { smemAttrNamed(goutTrans3ReluE8K<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K<edge>"); attr3RE = true; }
+      p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      trunkPdlLaunch<5>(goutTrans3ReluE8K<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+#endif
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
@@ -3876,7 +3884,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   ParamsT p{};
   fillBase(p, tilesRow, rowCount * tilesRow);
   fillE8(p);
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   {
     static const bool w1hOn = true;
     static const int gt3E8Env = 1;
@@ -3901,6 +3909,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !(goE8 && useW1h)) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
       launchTrans(false, true, gt3Ab(), useW1h, goE8, 0, &p, nullptr, sms, STREAM, usePdl, go.gatherE8);
+#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
+    } else if (e8Relu) {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
+      static LF_TLS bool attr3R = false;
+      if (!attr3R) { smemAttrNamed(goutTrans3ReluE8K<ParamsT>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K"); attr3R = true; }
+      p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      trunkPdlLaunch<5>(goutTrans3ReluE8K<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+#endif
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
@@ -4047,7 +4063,7 @@ inline bool run(bool pair16, const half* gathered, const half* Wout, const float
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ob = ob; p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = (n + 63) / 64; p.tiles = (int)(rows / n) * p.tilesRow; p.tr = tr;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   tu_launchGout(p, sms, STREAM);
 #else
   static LF_TLS bool attr = false;

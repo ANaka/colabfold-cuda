@@ -103,7 +103,7 @@ struct ParamsGGE : ParamsGG {
   int er = 4;           // edge rows per tile: 4 x 16 (tail 1..16) or 2 x 32 (tail 17..32)
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 #if LF_GIN90
 TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t dw) {
   const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
@@ -1824,7 +1824,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       if (!ctrRing) { CK(keptMalloc(&ctrRing, 64 * sizeof(uint32_t))); CK(cudaMemset(ctrRing, 0, 64 * sizeof(uint32_t))); }
       p.dynCtr = ctrRing + (ctrIdx++ & 63u);
     }
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
     static const int ggK136Env = -1;
     const bool ggK136 = lfmath::allowApprox() && ggFold && (ggK136Env >= 0 ? (ggK136Env != 0) : true);
 #if LF_RF3_FUSE
@@ -1992,7 +1992,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.tt = true;
     fl90::KV16_BUF = buf; fl90::KV16_L = n; fl90::KV16_T = T; fl90::V_SHIFT = vShift16;
   }
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   static const int ggK136Env2 = -1;
   const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : true);
   static const int gg3wgEnv = 0;
