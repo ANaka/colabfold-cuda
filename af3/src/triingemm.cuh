@@ -17,6 +17,15 @@
 #include "liveplanes.cuh"
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 
+// GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 MMAs in tgMain for wide-pair GEMMs
+// (C in {320, 384, 448, 512}, --approx only; --define=LF_TG_H16_SM12=0 restores base bit-exact).
+#ifndef LF_TG_H16_SM12
+#define LF_TG_H16_SM12 1
+#endif
+#if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
+namespace f8a { inline unsigned* pvHaccAcquire(); }
+#endif
+
 // LN of the padded plane's rows into f16 (a padding row is LN(0) = the offset, as triIn256K computes it);
 // TR: read pair transposed (row (i, j) takes pair (j, i), for the incoming FP8/TN triangle contraction);
 // 8/16-byte vectorised loads and stores for K % 4 == 0 (C 384/512 in bf16 or float: opendde lnPlaneK<384> 9.3 -> 7.7 ms,
@@ -264,12 +273,133 @@ __device__ __forceinline__ void tgMain(const half* __restrict__ X, const half* _
   }
   cpWait<0>();
 }
-template <int C, class TA, bool TR = false>
+#if LF_TG_H16_SM12
+__device__ __forceinline__ void tgMma16816h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+               : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)d; (void)a; (void)b0; (void)b1;
+#endif
+}
+// Separate H16 main loop (identical pipeline to tgMain) so HACC=false, af2, and rfd4p keep zero SASS drift.
+template <int C>
+__device__ __forceinline__ void tgMainH16(const half* __restrict__ X, const half* __restrict__ Wt, size_t row0, size_t pp,
+                                          unsigned char* smem, uint32_t (&accH)[4][8][2], size_t rs = C, size_t ks = 32,
+                                          unsigned rowWrap = 0, unsigned gridN = 0, unsigned gridNp = 0) {
+  constexpr int KC = C / 32;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int wm = warp & 1, wn = warp >> 1;
+  auto As = [&](int s) { return (half*)(smem + s * TG_STAGE); };
+  auto Bs = [&](int s) { return As(s) + 128 * 32; };
+  const int tid = threadIdx.x, l4 = lane >> 4, ar = wm * 64 + (lane & 15), kl = ((lane >> 3) & 1) * 8 + (lane & 7);
+  const int aBase = ar * 32 + ((l4 ^ ((ar >> 1) & 3)) << 3);
+  const int bBase = kl * 128 + wn * 64 + ((l4 ^ (lane & 7)) << 3);
+  const int dA = tgA(tid >> 2, (tid & 3) * 8), dB = tgB(tid >> 4, (tid & 15) * 8);
+  const half* sA[4]; bool okA[4];
+  const GridRow0 g0 = gridNp ? gridRow0(row0, gridNp) : GridRow0{0, 0};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    size_t q = row0 + (tid >> 2) + 32 * i;
+    okA[i] = q < pp;
+    size_t qr = 0;
+    if (okA[i]) {
+      if (gridNp) { okA[i] = gridPair(g0, (unsigned)(q - row0), gridN, gridNp, qr); if (!okA[i]) qr = 0; }
+      else if (rowWrap) { unsigned u = (unsigned)q, iq = u / rowWrap; qr = (size_t)iq * 32 * rowWrap + (u - iq * rowWrap); }
+      else qr = q;
+    }
+    sA[i] = X + qr * rs + (tid & 3) * 8;
+  }
+  const half* sB = Wt + (size_t)(tid >> 4) * 128 + (tid & 15) * 8;
+  auto issue = [&](int kc) {
+    if (kc < KC) {
+      half *A = As(kc % TG_STAGES), *B = Bs(kc % TG_STAGES);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cpAsync16(A + dA + i * 1024, sA[i] + kc * ks, okA[i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cpAsync16(B + dB + i * 1024, sB + (size_t)kc * 4096 + i * 1024, true);
+    }
+    cpCommit();
+  };
+#pragma unroll
+  for (int s0 = 0; s0 < TG_STAGES - 1; ++s0) issue(s0);
+  uint32_t af[2][4][4], bf[2][4][4];
+  auto load = [&](int buf, int kc, int ks) {
+    const half *A = As(kc % TG_STAGES), *B = Bs(kc % TG_STAGES);
+    const half* a0 = A + (aBase ^ (ks * 16));
+    const half* b0 = B + ks * 2048;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) ldsm4(af[buf][mi], a0 + mi * 512);
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) ldsm4t(bf[buf][nj], b0 + (bBase ^ (nj * 16)));
+  };
+  auto mmas = [&](int buf) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        tgMma16816h(accH[mi][2 * nj], af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
+        tgMma16816h(accH[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
+      }
+  };
+  cpWait<TG_STAGES - 2>();
+  __syncthreads();
+  issue(TG_STAGES - 1);
+  load(0, 0, 0);
+#pragma unroll
+  for (int kc = 0; kc < KC; ++kc) {
+    load(1, kc, 1);
+    mmas(0);
+    if (kc + 1 < KC) {
+      cpWait<TG_STAGES - 2>();
+      __syncthreads();
+      issue(kc + TG_STAGES);
+      load(0, kc + 1, 0);
+    }
+    mmas(1);
+  }
+  cpWait<0>();
+}
+__device__ __forceinline__ void tgReportH16Ovf(const uint32_t (&accH)[4][8][2], int lane, unsigned* pvOvf) {
+  uint32_t ovf = 0u;
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t u0 = accH[mi][j][0], u1 = accH[mi][j][1];
+      ovf |= ((u0 & 0x7C00u) == 0x7C00u) | ((u0 & 0x7C000000u) == 0x7C000000u) |
+             ((u1 & 0x7C00u) == 0x7C00u) | ((u1 & 0x7C000000u) == 0x7C000000u);
+    }
+  if (__any_sync(0xFFFFFFFFu, ovf != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+}
+#if defined(LF_AF3_MAIN_TU)
+template <auto Fn>
+inline bool tgH16KernReady() {
+  static LF_TLS int ready = -1;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, Fn) != cudaSuccess) { cudaGetLastError(); ready = 0; }
+    else ready = (a.ptxVersion >= 80) ? 1 : 0;
+  }
+  return ready == 1;
+}
+template <auto Fn>
+inline unsigned* tgH16Acquire() {
+  if ((ccOf() != 120 && ccOf() != 121) || !lfmath::allowApprox() || !haccAllowed() || !tgH16KernReady<Fn>()) return nullptr;
+  return f8a::pvHaccAcquire();
+}
+#endif
+#endif
+template <int C, class TA, bool TR = false, bool HACC = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
-    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32) {
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  if constexpr (HACC) return;
 #endif
   constexpr int KC = C / 32, NAB = C / 32, LDT = sizeof(TA) == 1 ? 80 : 72;
   const int ntLive = liveAb + (C + 127) / 128;
@@ -294,8 +424,19 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
       }
       msk[mi][h] = v;
     }
-  float acc[4][8][4] = {};
-  tgMain<C>(X, Wt, row0, pp, smem, acc);
+  using AccT = std::conditional_t<HACC, uint32_t, float>;
+  AccT acc[4][8][HACC ? 2 : 4] = {};
+  if constexpr (HACC) {
+#if LF_TG_H16_SM12
+    tgMainH16<C>(X, Wt, row0, pp, smem, acc);
+    tgReportH16Ovf(acc, lane, pvOvf);
+#else
+    (void)pvOvf;
+#endif
+  } else {
+    (void)pvOvf;
+    tgMain<C>(X, Wt, row0, pp, smem, acc);
+  }
   __syncthreads();                      // the stages are free: the epilogue's staging takes them
   if (t < NAB) {
     // a and b: projection n8 tiles 0..3 against their gates 4..7, staged channel-major for 8/16-byte row stores
@@ -308,11 +449,23 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         int chl = j * 4 + tig;
-        const float* p = acc[mi][j]; const float* q = acc[mi][j + 4];
-        Ta[chl * LDT + r0] = TA(p[0] * sigmH(q[0]) * m0);
-        Tb[chl * LDT + r0] = TA(p[1] * sigmH(q[1]) * m0);
-        Ta[chl * LDT + r0 + 8] = TA(p[2] * sigmH(q[2]) * m1);
-        Tb[chl * LDT + r0 + 8] = TA(p[3] * sigmH(q[3]) * m1);
+        float p0, p1, p2, p3, q0, q1, q2, q3;
+        if constexpr (HACC) {
+          const float2 fp0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j][0]));
+          const float2 fp1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j][1]));
+          const float2 fq0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j + 4][0]));
+          const float2 fq1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j + 4][1]));
+          p0 = fp0.x; p1 = fp0.y; p2 = fp1.x; p3 = fp1.y;
+          q0 = fq0.x; q1 = fq0.y; q2 = fq1.x; q3 = fq1.y;
+        } else {
+          const float* p = acc[mi][j]; const float* q = acc[mi][j + 4];
+          p0 = p[0]; p1 = p[1]; p2 = p[2]; p3 = p[3];
+          q0 = q[0]; q1 = q[1]; q2 = q[2]; q3 = q[3];
+        }
+        Ta[chl * LDT + r0] = TA(p0 * sigmH(q0) * m0);
+        Tb[chl * LDT + r0] = TA(p1 * sigmH(q1) * m0);
+        Ta[chl * LDT + r0 + 8] = TA(p2 * sigmH(q2) * m1);
+        Tb[chl * LDT + r0 + 8] = TA(p3 * sigmH(q3) * m1);
       }
     }
     __syncwarp();
@@ -356,8 +509,13 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int col = j * 8 + tig * 2;
-        *reinterpret_cast<half2*>(Os + g * LDO + col)       = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
-        *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+        if constexpr (HACC) {
+          *reinterpret_cast<uint32_t*>(Os + g * LDO + col)       = acc[mi][j][0];
+          *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + col) = acc[mi][j][1];
+        } else {
+          *reinterpret_cast<half2*>(Os + g * LDO + col)       = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
+          *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+        }
       }
       __syncwarp();
       if (cBase + c8 < C) {
@@ -385,8 +543,13 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         if (c0 + j * 8 >= C) continue;      // (a width not a multiple of 128 - Mol-1's 448 and 320: the last tile's padding)
-        if (q0 < pp) *reinterpret_cast<half2*>(t2 + r0 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
-        if (q1 < pp) *reinterpret_cast<half2*>(t2 + r1 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+        if constexpr (HACC) {
+          if (q0 < pp) *reinterpret_cast<uint32_t*>(t2 + r0 * C + c0 + j * 8) = acc[mi][j][0];
+          if (q1 < pp) *reinterpret_cast<uint32_t*>(t2 + r1 * C + c0 + j * 8) = acc[mi][j][1];
+        } else {
+          if (q0 < pp) *reinterpret_cast<half2*>(t2 + r0 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
+          if (q1 < pp) *reinterpret_cast<half2*>(t2 + r1 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+        }
       }
     }
 #endif
@@ -496,6 +659,18 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     } else
 #endif
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
+#if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
+    if constexpr (C == 384 || C == 448 || C == 512) {
+      if (PAIR16) {
+        if (unsigned* tgOvf = tgH16Acquire<triInGemmK<C, TA, true, true>>()) {
+          static LF_TLS bool attrTH = false;
+          if (!attrTH) { smemAttr((triInGemmK<C, TA, true, true>), (int)smem); attrTH = true; }
+          triInGemmK<C, TA, true, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, tgOvf);
+          return true;
+        }
+      }
+    }
+#endif
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb);
@@ -522,6 +697,18 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     } else
 #endif
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
+#if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
+    if constexpr (C == 384 || C == 448 || C == 512) {
+      if (PAIR16) {
+        if (unsigned* tgOvf = tgH16Acquire<triInGemmK<C, TA, false, true>>()) {
+          static LF_TLS bool attrH = false;
+          if (!attrH) { smemAttr((triInGemmK<C, TA, false, true>), (int)smem); attrH = true; }
+          triInGemmK<C, TA, false, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, tgOvf);
+          return true;
+        }
+      }
+    }
+#endif
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
     triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb);

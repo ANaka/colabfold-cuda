@@ -2426,7 +2426,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 
 // ---------------------------------------------------------------- grid attention kernels
 #include "flash.cuh"
-#if LF_PTRANS8H_SM12
+#if LF_PTRANS8H_SM12 || LF_TG_H16_SM12
 namespace f8a {
 inline unsigned* pvHaccAcquire() {
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
