@@ -45,6 +45,7 @@ struct Params {
   const half* qkvg = nullptr;
   int perH = 0, c6 = 0, rem = 0;
   bool halfEpi = false;
+  float s192D = 18.f;  // (#1095: S192 anchor in 16a2, 10.f RD default; 18.f RU when off / !16a2)
 };
 static_assert(offsetof(Params, qkvg) == 576 && sizeof(Params) == 640, "tk90::Params flat ABI");
 struct R2TailParams : Params {
@@ -879,7 +880,7 @@ template <> struct TokPvAcc<true, true> {
 template <int KEYS, int FIRST_M, bool ONES, bool W128 = false>
 FL90_DEVI void tokSoftmaxPV192s(uint32_t* S, TokPvAcc<true, ONES>& acc,
                                 __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
-                                float& l0, float& l1, uint32_t v64Lo, uint32_t v32Lo, int i0, int i1, int n) {
+                                float& l0, float& l1, uint32_t v64Lo, uint32_t v32Lo, int i0, int i1, int n, float s192D = 18.f) {
   constexpr uint64_t D64_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
   constexpr uint64_t D32_HI = ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62);
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -890,11 +891,11 @@ FL90_DEVI void tokSoftmaxPV192s(uint32_t* S, TokPvAcc<true, ONES>& acc,
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
     const float2 sf = __half22float2(both);
-    const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+    const __half2 uTile = (s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - s192D), __float2half_rd(ceilf(sf.y) - s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
     const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
     const float2 uf = __half22float2(uNew);
-    const bool b0 = (uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f);
-    const bool b1 = (uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f);
+    const bool b0 = (uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f);
+    const bool b1 = (uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f);
     if (b0) {
       if (i0 < n) {
         ovfBad |= 0x00008000u;
@@ -1279,7 +1280,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
       fenceR(S);
       const uint32_t vS = st + R * (compactT ? L::BIAS_T : BIAS_B) + (compactT ? L::KVP_T : L::KVP);
       tokSoftmaxPV192s<keys, FIRST_M, ONES, W128>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u,
-                                                  q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                                  q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
     }
   };
 
@@ -1791,7 +1792,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       if constexpr (QK8) {
         const uint32_t vS = st + R * (compactT ? L::BIAS_T : BIAS_B) + (compactT ? 1024u : 4096u);
         tokSoftmaxPV192s<keys, FIRST_M, ONES, true>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u,
-                                                    q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                                    q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
         return;
       }
       const uint32_t vS = st + R * (compactT ? L::BIAS_T : BIAS_B) + (compactT ? L::KV_T : KV_B);
@@ -1809,15 +1810,15 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
         const float2 sf = __half22float2(both);
-        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+        const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
         const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
         const float2 uf = __half22float2(uNew);
         const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
-        if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+        if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
           if (i0 < n) { ovfBad |= 0x00008000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); if (isfinite(sf.x)) atomicMax(&TOK_S192_OVF_MAX, (int)fminf(fabsf(sf.x), 1e9f)); }
           else atomicOr(&TOK_S192_OVF_MASK, 8u);
         }
-        if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+        if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
           if (i1 < n) { ovfBad |= 0x80000000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); if (isfinite(sf.y)) atomicMax(&TOK_S192_OVF_MAX, (int)fminf(fabsf(sf.y), 1e9f)); }
           else atomicOr(&TOK_S192_OVF_MASK, 8u);
         }
@@ -2340,12 +2341,12 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   if (tid == 32) {
     issueFull(0, 0, !bPre);
   }
-  if (tid == 64) {
-    issueFull(1, 1, true);
-  }
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   barWait(qFull, 0);
+  if (tid == 64) {
+    issueFull(1, 1, true);
+  }
   uint32_t qa[3][4];
   const uint32_t qSu = su(smem) + (uint32_t)(L::QGS + wg * KV_B);
 #pragma unroll
@@ -2421,7 +2422,7 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
     fenceR(S);
     const uint32_t vS = st + (uint32_t)((compactT ? bOffTail : bOffFull) + myS * (compactT ? L::KV_T : L::KV_SZ) + (compactT ? L::K_T : L::K_SZ));
     tokSoftmaxPV192s<keys, FIRST_M, true, true>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u,
-                                                q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                                q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
   };
 
   const uint32_t st0 = su(smem), st1 = st0 + (uint32_t)L::STAGE, st2 = st0 + (uint32_t)(2 * L::STAGE), stT = st0 + (uint32_t)L::OFF_T;
@@ -2649,11 +2650,11 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
       tma3(su(smem) + (uint32_t)(L::QGS + w * 4096), &p.mq32, qFull, h * 64, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
   }
   if (tid == 32) { issueFull(0, 0, !bPre); }
-  if (tid == 64) { issueFull(1, 1, !bPre); }
-  if (tid == 96) { issueFull(2, 2, !bPre); }
 
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   barWait(qFull, 0);
+  if (tid == 64) { issueFull(1, 1, !bPre); }
+  if (tid == 96) { issueFull(2, 2, !bPre); }
   uint32_t qa[2][4];
   {
     const uint32_t qSu = su(smem) + (uint32_t)(L::QGS + wg * 4096);
@@ -2736,7 +2737,7 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
     fenceR(S);
     const uint32_t vS = st + (uint32_t)(((sl == 2) ? bOff80 : bOffFull) + myS * ((sl == 2) ? L::KV80_SZ : L::KV_SZ) + ((sl == 2) ? L::K80_SZ : L::K_SZ));
     tokSoftmaxPV192s<64, FIRST_M, true, true>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u,
-                                              q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                              q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
   };
 
   const uint32_t st0 = su(smem), st1 = st0 + (uint32_t)L::STAGE, st2 = st0 + (uint32_t)(2 * L::STAGE);
@@ -2776,10 +2777,10 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
     fenceR(S80);
     const uint32_t vS = st2 + (uint32_t)(bOff80 + myS * L::KV80_SZ + L::K80_SZ);
     tokSoftmaxPV192s<64, 0, true, true>(S80, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u,
-                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
     wgWait0(); acc.fence();
     tokSoftmaxPV192s<16, 0, true, true>(S80 + 16, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS + 8192u), 0u,
-                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
   }
 
   barWait(qFull + 1, 0);
@@ -2848,7 +2849,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   p.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = (p.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
   p.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
@@ -3402,7 +3403,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3FullW128K(const __grid_constant
     fenceR(S);
     const uint32_t vS = st + R * BIAS_B + L::KVP;
     tokSoftmaxPV192s<64, FIRST_M, true, true>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u,
-                                              q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                              q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
   };
 
   // Peel t == 0 outside the K-loop (FIRST_M=1) and overlap PV_0 with QK_1.
@@ -3534,7 +3535,7 @@ inline void runR3Full(const half* qkvg, const half* bias, int stride, half* out,
   p.mb   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                    { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = (p.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
   p.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
@@ -3837,7 +3838,7 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
       const uint32_t v32 = vS + (compactT ? L::PL32_T : PL32);
       const uint32_t onesAddr = su(smem) + (uint32_t)L::ONES;
       const uint32_t v32Lo = ONES ? (((v32 >> 4) & 0x3fffu) | ((((onesAddr - v32) >> 4) & 0x3fffu) << 16)) : (uint32_t)desc32(v32);
-      tokSoftmaxPV192s<keys, FIRST_M, ONES>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, v64Lo, v32Lo, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+      tokSoftmaxPV192s<keys, FIRST_M, ONES>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, v64Lo, v32Lo, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
     }
   };
 
@@ -4413,9 +4414,9 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       const uint32_t onesAddr = su(smem) + (uint32_t)L::ONES;
       const uint32_t v32Lo = ONES ? (((v32 >> 4) & 0x3fffu) | ((((onesAddr - v32) >> 4) & 0x3fffu) << 16)) : (uint32_t)desc32(v32);
       if constexpr (W128)
-        tokSoftmaxPV192s<keys, FIRST_M, ONES, true>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+        tokSoftmaxPV192s<keys, FIRST_M, ONES, true>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(vS), 0u, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
       else
-      tokSoftmaxPV192s<keys, FIRST_M, ONES>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, v64Lo, v32Lo, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+      tokSoftmaxPV192s<keys, FIRST_M, ONES>(S, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, v64Lo, v32Lo, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
     }
   };
 
@@ -4494,7 +4495,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     acc.fence();
     fenceR(S8);
     tokSoftmaxPV192s<80, 0, ONES, true>(S8, acc, peaks, thresholdH, bFold, ovfBad, l0, l1, (uint32_t)desc128(kS + (uint32_t)K80), 0u,
-                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+                                        q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
   } else {
   barWait(full + 2, 0);
   loadAndQK(S0, st2, 2);
@@ -4625,7 +4626,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
   pt.out = out; pt.qBias = qBias; pt.outRowStride = (size_t)n * W; pt.outPosStride = W;
-  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.halfEpi = tokH2EpiOn(); pt.s192D = (pt.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
   pt.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   pt.biasPre = biasPre && TOK90_BIASPRE;
@@ -4748,7 +4749,7 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
   p.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = (p.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
   p.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
@@ -4832,7 +4833,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = (p.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
   // (GH200 261: 8-bit diffusion -2.0 ms, 16-bit +0.75 - the e4m3 form only by default; 2: both, 0: neither)
   static const int splitRel = getenv("AF3_TOK_SPLIT") ? atoi(getenv("AF3_TOK_SPLIT")) : 1;
   p.splitRel = splitRel >= 2 || (splitRel == 1 && TOK90_E8 > 0.f);
@@ -5220,7 +5221,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       if constexpr (S192) {
         const uint32_t v64Lo = vd64_0 + sD;
         const uint32_t v32Lo = ONES ? (vd32_0 + sD - (sD << 16)) : (vd32_0 + sD);
-        tokSoftmaxPV192s<keys, FIRST_M, ONES>(S, acc, peaks, threshold, bFold, ovfBad, l0, l1, v64Lo, v32Lo, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
+        tokSoftmaxPV192s<keys, FIRST_M, ONES>(S, acc, peaks, threshold, bFold, ovfBad, l0, l1, v64Lo, v32Lo, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n, p.s192D);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5602,15 +5603,15 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
           const float2 sf = __half22float2(both);
-          const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+          const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
           const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
           const float2 uf = __half22float2(uNew);
           const int i0 = q0 + ql, i1 = i0 + 8;
-          if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+          if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
             if (i0 < n) { ovfBad |= 0x00008000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
             else atomicOr(&TOK_S192_OVF_MASK, 8u);
           }
-          if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+          if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
             if (i1 < n) { ovfBad |= 0x80000000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
             else atomicOr(&TOK_S192_OVF_MASK, 8u);
           }
@@ -6123,15 +6124,15 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
           const float2 sf = __half22float2(both);
-          const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+          const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
           const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
           const float2 uf = __half22float2(uNew);
           const int i0 = q0 + ql, i1 = i0 + 8;
-          if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+          if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
             if (i0 < n) { ovfBad |= 0x00008000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
             else atomicOr(&TOK_S192_OVF_MASK, 8u);
           }
-          if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+          if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
             if (i1 < n) { ovfBad |= 0x80000000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
             else atomicOr(&TOK_S192_OVF_MASK, 8u);
           }
@@ -6578,15 +6579,15 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
         const float2 sf = __half22float2(both);
-        const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+        const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
         const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
         const float2 uf = __half22float2(uNew);
         const int i0 = rl.qt * BQ + ql, i1 = i0 + 8;
-        if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+        if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
           if (i0 < n) { ovfBad |= 0x00008000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
           else atomicOr(&TOK_S192_OVF_MASK, 8u);
         }
-        if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+        if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
           if (i1 < n) { ovfBad |= 0x80000000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
           else atomicOr(&TOK_S192_OVF_MASK, 8u);
         }
@@ -8633,15 +8634,15 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+      const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew);
       const int i0 = qOff + ql, i1 = i0 + 8;
-      if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+      if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
         if (i0 < n) { ovfPack |= (slot == 0 ? 0x00008000u : 0x00004000u); atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
         else atomicOr(&TOK_S192_OVF_MASK, 8u);
       }
-      if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+      if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
         if (i1 < n) { ovfPack |= (slot == 0 ? 0x80000000u : 0x40000000u); atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
         else atomicOr(&TOK_S192_OVF_MASK, 8u);
       }
@@ -9918,15 +9919,15 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+      const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew);
       const int i0 = qOff + ql, i1 = i0 + 8;
-      if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+      if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
         if (i0 < n) { ovfBad |= 0x00008000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
         else atomicOr(&TOK_S192_OVF_MASK, 8u);
       }
-      if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+      if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
         if (i1 < n) { ovfBad |= 0x80000000u; atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
         else atomicOr(&TOK_S192_OVF_MASK, 8u);
       }
@@ -10381,15 +10382,15 @@ __global__ void __launch_bounds__(Lay6Wg2q::THREADS, 1) tok90_6wg2qK(const __gri
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
       both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
       const float2 sf = __half22float2(both);
-      const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
+      const __half2 uTile = (p.s192D < 18.f) ? __halves2half2(__float2half_rd(ceilf(sf.x) - p.s192D), __float2half_rd(ceilf(sf.y) - p.s192D)) : __halves2half2(__float2half_ru(ceilf(sf.x) - 18.f), __float2half_ru(ceilf(sf.y) - 18.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
       const float2 uf = __half22float2(uNew);
       const int i0 = qOff + ql, i1 = i0 + 8;
-      if ((uf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
+      if ((uf.x != -INFINITY || sf.x != -INFINITY) && !(uf.x >= -8176.f && uf.x <= 32720.f)) {
         if (i0 < n) { ovfPack |= (slot == 0 ? 0x00008000u : 0x00004000u); atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.x) ? 4u : (uf.x > 32720.f ? 1u : 2u)); }
         else atomicOr(&TOK_S192_OVF_MASK, 8u);
       }
-      if ((uf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
+      if ((uf.y != -INFINITY || sf.y != -INFINITY) && !(uf.y >= -8176.f && uf.y <= 32720.f)) {
         if (i1 < n) { ovfPack |= (slot == 0 ? 0x80000000u : 0x40000000u); atomicOr(&TOK_S192_OVF_MASK, !isfinite(uf.y) ? 4u : (uf.y > 32720.f ? 1u : 2u)); }
         else atomicOr(&TOK_S192_OVF_MASK, 8u);
       }
@@ -10984,7 +10985,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   p.mb   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = (p.e8 == 0.f && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? ([] { static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10; return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f); })() : 18.f; TOK90_RAN = true;
   {
     static const bool biasPre16 = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE"))) &&
                                   !(getenv("AF3_TOK_BPRE16") && !atoi(getenv("AF3_TOK_BPRE16")));

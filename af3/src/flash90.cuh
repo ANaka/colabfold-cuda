@@ -3028,7 +3028,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
             }
             if (!biasRestSent) { issueBiasRest(); biasRestSent = true; }
             if (need6) q6SlotPend |= (1u << s);
-            if (t == 2) issueQ(k + 1);
+            if (t == 3) issueQ(k + 1);   // (later Q: one stage more of K/V before the issuer can stand on qEmpty; t = NST - 1 at NST 4)
             ++pS; if (pS == NST) { pS = 0; pPh ^= 1u; wrapped = true; }
           }
           if (need6) ++u6;
