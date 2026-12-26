@@ -3215,7 +3215,8 @@ inline bool canFuseTin16(int L, int Lp) {
 }
 
 inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
-                          const half* Wout, const half* Wg, float* pair, int L, int Lp) {
+                          const half* Wout, const half* Wg, float* pair, int L, int Lp,
+                          const float* ob = nullptr, const float* gb = nullptr) {
   if (!canFuseTin16(L, Lp) || !FUSE_TIN16.a16 || !FUSE_TIN16.b16) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   const bool useEdge = (L % 64) >= 1 && (L % 64) <= 16;
@@ -3234,8 +3235,9 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
 #else
   constexpr bool fold = false;
 #endif
+  if (!fold && (ob || gb)) return false;
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
-  if (fold) { fo = foldLn(Wout, gc, bc, nullptr); fg = foldLn(Wg, gi, bi, nullptr); }
+  if (fold) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   p.mwo    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fo.w : ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                         { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwg    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fold ? fg.w : ptc::kMajor(Wg, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
@@ -4293,7 +4295,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
                      bool prodE8, float* prodScalePtr) {
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 8) return false;
-  if (FUSE_TIN16.want && !ob && !gb && runGatedTin16(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp)) return true;
+  if (FUSE_TIN16.want && runGatedTin16(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, ob, gb)) return true;
   if (FUSE_TIN8.want && !ob && !gb && runGatedTin8(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr)) return true;
   if (FUSE_GIN.want && runGatedGin(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr, ob, gb)) return true;
   if (prodE8) { fprintf(stderr, "tout90::runGated: prodE8 fell through to BF16 toutg90K\n"); lfExit(1); }

@@ -2220,19 +2220,42 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       const float *ls = P(T + "/left_norm_input/scale", blk), *lo = P(T + "/left_norm_input/offset", blk);
       void* pa = e8 ? (void*)scratch<uint8_t>("ftri.a8", cs8 * C) : (void*)scratch<__nv_bfloat16>("ftri.abf", cs8 * C);
       void* pb = e8 ? (void*)scratch<uint8_t>("ftri.b8", cs8 * C) : (void*)scratch<__nv_bfloat16>("ftri.bbf", cs8 * C);
-      const half* wk = ptc::kMajor(w.wpg, C, 4 * C);
+#if LF_AF2_TOUT_TIN
+      const bool skipTin = !e8 && !outgoing && tout90::FUSE_TIN16.done &&
+                           tout90::FUSE_TIN16.a16 == (__nv_bfloat16*)pa && tout90::FUSE_TIN16.b16 == (__nv_bfloat16*)pb;
+      if (skipTin) tout90::FUSE_TIN16 = {};
+#else
+      const bool skipTin = false;
+#endif
+      const half* wk = skipTin ? nullptr : ptc::kMajor(w.wpg, C, 4 * C);
       // Explicit AF2 16-bit opt-in: tin90 caches a bit-preserving reorder of wk;
       // the FP32 biases stay in global memory. --fp8 keeps the 2-WG path (measured faster).
-      const bool ran = e8 ? tin90::run(true, pair, maskIn, ls, lo, nullptr, nullptr, nullptr, (uint8_t*)pa, (uint8_t*)pb, nullptr, L, np8, !outgoing, wk, w.bias)
-                          : tin90::run16(true, pair, maskIn, ls, lo, nullptr, nullptr, (__nv_bfloat16*)pa, (__nv_bfloat16*)pb, L, np8, !outgoing, wk, w.bias, LF_AF2_TIN3WG != 0);
+      const bool ran = skipTin || (e8 ? tin90::run(true, pair, maskIn, ls, lo, nullptr, nullptr, nullptr, (uint8_t*)pa, (uint8_t*)pb, nullptr, L, np8, !outgoing, wk, w.bias)
+                                      : tin90::run16(true, pair, maskIn, ls, lo, nullptr, nullptr, (__nv_bfloat16*)pa, (__nv_bfloat16*)pb, L, np8, !outgoing, wk, w.bias, LF_AF2_TIN3WG != 0));
       if (ran) {
         __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
-        triContractTN(m, np8, cs8, np8, cs8, C, 1.f, outgoing ? pa : pb, outgoing ? pb : pa, prod, e8, L);
+#if LF_AF2_TOUT_TIN
+        const bool fuseTin = !e8 && outgoing && tout90::canFuseTin16(L, np8);
+#else
+        const bool fuseTin = false;
+#endif
+        triContractTN(m, np8, cs8, np8, cs8, C, 1.f, (outgoing && !fuseTin) ? pa : pb, (outgoing && !fuseTin) ? pb : pa, prod, e8, L);
+#if LF_AF2_TOUT_TIN
+        if (fuseTin) {
+          tout90::FUSE_TIN16.a16 = (__nv_bfloat16*)pa;
+          tout90::FUSE_TIN16.b16 = (__nv_bfloat16*)pb;
+        }
+#endif
         if (!tout90::runGated(true, prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk), ls, lo,
                               PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk), pair, L, np8,
                               P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk))) {
           fprintf(stderr, "af2: tin90 ran and tout90::runGated did not\n"); lfExit(1);
         }
+#if LF_AF2_TOUT_TIN
+        if (fuseTin && !tout90::FUSE_TIN16.done) {
+          fprintf(stderr, "af2: tout90::FUSE_TIN16 armed with transposed contraction but did not run\n"); lfExit(1);
+        }
+#endif
         return;
       }
     }
@@ -2788,7 +2811,24 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     });
   };
   if (attentionFirst) { update(af2drop::Starting); update(af2drop::Ending); }
+#if LF_AF2_TOUT_TIN && (!defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST)
+  if (FAST && PAIR16 && C == 128 && !keep && hopperKernels() && !fp8TriHopper() &&
+      !shortPair((size_t)L * L, 128) && af2Wide128() && L >= AF2_WIDE_L && L >= h90TriMin() &&
+      fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+    const int m = (L + 15) / 16 * 16, np8 = L >= 640 ? (m + 63) / 64 * 64 : m;
+    if ((np8 % 16) == 0) {
+      const std::string Tin = S + "triangle_multiplication_incoming";
+      TriFused winW = triFusedWeights(Tin, blk, 128);
+      const float *ins = P(Tin + "/left_norm_input/scale", blk), *ino = P(Tin + "/left_norm_input/offset", blk);
+      const half* win = tin90::packed4iFoldedBiased(winW.wpg, ins, ino, winW.bias);
+      tout90::FUSE_TIN16 = { true, false, ins, ino, ones ? nullptr : mask, win, nullptr, nullptr, L, np8 };
+    }
+  }
+#endif
   update(af2drop::Outgoing);
+#if LF_AF2_TOUT_TIN
+  if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
+#endif
 #if LF_AF2_PAIR_FUSE
   const bool pairFuseOk = FAST && PAIR16 && C == 128 && ones && !attentionFirst && !keep && hopperKernels() &&
                           !shortPair((size_t)L * L, 128) && gridFusedFits(128) && !fp8Attn();
@@ -2815,6 +2855,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
   }
 #endif
   update(af2drop::Incoming);
+#if LF_AF2_TOUT_TIN
+  tout90::FUSE_TIN16 = {};
+#endif
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (!attentionFirst) {
 #if LF_AF2_PAIR_FUSE

@@ -1162,6 +1162,49 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   }
   return made[key] = d;
 }
+// AlphaFold 2 biased zero-sum fold: folds left_norm_input (g, b) and AF2's interleaved projection/gate biases
+// [0..511] from triFusedWeights (wpg [C][4C] + bias [5C]) into K-major [512][C] for toutgTin90K16.
+__global__ void foldZeroSum4iBiasedK(const half* __restrict__ wpg, const float* __restrict__ g,
+                                     const float* __restrict__ b, const float* __restrict__ bias, half* __restrict__ dst) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const int G = n >> 7, isGate = (n >> 6) & 1, r64 = n & 63;
+  const int col = isGate * 256 + 64 * G + r64;
+  const float w = __half2float(wpg[(size_t)k * 512 + (size_t)col]);
+  const float a = g[k] * w;
+  float sA = a, sB = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+  __shared__ float pA[4], pB[4];
+  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+  __syncthreads();
+  const float bn = bias ? bias[col] : 0.f;
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3] + bn) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+}
+inline const half* packed4iFoldedBiased(const half* wpg, const float* g, const float* b, const float* bias) {
+  struct Key {
+    const half* wpg; const float *g, *b, *bias;
+    bool operator<(const Key& o) const { return std::tie(wpg, g, b, bias) < std::tie(o.wpg, o.g, o.b, o.bias); }
+  };
+  static LF_TLS std::map<Key, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  const Key key{ wpg, g, b, bias };
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  half* d; CK(keptMalloc(&d, (size_t)512 * C * 2));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) { foldZeroSum4iBiasedK<<<512, C, 0, STREAM>>>(wpg, g, b, bias, d); pdlMarkPack(); }
+  else {
+    CaptureRelaxed scope;
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    foldZeroSum4iBiasedK<<<512, C, 0, side>>>(wpg, g, b, bias, d);
+    CK(cudaStreamSynchronize(side));
+  }
+  return made[key] = d;
+}
 // Adapted from OPUS 8affff89 / 82bb6854. Keep the original FP32
 // gate computation for both plane types.
 inline bool threeGroups() {
