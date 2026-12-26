@@ -119,14 +119,22 @@ packRowMajorMx8K(const half* __restrict__ W, uint8_t* __restrict__ w8, uint16_t*
       bad |= !isfinite(v);
       am = fmaxf(am, fabsf(v));
     }
-    if (bad && ovf) atomicExch(ovf, 1u);
-    const uint32_t code = ue8m0Of(am);
-    const float inv = ue8m0Inv(code);
-    for (int i = 0; i < 32; ++i) {
-      const float v = __half2float(W[(size_t)(k0 + i) * (size_t)N + rowTot]);
-      dst[sub * 32 + i] = (uint8_t)__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+    if (bad) {
+      if (ovf) atomicExch(ovf, 1u);
+      for (int i = 0; i < 32; ++i) {
+        const float v = __half2float(W[(size_t)(k0 + i) * (size_t)N + rowTot]);
+        dst[sub * 32 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
+      }
+      sfPair |= (uint16_t)(0xFFu << (8 * sub));
+    } else {
+      const uint32_t code = ue8m0Of(am);
+      const float inv = ue8m0Inv(code);
+      for (int i = 0; i < 32; ++i) {
+        const float v = __half2float(W[(size_t)(k0 + i) * (size_t)N + rowTot]);
+        dst[sub * 32 + i] = (uint8_t)__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+      }
+      sfPair |= (uint16_t)(code << (8 * sub));
     }
-    sfPair |= (uint16_t)(code << (8 * sub));
   }
   sfW[sfIdx] = sfPair;
 #else
@@ -606,8 +614,6 @@ mx8GridOutTrChunkGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_c
           const float2 p3 = p2f(*reinterpret_cast<const P162*>(&oldP.w));
           const float s0 = p0.x + a0.x, s1 = p0.y + a0.y, s2 = p1.x + a0.z, s3 = p1.y + a0.w;
           const float s4 = p2.x + a1.x, s5 = p2.y + a1.y, s6 = p3.x + a1.z, s7 = p3.y + a1.w;
-          badEpi |= !(isfinite(s0) && isfinite(s1) && isfinite(s2) && isfinite(s3) &&
-                      isfinite(s4) && isfinite(s5) && isfinite(s6) && isfinite(s7));
           uint4 outP;
           const P162 b0 = f2p(s0, s1);
           const P162 b1 = f2p(s2, s3);
@@ -617,6 +623,15 @@ mx8GridOutTrChunkGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_c
           memcpy(&outP.y, &b1, 4);
           memcpy(&outP.z, &b2, 4);
           memcpy(&outP.w, &b3, 4);
+#if LF_PAIR_FP16
+          constexpr uint32_t P16_EXP_LO = 0x7C00u, P16_EXP_HI = 0x7C000000u;
+#else
+          constexpr uint32_t P16_EXP_LO = 0x7F80u, P16_EXP_HI = 0x7F800000u;
+#endif
+          badEpi |= ((outP.x & P16_EXP_LO) == P16_EXP_LO) || ((outP.x & P16_EXP_HI) == P16_EXP_HI) ||
+                    ((outP.y & P16_EXP_LO) == P16_EXP_LO) || ((outP.y & P16_EXP_HI) == P16_EXP_HI) ||
+                    ((outP.z & P16_EXP_LO) == P16_EXP_LO) || ((outP.z & P16_EXP_HI) == P16_EXP_HI) ||
+                    ((outP.w & P16_EXP_LO) == P16_EXP_LO) || ((outP.w & P16_EXP_HI) == P16_EXP_HI);
           stCsU4(dstPtr, outP);
         }
         if (k < 3) {
