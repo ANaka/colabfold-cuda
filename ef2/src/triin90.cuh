@@ -1202,6 +1202,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
 #endif
 }
 
+#ifndef LF_TRI90_KERNELS_ONLY      // (trioutin16_tu.cu takes the kernels/device helpers alone)
 // the weights packed for the kernel: [NBLK * 64 (n)][CZ (k)] f16, k contiguous. Block b < 16: rows 0-31 plane channels 32 b .. +31's gates,
 // rows 32-63 their projections (plane channel ch < CZ is a's ch, else b's ch - CZ; Wpg's columns are the projection then the gate, a and b
 // interleaved: column 2 c + {0 a, 1 b}). Block 16 + g: the gating linear's (Wg) output channels 64 g .. +63.
@@ -1514,4 +1515,5 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   }
 #undef T90_LAUNCH
 }
+#endif
 }  // namespace tri90

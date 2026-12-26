@@ -5,7 +5,7 @@
 //   ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
-#define LF_EF2_MAIN_TU 1      // (this unit is cf-ef2's own: the Hopper kernels its other units hold may be called)
+#define LF_EF2_MAIN_TU 1     // (this unit links ef2's own *_tu.cu; the other ports that include ef2/src do not)
 #include <future>
 #include <memory>
 #include <thread>
