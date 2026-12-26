@@ -222,7 +222,8 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
     }
     std::vector<Alt> alts;
     for (const auto* nm : valid) {
-      // A full permutation is still one on the crop only if every source is also a destination.
+      // A full permutation is still one on the crop only if every source is also a destination. (Boltz-2 itself scores the others
+      // too, two atoms then taking one atom's place: a departure from it.)
       if (!std::all_of(cols.begin(), cols.end(), [&](size_t q) { return retained.count((*nm)[q]); })) continue;
       Alt a; for (size_t q : cols) a.push_back({byName.at(ref[q]), byName.at((*nm)[q])});
       alts.push_back(a);
