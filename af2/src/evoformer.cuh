@@ -12,6 +12,7 @@
 #include "msatr90.cuh"     // (Hopper: the MSA transition fused, from the emitted LayerNorm)
 #include "msatr90_fp8.cuh" // (Hopper: FP8 MSA transition fused, from the emitted e4m3 LayerNorm)
 #include "colattn90.h"     // (Hopper: zero-bias resident-KV MSA column attention, LF_AF2_COLATTN90)
+#include "qkvg90.h"       // (Hopper: plain weight-resident MSA QKV+G projection, LF_AF2_QKVG90)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -396,6 +397,56 @@ inline const half* scaledV(const half* w, int C, int Wp, float s) {
   scaleVColumnsK<<<blocks((size_t)C * 4 * Wp), 256, 0, STREAM>>>(w, d, C, Wp, s);
   return made[w] = d;
 }
+
+#if LF_AF2_QKVG90
+// Preparation stays with the main TU's weight pool and lifetime hooks. FP16 W
+// arrives AFTER scaledV's half rounding, in [K,N] order; FP8 arrives directly
+// from f8m::weight in [N,K] order. Never re-quantize that cached byte matrix.
+inline bool msaQkvg90(const void* x, const void* w, const float* bias, half* y,
+                      size_t rows, int C, int out, bool fp8, float alpha) {
+  if (!hopperKernels() || !qkvg90::available(rows, C, out, fp8, STREAM)) return false;
+  struct Prepared { const void* wk; const half* bias; };
+  static LF_TLS std::map<std::tuple<bool, const void*, const float*, cudaStream_t>, Prepared> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  const auto key = std::make_tuple(fp8, w, bias, STREAM);
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    cudaStreamCaptureStatus cs;
+    CK(cudaStreamIsCapturing(STREAM, &cs));
+    if (cs != cudaStreamCaptureStatusNone) return false;  // baseline on a capture miss
+    Prepared p{w, bias ? reinterpret_cast<const half*>(biasFor(bias, out, true)) : nullptr};
+    if (!fp8) {
+      half* wk = wpool<half>((size_t)C * out);
+      qkvg90::prepareWeight(static_cast<const half*>(w), wk, STREAM);
+      CK(cudaGetLastError());
+      p.wk = wk;
+    }
+    it = cache.emplace(key, p).first;
+  }
+  if (!qkvg90::run(x, it->second.wk, it->second.bias, y, rows, C, out, fp8, alpha, STREAM)) return false;
+  CK(cudaGetLastError());
+  return true;
+}
+#endif
+
+// Full QKV+G only: the shape gate also leaves the extra/template/pair uses of
+// attentionCore/Across on their baseline. With the switch off these execute
+// exactly the original GEMM, including its bias, alpha, beta and destination.
+inline void msaQkvg16(const half* x, const half* w, half* y, size_t rows, int C, int out, const float* bias) {
+#if LF_AF2_QKVG90
+  if (msaQkvg90(x, w, bias, y, rows, C, out, false, 1.f)) return;
+#endif
+  ltGemm(x, w, y, true, rows, C, out, bias, false, 0.f);
+}
+inline void msaQkvg8(const f8m::F8* x, const f8m::W& w, half* y, size_t rows, int C, int out, const float* bias) {
+#if LF_AF2_QKVG90
+  if (!LF_FP8_EMULATE && f8m::hasFp8() &&
+      msaQkvg90(x, w.wt, bias, y, rows, C, out, true, w.inv / f8m::XN_SCALE)) return;
+#endif
+  f8m::gemm(x, w, y, CUDA_R_16F, rows, C, out, bias, false, 0.f, 1.f / f8m::XN_SCALE);
+}
+
 inline float msaRowVScale(int L, int H, int D) {
   static const bool hopper = hopperKernels();
   return hopper ? fl90::gated4x4VScale(L, H, D) : 1.f;
@@ -473,7 +524,7 @@ inline void attentionCore(const half* xn, int Bt, int n, int C, const std::strin
   float* tmp = transposedBack ? scratch<float>("fatt.tmp", R * n * C) : nullptr;
   for (size_t b0 = 0; b0 < (size_t)Bt; b0 += R) {
     size_t bc = std::min(R, (size_t)Bt - b0), rc = bc * n;
-    ltGemm(xn + b0 * n * C, w.qkvg, qkvg, true, rc, C, 4 * Wp, w.qkvgBias, false, 0.f);
+    msaQkvg16(xn + b0 * n * C, w.qkvg, qkvg, rc, C, 4 * Wp, w.qkvgBias);
     flashGrid<half>(qkvg, bias, stride, keyMask, o, n, w.H, w.Dp, b0, bc, false, 1.f / sqrtf((float)w.D));
     if (!transposedBack) {
       ltGemm(o, w.out, residual + b0 * n * C, false, rc, Wp, C, P(A + "/output_b", blk), false, 1.f);
@@ -495,7 +546,7 @@ inline void attentionCoreAcross(const half* xn, int Bt, int n, int C, const std:
   AttnW w = attnWeights(A, blk, C);
   int Wp = w.H * w.Dp, stride = (n + 7) / 8 * 8;
   half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-  ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+  msaQkvg16(xn, w.qkvg, qkvg, rows, C, 4 * Wp, w.qkvgBias);
   // no bias (the column attention): the grid kernel takes none and loads no zeros; any other form wants them
   if (!bias && !(!keyMask && w.Dp == 32 && (!flashRegStaged() || flash2R1Takes()))) bias = zeroBias(w.H, n, stride);
   half* o = scratch<half>("fatt.o", rows * Wp);
@@ -618,8 +669,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         }
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         const float vs = t.msaOnes && fl90::use(L, rowsN) ? msaRowVScale(L, w.H, w.D) : 1.f;     // (as the 16-bit form's below; its own cached weight)
-        f8m::gemm(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? "/qkvg" : "/qkvg.vs"), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp,
-                  w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+        msaQkvg8(xn8, f8m::weight(R + "#" + std::to_string(blk) + (vs == 1.f ? "/qkvg" : "/qkvg.vs"), scaledV(w.qkvg, C, Wp, vs), C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
         if (!t.msaOnes) {
           half* oh = scratch<half>("fatt.o", rows * Wp);
           flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
@@ -664,7 +714,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
                                                                                     P(R + "/query_norm/offset", blk));
         }
-        ltGemm(xn, scaledV(w.qkvg, C, Wp, vs), qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+        msaQkvg16(xn, scaledV(w.qkvg, C, Wp, vs), qkvg, rows, C, 4 * Wp, w.qkvgBias);
       }
       if (!t.msaOnes) {
         half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -770,7 +820,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         return;
       }
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-      f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+      msaQkvg8(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
       if (!t.msaOnes) {
         float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
         if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
@@ -829,7 +879,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       return;
     }
     half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-    ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+    msaQkvg16(xn, w.qkvg, qkvg, rows, C, 4 * Wp, w.qkvgBias);
     if (!t.msaOnes) {
       float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
