@@ -1,0 +1,28 @@
+CHECK case=normal pad=255 pre=0 alt=0
+CHECK case=normal pad=255 pre=0 alt=1
+CHECK case=normal pad=255 pre=1 alt=0
+CHECK case=normal pad=255 pre=1 alt=1
+CHECK case=normal pad=0 pre=0 alt=0
+CHECK case=normal pad=0 pre=0 alt=1
+CHECK case=normal pad=0 pre=1 alt=0
+CHECK case=normal pad=0 pre=1 alt=1
+PASS case=normal launches=8 words_per_launch=3840000
+CHECK case=mask pad=255 pre=0 alt=0
+CHECK case=mask pad=255 pre=0 alt=1
+CHECK case=mask pad=255 pre=1 alt=0
+CHECK case=mask pad=255 pre=1 alt=1
+CHECK case=mask pad=0 pre=0 alt=0
+CHECK case=mask pad=0 pre=0 alt=1
+CHECK case=mask pad=0 pre=1 alt=0
+CHECK case=mask pad=0 pre=1 alt=1
+PASS case=mask launches=8 words_per_launch=3840000
+CHECK case=selected pad=255 pre=0 alt=0
+CHECK case=selected pad=255 pre=0 alt=1
+CHECK case=selected pad=255 pre=1 alt=0
+CHECK case=selected pad=255 pre=1 alt=1
+CHECK case=selected pad=0 pre=0 alt=0
+CHECK case=selected pad=0 pre=0 alt=1
+CHECK case=selected pad=0 pre=1 alt=0
+CHECK case=selected pad=0 pre=1 alt=1
+PASS case=selected launches=8 words_per_launch=3840000
+PASS qtcheck cases=3 launches=24
