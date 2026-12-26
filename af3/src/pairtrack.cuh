@@ -1007,6 +1007,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if defined(LF_AF3_MAIN_TU)
 #include "triinh16host.cuh"
 #endif
+#include "mx8triin12.h"
+#if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
+#include "mx8triin12host.cuh"
+#endif
 
 #include "tricontract.cuh"
 #if LF_TRICONTRACT_H16_SM12
@@ -1869,7 +1873,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
           const int K = live::planes(pre, C);
-          if (!tcIn && !tcWide && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+#if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
+          const bool inMx12 = !tcIn && !tcWide && !in8 && !in90 && CC >= 256 && C == CC &&
+            mx8ti12::run(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                         Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
+                         a8, b8, t2, n, np8, cs8, C, K, !outgoing);
+#else
+          constexpr bool inMx12 = false;
+#endif
+          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
