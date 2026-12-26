@@ -17,9 +17,10 @@ struct P {
   const uint8_t* warm;   // a byte of the weights, read ahead of the wait: this kernel's first global access is otherwise its last step
   int M, N, nFast;
   float alpha;
+  const float *xSc, *wSc;   // SC: a scale a row of X (the kernel ahead writes it) and one a column of W, in place of alpha
 };
 
-template <int NW, int BN, int ST, int K>
+template <int NW, int BN, int ST, int K, bool SC>
 __global__ void __launch_bounds__(128 * NW, 1) outK(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(BN == 64 || BN == 96 || BN == 192 || BN == 256, "zy8 BN");
@@ -53,6 +54,8 @@ __global__ void __launch_bounds__(128 * NW, 1) outK(const __grid_constant__ P p)
     for (int s = 0; s < PRE; ++s) { mbar_expect(bars + s, SB); loadB(s, s); }
   }
   static_assert((NW > 1 ? 2 : 1) * ST * 8 <= 96, "zy8 spare word");
+  float* sSc = reinterpret_cast<float*>(sm + ST * SB + 128);
+  if constexpr (SC) { for (int i = tid; i < BN; i += 128 * NW) sSc[i] = __ldg(p.wSc + n0 + i); }
   if (tid == 128 * NW - 1) {                       // the constant bank's epilogue lines, fetched while the kernel ahead still runs
     uint32_t w, t = (uint32_t)p.M;
     asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w) : "l"(p.warm) : "memory");
@@ -123,10 +126,17 @@ __global__ void __launch_bounds__(128 * NW, 1) outK(const __grid_constant__ P p)
 
   const float al = p.alpha;
   const int g = lane >> 2, tig = lane & 3, r0 = m0 + wg * 64 + wiw * 16 + g;
-  auto store = [&](const float* a, half* dst, int o) {
+  auto store = [&](const float* a, half* dst, int o, const float* sc, float sx) {
 #pragma unroll
     for (int gg = 0; gg < (TWO ? 4 : BN / 32); ++gg) {
       const int b = gg * 16 + o;
+      if constexpr (SC) {
+        const float4 w0 = *reinterpret_cast<const float4*>(sc + gg * 32), w1 = *reinterpret_cast<const float4*>(sc + gg * 32 + 4);
+        *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(pack_h2(a[b] * (w0.x * sx), a[b + 1] * (w0.y * sx)),
+                                                              pack_h2(a[b + 4] * (w0.z * sx), a[b + 5] * (w0.w * sx)),
+                                                              pack_h2(a[b + 8] * (w1.x * sx), a[b + 9] * (w1.y * sx)),
+                                                              pack_h2(a[b + 12] * (w1.z * sx), a[b + 13] * (w1.w * sx)));
+      } else
       *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(pack_h2(a[b] * al, a[b + 1] * al), pack_h2(a[b + 4] * al, a[b + 5] * al),
                                                             pack_h2(a[b + 8] * al, a[b + 9] * al), pack_h2(a[b + 12] * al, a[b + 13] * al));
     }
@@ -136,27 +146,39 @@ __global__ void __launch_bounds__(128 * NW, 1) outK(const __grid_constant__ P p)
     const int row = r0 + 8 * side;
     if (row < p.M) {
       half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      store(acc, dst, 2 * side);
-      if constexpr (TWO) store(acc1, dst + 128, 2 * side);
+      const float sx = SC ? p.xSc[row] : 0.f;
+      store(acc, dst, 2 * side, sSc + tig * 8, sx);
+      if constexpr (TWO) store(acc1, dst + 128, 2 * side, sSc + 128 + tig * 8, sx);
     }
   }
 #endif
 }
 
-template <int NW, int BN, int ST, int K>
-inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
-  constexpr int BM = 64 * NW, N = 768, smem = ST * (BM + BN) * 128 + 128;
+template <int NW, int BN, int ST, int K, bool SC = false>
+inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int N = 768, const float* xSc = nullptr, const float* wSc = nullptr) {
+  constexpr int BM = 64 * NW, smem = ST * (BM + BN) * 128 + 128 + (SC ? BN * 4 : 0);
   static_assert(smem <= 232448, "zy8 smem");
   static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(outK<NW, BN, ST, K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  if (!attr) { CK(cudaFuncSetAttribute(outK<NW, BN, ST, K, SC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, 128, BM > 128 ? BM / 2 : BM);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, 128, BN > 128 ? BN / 2 : BN);
-  p.out = out; p.warm = w8; p.M = M; p.N = N; p.alpha = alpha;
-  const unsigned mt = (unsigned)((M + BM - 1) / BM), nt = N / BN;
-  p.nFast = M > N && (nt & 1u);
-  if (p.nFast) pdlLaunch(outK<NW, BN, ST, K>, dim3(nt, mt), dim3(128 * NW), smem, p);
-  else clusterLaunch2D(outK<NW, BN, ST, K>, dim3(mt, nt), dim3(128 * NW), smem, 1, (nt & 1u) ? 1 : 2, true, p);
+  p.out = out; p.warm = w8; p.M = M; p.N = N; p.alpha = alpha; p.xSc = xSc; p.wSc = wSc;
+  const unsigned mt = (unsigned)((M + BM - 1) / BM), nt = (unsigned)(N / BN);
+  p.nFast = !SC && M > N && (nt & 1u);
+  if (p.nFast) pdlLaunch(outK<NW, BN, ST, K, SC>, dim3(nt, mt), dim3(128 * NW), smem, p);
+  else clusterLaunch2D(outK<NW, BN, ST, K, SC>, dim3(mt, nt), dim3(128 * NW), smem, 1, (nt & 1u) ? 1 : 2, true, p);
+}
+
+// The Q, K, V and G projection, [M][3072] in one launch, with a scale a row of X and one a column of W: the smallest tile that gives
+// every tile its own SM (the caller has asked zy8QkvTakes: the largest one does). The same bytes as qkvAllE8_144WsPersistK.
+inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms) {
+  const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
+  if (m64 * 32 <= sms)       launch<1, 96, 6, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  else if (m64 * 16 <= sms)  launch<1, 192, 5, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  else if (m128 * 16 <= sms) launch<2, 192, 5, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  else if (m192 * 16 <= sms) launch<3, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  else                       launch<4, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
 }
 
 // The smallest tile that still gives every tile its own SM (the caller has asked fits(): the largest one does)

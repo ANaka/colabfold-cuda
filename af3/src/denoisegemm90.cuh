@@ -6602,6 +6602,7 @@ void tu_launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, c
 void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl);
 void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
 void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl);
+void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms, cudaStream_t stream, bool usePdl);
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
@@ -6640,6 +6641,20 @@ inline bool zy8Takes(int M, int K, int N, const half* out) {
   if (M >= 2049 && M <= 2160) return false;
   if (K == 1536 && ((M >= 1025 && M <= 1368) || (M >= 1537 && M <= 2048) || (M >= 3073 && M <= 3168) || M > 7680)) return false;
   return M >= 64 && (((M + 255) / 256) * 4 <= sms || ((M + 191) / 192) * 3 <= sms);
+}
+// ...and the Q, K, V and G projection, in one launch of [M][3072] with its scales a row and a column: while one wave holds every tile
+// (2,048 rows on 132 SMs, five samples of 409 tokens). Past that the persistent and weight-resident kernels win by 5 - 50%
+#ifndef LF_ZY8_QKV90
+#define LF_ZY8_QKV90 1
+#endif
+inline bool zy8QkvTakes(int M, int K, int N, const half* out) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_ZY8_90 && LF_ZY8_QKV90 && sms >= 128 && fp8Denoiser() && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) &&
+         M >= 64 && ((M + 255) / 256) * 16 <= sms;
+}
+inline void runZy8Qkv(const uint8_t* x8, const uint8_t* w8Perm, const float* xSc, const float* wSc, half* out, int M) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  tu_runZy8Qkv(x8, w8Perm, xSc, wSc, out, M, sms, STREAM, pdlUse());
 }
 inline void runZy8(const uint8_t* x8, const uint8_t* w8Perm, half* out, int M, int K, float alpha) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

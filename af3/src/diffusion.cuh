@@ -1016,6 +1016,14 @@ __global__ void denW8PermK(const half* __restrict__ km, uint8_t* __restrict__ ou
   const __nv_fp8_e4m3 v(__half2float(km[(size_t)src * K + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+// an e4m3 weight [N][K] with its rows in that order (its scales a row stay in the output's order)
+__global__ void rowsPerm8K(const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int K, int N) {
+  const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 16;
+  if (e >= (size_t)K * N) return;
+  const unsigned n = (unsigned)(e / K), k = (unsigned)(e - (size_t)n * K);
+  const unsigned src = (n & ~31u) | ((n & 6u) << 2) | (((n >> 3) & 3u) << 1) | (n & 1u);
+  *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(in + (size_t)src * K + k);
+}
 inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
   static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
@@ -4365,7 +4373,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                                                   {B + ".vProjection", Wd, false}})
                                  : qkvgWeight(B, C, Wd, false);
         const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
-        struct QkvAllE8Entry { uint8_t* w8 = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; float* scVtQk8 = nullptr; float* qBiasSc = nullptr; };
+        struct QkvAllE8Entry { uint8_t *w8 = nullptr, *w8p = nullptr; float* sc = nullptr; float* scV512 = nullptr; float* scVt = nullptr; float* scVtQk8 = nullptr; float* qBiasSc = nullptr; };
         static LF_TLS std::map<const half*, QkvAllE8Entry> qkvAllW8;
         static LF_TLS const bool hookA = (FORGET_HOOKS.push_back([] {
           for (auto& [k, v] : qkvAllW8) {
@@ -4381,10 +4389,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const half* wPtr = Wh(wq);
         const half* km = ptc::kMajor(wPtr, C, NQ);
         auto& w8 = qkvAllW8[wPtr];
-        if (!w8.w8) {
-          w8.w8 = tri90_wpool8((size_t)NQ * C);
-          CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
-          dgemm90::launchPackColW8(km, w8.w8, w8.sc, NQ, C);
+        const bool zy8q = !vtBlk && !useTokPv8t && dgemm90::zy8QkvTakes((int)grows, C, NQ, at(qkvg, NQ));
+        if (zy8q ? !w8.w8p : !w8.w8) {
+          uint8_t*& to = zy8q ? w8.w8p : w8.w8;
+          to = tri90_wpool8((size_t)NQ * C);
+          if (!w8.sc) CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
+          uint8_t* plain = zy8q ? scratch<uint8_t>("dt.qkvW8", (size_t)NQ * C) : to;
+          dgemm90::launchPackColW8(km, plain, w8.sc, NQ, C);
+          if (zy8q) { rowsPerm8K<<<(unsigned)(((size_t)NQ * C / 16 + 255) / 256), 256, 0, STREAM>>>(plain, to, C, NQ); pdlMarkPack(); }
         }
         if (useTokQk8) {
           const float qkScale = sqrtf(rsqrtf((float)D) * LOG2E);
@@ -4426,6 +4438,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!dualDone) { fprintf(stderr, "diffusion: qkvAllE8 expected fused dual AdaLN\n"); lfExit(1); }
         e8Sat("denoiser: QKV All-E8 AdaLN (per-row)", x8, (size_t)krows * C);
         const float* useWSc = useTokQk8 ? w8.scVtQk8 : (useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc));
+        if (zy8q) dgemm90::runZy8Qkv(x8, w8.w8p, xSc, useWSc, at(qkvg, NQ), (int)grows);
+        else
         dgemm90::launchQkvAllE8(x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0, qk8Buf, useTokQk8 ? w8.qBiasSc : nullptr);
         qkvEarly = true;
       }
