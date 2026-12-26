@@ -277,7 +277,9 @@ def run_oracle(data, passes, weights, fast, per_pass=False):
         # oracle.py --passes exports a pair and coordinates at every pass, without block-0 taps.
         rms = r"(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)"
         rows = re.findall(rf"^pass (\d+):\s+pair\s+relRMS {rms}\s+atom37 positions\s+relRMS {rms}$", text, re.M)
-        if [int(i) for i, _, _ in rows] != list(range(passes)):
+        # Count headers independently so a malformed or non-finite duplicate cannot disappear.
+        headers = re.findall(r"^pass \d+:", text, re.M)
+        if len(headers) != len(rows) or [int(i) for i, _, _ in rows] != list(range(passes)):
             return None, f"expected pair and atom37 errors for all {passes} passes"
         atoms = max(float(a) for _, _, a in rows)
         pair = max(float(v) for _, v, _ in rows)
