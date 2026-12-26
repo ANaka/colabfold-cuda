@@ -40,6 +40,9 @@ def main():
     a = sys.argv[1:]
     show = next((x[7:] for x in a if x.startswith("--show=")), "")
     rtol = float(next((x[14:] for x in a if x.startswith("--ref-pos-tol=")), "0"))
+    if not np.isfinite(rtol) or rtol < 0:
+        print("--ref-pos-tol must be finite and non-negative")
+        sys.exit(1)
     pos = [x for x in a if not x.startswith("--")]
     N = read_bin(pos[0])
     with open(pos[1]) as f:
@@ -145,6 +148,10 @@ def main():
             fails.append("ref_pos_distances")
     # MSA
     packed = np.asarray(N["batch.msaPacked"]).reshape(-1, T)
+    # The trunk reads the pool depth from batch.sequences. batch.numMsa caps a draw.
+    if "batch.sequences" in N and N["batch.sequences"] != packed.shape[0]:
+        report.append(f"DIFF batch.sequences: {N['batch.sequences']:g} declared, {packed.shape[0]} packed rows")
+        fails.append("batch.sequences")
     nm = {"msa": packed & 0xff, "del": (packed >> 8) & 0xff, "mask": (packed >> 16) & 1}
     nm["msa"] = np.where(nm["msa"] > 127, nm["msa"] - 256, nm["msa"])
     jl = J["msa_mask"].any(-1)
@@ -166,6 +173,10 @@ def main():
                                   ("queriesToKeys", "queries_to_keys", 128), ("tokensToKeys", "tokens_to_keys", 128)]:
         oi, om, ji, jm = live_list(prefix_n, name_j)
         n_sub = int(N["batch.subsets"])
+        # Padding may differ across implementations, but each mask needs its own indices.
+        if oi.size != n_sub * per or om.size != oi.size or ji.size != jm.size or ji.size % per:
+            print(f"DIFF {name_j}: shape native {oi.shape}/{om.shape}, jax {ji.shape}/{jm.shape}")
+            sys.exit(1)
         o2, j2 = oi.reshape(n_sub, per), ji.reshape(-1, per)
         om2, jm2 = om.reshape(n_sub, per), jm.reshape(-1, per)
         # the subsets with any live slot on either side must agree, and the rest must be dead
@@ -211,13 +222,35 @@ def main():
     if "template_aatype" in J:
         j_tmpl = J["template_aatype"]
         n_jax = int(j_tmpl.shape[0])
-        n_passes = int(N["template.passes"]) if "template.passes" in N else max(int(N.get("template.templates", 0)), n_jax)
+
+        def template_count(key, default):
+            value = N.get(key, default)
+            if not np.isscalar(value) or not np.isfinite(value) or value < 0 or value % 1 != 0:
+                print(f"DIFF template_aatype: {key} must be a finite non-negative integer, got {value}")
+                sys.exit(1)
+            return int(value)
+
+        slots = template_count("template.templates", 0)
+        # Check the reference shape before allocating padding or repeated rows.
+        if slots > n_jax:
+            print(f"DIFF template_aatype: shape requires {slots} native slots, jax has {n_jax}")
+            sys.exit(1)
+        n_passes = template_count("template.passes", n_jax)
         rows = []
         found = False
         bad_tmpl = False
         for s in range(n_passes):
             t = N.get(f"template.{s}.aatype")
+            repeat_key = f"template.{s}.repeat"
+            rep = template_count(repeat_key, 1)
             if t is None:
+                # An explicitly declared, active pass cannot be supplied by zero padding.
+                if rep and ("template.passes" in N or repeat_key in N):
+                    msg = f"template_aatype: missing native template.{s}.aatype"
+                    report.append(f"MISS {msg}")
+                    fails.append(msg)
+                    bad_tmpl = True
+                    break
                 continue
             found = True
             arr = np.asarray(t, np.float64)
@@ -227,13 +260,9 @@ def main():
                 fails.append(msg)
                 bad_tmpl = True
                 break
-            rep = int(N.get(f"template.{s}.repeat", 1))
-            if rep < 0:
-                msg = f"template_aatype: negative repeat {rep} at slot {s}"
-                report.append(f"DIFF {msg}")
-                fails.append(msg)
-                bad_tmpl = True
-                break
+            if len(rows) + rep > n_jax:
+                print(f"DIFF template_aatype: shape exceeds {n_jax} jax rows at {repeat_key}={rep}")
+                sys.exit(1)
             rows += [arr] * rep
         if not bad_tmpl:
             if not found:
@@ -243,7 +272,6 @@ def main():
                     report.append("MISS template_aatype: missing native template.*.aatype")
                     fails.append("template_aatype: missing native template.*.aatype")
             else:
-                slots = int(N.get("template.templates", len(rows)))
                 if len(rows) < slots:
                     rows += [np.zeros(T)] * (slots - len(rows))
                 ours = np.stack(rows) if rows else np.zeros((0, T))
