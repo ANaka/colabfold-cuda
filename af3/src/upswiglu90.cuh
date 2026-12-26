@@ -2866,6 +2866,165 @@ upSwigluF16_3Wg192x256FinK(const __grid_constant__ PParams p) {
 #endif
 }
 
+template <int ST, int KFIX, int PRE_W = 1>
+__global__ void __launch_bounds__(384, 1)
+upSwigluF16_3Wg184x256FinK(const __grid_constant__ PParams p) {
+  constexpr int BM = 184;
+  static_assert(ST == 4 && KFIX == 768, "Fin tiles");
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BN = 256, BK = 64, HALF = 128;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int mt = (int)blockIdx.x, nt = (int)blockIdx.y;
+  const int m0 = mt * BM, c0 = nt * HALF, n0 = nt * BN;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+  const int pre = nch < ST ? nch : ST;
+  const int preW = PRE_W < pre ? PRE_W : pre;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < preW; ++s) {
+      mbar_expect(full + s, SB);
+      tma_load_2d(sB + s * BB,                &p.tmW, full + s, s * BK, n0);
+      tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, s * BK, n0 + 128);
+    }
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < preW; ++s) {
+      tma_load_2d(sA + s * AB,               &p.tmX, full + s, s * BK, m0);
+      if constexpr (BM == 192) tma_load_2d(sA + s * AB + 96 * BK * 2, &p.tmX, full + s, s * BK, m0 + 96);
+    }
+#pragma unroll
+    for (int s = preW; s < pre; ++s) {
+      mbar_expect(full + s, SB);
+      tma_load_2d(sB + s * BB,                &p.tmW, full + s, s * BK, n0);
+      tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, s * BK, n0 + 128);
+      tma_load_2d(sA + s * AB,                &p.tmX, full + s, s * BK, m0);
+      if constexpr (BM == 192) tma_load_2d(sA + s * AB + 96 * BK * 2,  &p.tmX, full + s, s * BK, m0 + 96);
+    }
+  }
+
+  // At BM=184, WG2 rereads rows 120..127. WG1 alone publishes them.
+  const int rowBase = (BM == 184 && wg == 2) ? 120 : wg * 64;
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)rowBase * (uint32_t)(BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+  uint32_t accH[64];
+  auto issue = [&](int s, auto sdTag) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint32_t a0 = sA_u + (uint32_t)(s * AB), b0 = sB_u + (uint32_t)(s * BB);
+    wgmma_fence();
+    wgmma_ss_n256k16_f16h<SD>(accH, desc_sw128(a0),           desc_sw128(b0));
+    wgmma_ss_n256k16_f16h<1>(accH,  (desc_sw128(a0) + 2ull), (desc_sw128(b0) + 2ull));
+    wgmma_ss_n256k16_f16h<1>(accH,  (desc_sw128(a0) + 4ull), (desc_sw128(b0) + 4ull));
+    wgmma_ss_n256k16_f16h<1>(accH,  (desc_sw128(a0) + 6ull), (desc_sw128(b0) + 6ull));
+    wgmma_commit();
+  };
+  mbar_wait(full + 0, 0);
+  issue(0, std::integral_constant<int, 0>{});
+  auto stepCh = [&](int ch) {
+    const int cur = ch % ST, prev = (ch - 1) % ST, nxtCh = ch - 1 + ST;
+    mbar_wait(full + cur, (ch / ST) & 1);
+    issue(cur, std::integral_constant<int, 1>{});
+    if (nxtCh < nch) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        mbar_expect(full + prev, SB);
+        tma_load_2d(sA + prev * AB,                &p.tmX, full + prev, nxtCh * BK, m0);
+        if constexpr (BM == 192) tma_load_2d(sA + prev * AB + 96 * BK * 2,  &p.tmX, full + prev, nxtCh * BK, m0 + 96);
+        tma_load_2d(sB + prev * BB,                &p.tmW, full + prev, nxtCh * BK, n0);
+        tma_load_2d(sB + prev * BB + 128 * BK * 2, &p.tmW, full + prev, nxtCh * BK, n0 + 128);
+      }
+    }
+  };
+  // (claude #1070, ChatGPT's form: the last three panels need no refill, so their products run in two column slices, N1 then N2, and the
+  //  N1 columns are stored while the N2 products run. Same products in the same order for every column: byte-identical.)
+  static_assert(ST == 4 && (KFIX >> 6) == 12, "last three panels resident");
+  constexpr int N1 = 128, N2 = 128;
+#pragma unroll 4
+  for (int ch = 1; ch < 9; ++ch) stepCh(ch);
+  wgmma_wait0();
+  uint32_t s1[N1 / 4], s2[N2 / 4];
+#pragma unroll
+  for (int i = 0; i < N1 / 4; ++i) asm volatile("mov.b32 %0, %1;\n" : "=r"(s1[i]) : "r"(accH[i]));
+#pragma unroll
+  for (int i = 0; i < N2 / 4; ++i) asm volatile("mov.b32 %0, %1;\n" : "=r"(s2[i]) : "r"(accH[N1 / 4 + i]));
+  auto slice = [&](int s, auto second) {
+    const uint64_t dA = desc_sw128(sA_u + (uint32_t)(s * AB)), dB = desc_sw128(sB_u + (uint32_t)(s * BB));
+    wgmma_fence();
+#pragma unroll
+    for (int q = 0; q < 8; q += 2) {
+      if constexpr (decltype(second)::value) wgmma_f16h_part128(s2, dA + (uint64_t)q, dB + (uint64_t)(N1 * 8 + q));
+      else                                   wgmma_f16h_part128(s1, dA + (uint64_t)q, dB + (uint64_t)q);
+    }
+    wgmma_commit();
+  };
+#pragma unroll
+  for (int ch = 9; ch < 12; ++ch) { mbar_wait(full + (ch & 3), (ch >> 2) & 1); slice(ch & 3, std::false_type{}); }
+#pragma unroll
+  for (int ch = 9; ch < 12; ++ch) slice(ch & 3, std::true_type{});
+  asm volatile("wgmma.wait_group.sync.aligned 3;\n" ::: "memory");
+
+  half* out = reinterpret_cast<half*>(p.out8);
+  const int r0 = m0 + rowBase + wiw * 16 + g, r1 = r0 + 8;
+  auto swH = [](uint32_t x2, uint32_t v2) -> uint32_t {
+    uint32_t h2, th, sl, r2;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(x2), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h2));
+    asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sl) : "r"(h2), "r"(th));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r2) : "r"(sl), "r"(v2));
+    return r2;
+  };
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0, o = side ? 1 : 0;
+    if (row < p.T && !(BM == 184 && wg == 2 && wiw == 0 && side == 0)) {
+      half* dst = out + (size_t)row * p.Hd + c0 + tig * 8;
+#pragma unroll
+      for (int gg = 0; gg < 2; ++gg) {
+        const int b = gg * 16, v = b + 8;
+        const uint32_t w0 = swH(s1[b+o+0], s1[v+o+0]);
+        const uint32_t w1 = swH(s1[b+o+2], s1[v+o+2]);
+        const uint32_t w2 = swH(s1[b+o+4], s1[v+o+4]);
+        const uint32_t w3 = swH(s1[b+o+6], s1[v+o+6]);
+        *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+      }
+    }
+  }
+  wgmma_wait0();
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0, o = side ? 1 : 0;
+    if (row < p.T && !(BM == 184 && wg == 2 && wiw == 0 && side == 0)) {
+      half* dst = out + (size_t)row * p.Hd + c0 + tig * 8;
+#pragma unroll
+      for (int gg = 2; gg < 4; ++gg) {
+        const int b = gg * 16, v = b + 8;
+        const uint32_t w0 = swH(s2[b-N1/4+o+0], s2[v-N1/4+o+0]);
+        const uint32_t w1 = swH(s2[b-N1/4+o+2], s2[v-N1/4+o+2]);
+        const uint32_t w2 = swH(s2[b-N1/4+o+4], s2[v-N1/4+o+4]);
+        const uint32_t w3 = swH(s2[b-N1/4+o+6], s2[v-N1/4+o+6]);
+        *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+      }
+    }
+  }
+#endif
+}
+
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x192 SwiGLU (512 thr, HACC accH[48] <=90 regs -> no setmaxnreg, ST=4 = 192.125 KiB).
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
@@ -4532,6 +4691,27 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
           static const bool fin = !(getenv("AF3_FIN_U") && !atoi(getenv("AF3_FIN_U")));     // (#1070: default on, =0 off)
           static LF_TLS bool aF = false;
           if (fin) {
+            static const int tile184 = getenv("ANAKA_BM184") ? atoi(getenv("ANAKA_BM184")) : 0;
+            if ((tile184 == 1 || tile184 == 2) && T == 2000 && K == 768 && Hd == 1536 && m192 == 11) {
+              constexpr int reservation = 4 * (184 + 256) * BK * 2 + 128;
+              static_assert(reservation == 225408, "BM184 bytes");
+              const int actual = tile184 == 1 ? reservation : smem3;
+              static LF_TLS bool attr184 = false;
+              if (!attr184) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg184x256FinK<4, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); attr184 = true; }
+              makeMap2D128F16(&p3.tmX, x, T, K, 184, BK);
+              static const bool clF = !(getenv("AF3_UP_CL12") && !atoi(getenv("AF3_UP_CL12")));
+              if (clF && (n256 % 2) == 0) {
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3((unsigned)m192, (unsigned)n256); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = actual; cfg.stream = STREAM;
+                cudaLaunchAttribute at[2]{};
+                at[0].id = cudaLaunchAttributeClusterDimension;
+                at[0].val.clusterDim.x = 1; at[0].val.clusterDim.y = 2; at[0].val.clusterDim.z = 1;
+                at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[1].val.programmaticStreamSerializationAllowed = 1;
+                cfg.numAttrs = pdlNow() ? 2 : 0; cfg.attrs = cfg.numAttrs ? at : nullptr;   // (one pdlNow a launch, #341)
+                CK(cudaLaunchKernelEx(&cfg, upSwigluF16_3Wg184x256FinK<4, KFIX, 1>, p3));
+              } else pdlLaunch(upSwigluF16_3Wg184x256FinK<4, KFIX, 1>, dim3((unsigned)m192, (unsigned)n256), dim3(384), actual, p3);
+              return;
+            }
             if (!aF) { CK(cudaFuncSetAttribute(upSwigluF16_3Wg192x256FinK<4, KFIX, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); aF = true; }
             static const bool clF = !(getenv("AF3_UP_CL12") && !atoi(getenv("AF3_UP_CL12")));
             if (clF && (n256 % 2) == 0) {
