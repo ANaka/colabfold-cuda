@@ -1,0 +1,355 @@
+THREE n=200 sms=132 runtime=13000 driver=13050 timing=1 rounds=12 reps=32 gpu=NVIDIA H100 80GB HBM3
+SETUP role=0 regs=96 local=0 smem=166000 occupancy=1
+SETUP role=33 regs=90 local=0 smem=211200 occupancy=1
+SETUP role=30 regs=92 local=0 smem=211200 occupancy=1
+FLAG case=0 role=0 stride=208 qpre=0 qbias=0 actual=0 want=0
+WORDS case=0 role=0 fnv=2fe612630d9a495d invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=0 role=33 stride=208 qpre=0 qbias=0 actual=0 want=0
+WORDS case=0 role=33 fnv=2fe612630d9a495d invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=0 role=30 stride=208 qpre=0 qbias=0 actual=0 want=0
+WORDS case=0 role=30 fnv=2fe612630d9a495d invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=1 role=0 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=1 role=0 fnv=1f8662c8eda7f383 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=1 role=33 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=1 role=33 fnv=1f8662c8eda7f383 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=1 role=30 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=1 role=30 fnv=1f8662c8eda7f383 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=2 role=0 stride=200 qpre=0 qbias=1 actual=0 want=0
+WORDS case=2 role=0 fnv=61269a1900e7ceeb invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=2 role=33 stride=200 qpre=0 qbias=1 actual=0 want=0
+WORDS case=2 role=33 fnv=61269a1900e7ceeb invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=2 role=30 stride=200 qpre=0 qbias=1 actual=0 want=0
+WORDS case=2 role=30 fnv=61269a1900e7ceeb invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=3 role=0 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=3 role=0 fnv=9ee0d97685246325 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=3 role=33 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=3 role=33 fnv=9ee0d97685246325 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=3 role=30 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=3 role=30 fnv=9ee0d97685246325 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=4 role=0 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=4 role=0 fnv=9c500348842b1725 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=4 role=33 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=4 role=33 fnv=9c500348842b1725 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=4 role=30 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=4 role=30 fnv=9c500348842b1725 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=5 role=0 stride=224 qpre=0 qbias=1 actual=0 want=0
+WORDS case=5 role=0 fnv=38304251422f0035 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=5 role=33 stride=224 qpre=0 qbias=1 actual=0 want=0
+WORDS case=5 role=33 fnv=38304251422f0035 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=5 role=30 stride=224 qpre=0 qbias=1 actual=0 want=0
+WORDS case=5 role=30 fnv=38304251422f0035 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=6 role=0 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=6 role=0 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=6 role=33 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=6 role=33 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=6 role=30 stride=208 qpre=1 qbias=0 actual=0 want=0
+WORDS case=6 role=30 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=7 role=0 stride=208 qpre=1 qbias=0 actual=1 want=1
+WORDS case=7 role=0 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=7 role=33 stride=208 qpre=1 qbias=0 actual=1 want=1
+WORDS case=7 role=33 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=7 role=30 stride=208 qpre=1 qbias=0 actual=1 want=1
+WORDS case=7 role=30 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=8 role=0 stride=208 qpre=1 qbias=0 actual=1 want=1
+WORDS case=8 role=0 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=8 role=33 stride=208 qpre=1 qbias=0 actual=1 want=1
+WORDS case=8 role=33 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+FLAG case=8 role=30 stride=208 qpre=1 qbias=0 actual=1 want=1
+WORDS case=8 role=30 fnv=be65f17f2926b3e6 invalid=0 oracle=0 main=0 tail=0 dmain=0 dtail=0
+GRAPH role=0 count=4 nodes=32 verified=4
+GRAPH role=33 count=4 nodes=32 verified=4
+GRAPH role=30 count=4 nodes=32 verified=4
+GRAPH role=0 count=4 nodes=32 verified=4
+TIME count=4 round=0 pos=0 pair=1 slot=0 use=0 ms=0.725471973
+TIME count=4 round=0 pos=0 pair=1 slot=1 use=1 ms=0.756287992
+TIME count=4 round=0 pos=0 pair=1 slot=2 use=1 ms=0.755392015
+TIME count=4 round=0 pos=0 pair=1 slot=3 use=0 ms=0.728096008
+TIME count=4 round=0 pos=1 pair=2 slot=0 use=0 ms=0.725727975
+TIME count=4 round=0 pos=1 pair=2 slot=1 use=2 ms=0.748928010
+TIME count=4 round=0 pos=1 pair=2 slot=2 use=2 ms=0.743968010
+TIME count=4 round=0 pos=1 pair=2 slot=3 use=0 ms=0.719648004
+TIME count=4 round=0 pos=2 pair=3 slot=0 use=0 ms=0.721888006
+TIME count=4 round=0 pos=2 pair=3 slot=1 use=3 ms=0.719839990
+TIME count=4 round=0 pos=2 pair=3 slot=2 use=3 ms=0.719168007
+TIME count=4 round=0 pos=2 pair=3 slot=3 use=0 ms=0.719456017
+TIME count=4 round=1 pos=0 pair=3 slot=0 use=3 ms=0.721952021
+TIME count=4 round=1 pos=0 pair=3 slot=1 use=0 ms=0.717855990
+TIME count=4 round=1 pos=0 pair=3 slot=2 use=0 ms=0.719424009
+TIME count=4 round=1 pos=0 pair=3 slot=3 use=3 ms=0.715871990
+TIME count=4 round=1 pos=1 pair=2 slot=0 use=2 ms=0.737663984
+TIME count=4 round=1 pos=1 pair=2 slot=1 use=0 ms=0.719295979
+TIME count=4 round=1 pos=1 pair=2 slot=2 use=0 ms=0.718847990
+TIME count=4 round=1 pos=1 pair=2 slot=3 use=2 ms=0.736288011
+TIME count=4 round=1 pos=2 pair=1 slot=0 use=1 ms=0.746656001
+TIME count=4 round=1 pos=2 pair=1 slot=1 use=0 ms=0.720543981
+TIME count=4 round=1 pos=2 pair=1 slot=2 use=0 ms=0.717440009
+TIME count=4 round=1 pos=2 pair=1 slot=3 use=1 ms=0.748031974
+TIME count=4 round=2 pos=0 pair=2 slot=0 use=0 ms=0.720607996
+TIME count=4 round=2 pos=0 pair=2 slot=1 use=2 ms=0.736191988
+TIME count=4 round=2 pos=0 pair=2 slot=2 use=2 ms=0.737280011
+TIME count=4 round=2 pos=0 pair=2 slot=3 use=0 ms=0.718591988
+TIME count=4 round=2 pos=1 pair=3 slot=0 use=0 ms=0.721376002
+TIME count=4 round=2 pos=1 pair=3 slot=1 use=3 ms=0.719392002
+TIME count=4 round=2 pos=1 pair=3 slot=2 use=3 ms=0.718847990
+TIME count=4 round=2 pos=1 pair=3 slot=3 use=0 ms=0.717504025
+TIME count=4 round=2 pos=2 pair=1 slot=0 use=0 ms=0.720384002
+TIME count=4 round=2 pos=2 pair=1 slot=1 use=1 ms=0.746591985
+TIME count=4 round=2 pos=2 pair=1 slot=2 use=1 ms=0.746111989
+TIME count=4 round=2 pos=2 pair=1 slot=3 use=0 ms=0.720095992
+TIME count=4 round=3 pos=0 pair=1 slot=0 use=1 ms=0.746528029
+TIME count=4 round=3 pos=0 pair=1 slot=1 use=0 ms=0.719648004
+TIME count=4 round=3 pos=0 pair=1 slot=2 use=0 ms=0.717279971
+TIME count=4 round=3 pos=0 pair=1 slot=3 use=1 ms=0.747871995
+TIME count=4 round=3 pos=1 pair=3 slot=0 use=3 ms=0.719327986
+TIME count=4 round=3 pos=1 pair=3 slot=1 use=0 ms=0.719232023
+TIME count=4 round=3 pos=1 pair=3 slot=2 use=0 ms=0.715583980
+TIME count=4 round=3 pos=1 pair=3 slot=3 use=3 ms=0.720607996
+TIME count=4 round=3 pos=2 pair=2 slot=0 use=2 ms=0.739296019
+TIME count=4 round=3 pos=2 pair=2 slot=1 use=0 ms=0.717791975
+TIME count=4 round=3 pos=2 pair=2 slot=2 use=0 ms=0.717984021
+TIME count=4 round=3 pos=2 pair=2 slot=3 use=2 ms=0.736127973
+TIME count=4 round=4 pos=0 pair=3 slot=0 use=0 ms=0.718847990
+TIME count=4 round=4 pos=0 pair=3 slot=1 use=3 ms=0.719168007
+TIME count=4 round=4 pos=0 pair=3 slot=2 use=3 ms=0.720831990
+TIME count=4 round=4 pos=0 pair=3 slot=3 use=0 ms=0.718208015
+TIME count=4 round=4 pos=1 pair=1 slot=0 use=0 ms=0.718176007
+TIME count=4 round=4 pos=1 pair=1 slot=1 use=1 ms=0.746208012
+TIME count=4 round=4 pos=1 pair=1 slot=2 use=1 ms=0.749023974
+TIME count=4 round=4 pos=1 pair=1 slot=3 use=0 ms=0.717472017
+TIME count=4 round=4 pos=2 pair=2 slot=0 use=0 ms=0.720063984
+TIME count=4 round=4 pos=2 pair=2 slot=1 use=2 ms=0.739040017
+TIME count=4 round=4 pos=2 pair=2 slot=2 use=2 ms=0.735776007
+TIME count=4 round=4 pos=2 pair=2 slot=3 use=0 ms=0.718271971
+TIME count=4 round=5 pos=0 pair=2 slot=0 use=2 ms=0.740704000
+TIME count=4 round=5 pos=0 pair=2 slot=1 use=0 ms=0.717408001
+TIME count=4 round=5 pos=0 pair=2 slot=2 use=0 ms=0.717311978
+TIME count=4 round=5 pos=0 pair=2 slot=3 use=2 ms=0.737887979
+TIME count=4 round=5 pos=1 pair=1 slot=0 use=1 ms=0.745728016
+TIME count=4 round=5 pos=1 pair=1 slot=1 use=0 ms=0.718752027
+TIME count=4 round=5 pos=1 pair=1 slot=2 use=0 ms=0.716543972
+TIME count=4 round=5 pos=1 pair=1 slot=3 use=1 ms=0.748416007
+TIME count=4 round=5 pos=2 pair=3 slot=0 use=3 ms=0.719680011
+TIME count=4 round=5 pos=2 pair=3 slot=1 use=0 ms=0.718303978
+TIME count=4 round=5 pos=2 pair=3 slot=2 use=0 ms=0.717311978
+TIME count=4 round=5 pos=2 pair=3 slot=3 use=3 ms=0.716192007
+TIME count=4 round=6 pos=0 pair=1 slot=0 use=1 ms=0.747871995
+TIME count=4 round=6 pos=0 pair=1 slot=1 use=0 ms=0.719936013
+TIME count=4 round=6 pos=0 pair=1 slot=2 use=0 ms=0.717343986
+TIME count=4 round=6 pos=0 pair=1 slot=3 use=1 ms=0.747008026
+TIME count=4 round=6 pos=1 pair=2 slot=0 use=2 ms=0.738175988
+TIME count=4 round=6 pos=1 pair=2 slot=1 use=0 ms=0.718591988
+TIME count=4 round=6 pos=1 pair=2 slot=2 use=0 ms=0.717760026
+TIME count=4 round=6 pos=1 pair=2 slot=3 use=2 ms=0.741855979
+TIME count=4 round=6 pos=2 pair=3 slot=0 use=3 ms=0.721696019
+TIME count=4 round=6 pos=2 pair=3 slot=1 use=0 ms=0.719680011
+TIME count=4 round=6 pos=2 pair=3 slot=2 use=0 ms=0.720672011
+TIME count=4 round=6 pos=2 pair=3 slot=3 use=3 ms=0.723392010
+TIME count=4 round=7 pos=0 pair=3 slot=0 use=0 ms=0.721823990
+TIME count=4 round=7 pos=0 pair=3 slot=1 use=3 ms=0.722400010
+TIME count=4 round=7 pos=0 pair=3 slot=2 use=3 ms=0.719327986
+TIME count=4 round=7 pos=0 pair=3 slot=3 use=0 ms=0.722368002
+TIME count=4 round=7 pos=1 pair=2 slot=0 use=0 ms=0.722783983
+TIME count=4 round=7 pos=1 pair=2 slot=1 use=2 ms=0.740288019
+TIME count=4 round=7 pos=1 pair=2 slot=2 use=2 ms=0.740576029
+TIME count=4 round=7 pos=1 pair=2 slot=3 use=0 ms=0.722303987
+TIME count=4 round=7 pos=2 pair=1 slot=0 use=0 ms=0.723648012
+TIME count=4 round=7 pos=2 pair=1 slot=1 use=1 ms=0.749248028
+TIME count=4 round=7 pos=2 pair=1 slot=2 use=1 ms=0.751071990
+TIME count=4 round=7 pos=2 pair=1 slot=3 use=0 ms=0.726624012
+TIME count=4 round=8 pos=0 pair=2 slot=0 use=2 ms=0.750815988
+TIME count=4 round=8 pos=0 pair=2 slot=1 use=0 ms=0.733376026
+TIME count=4 round=8 pos=0 pair=2 slot=2 use=0 ms=0.731616020
+TIME count=4 round=8 pos=0 pair=2 slot=3 use=2 ms=0.754271984
+TIME count=4 round=8 pos=1 pair=3 slot=0 use=3 ms=0.731584013
+TIME count=4 round=8 pos=1 pair=3 slot=1 use=0 ms=0.730463982
+TIME count=4 round=8 pos=1 pair=3 slot=2 use=0 ms=0.732320011
+TIME count=4 round=8 pos=1 pair=3 slot=3 use=3 ms=0.734080017
+TIME count=4 round=8 pos=2 pair=1 slot=0 use=1 ms=0.761247993
+TIME count=4 round=8 pos=2 pair=1 slot=1 use=0 ms=0.732991993
+TIME count=4 round=8 pos=2 pair=1 slot=2 use=0 ms=0.732415974
+TIME count=4 round=8 pos=2 pair=1 slot=3 use=1 ms=0.761376023
+TIME count=4 round=9 pos=0 pair=1 slot=0 use=0 ms=0.732735991
+TIME count=4 round=9 pos=0 pair=1 slot=1 use=1 ms=0.761536002
+TIME count=4 round=9 pos=0 pair=1 slot=2 use=1 ms=0.762015998
+TIME count=4 round=9 pos=0 pair=1 slot=3 use=0 ms=0.730527997
+TIME count=4 round=9 pos=1 pair=3 slot=0 use=0 ms=0.732255995
+TIME count=4 round=9 pos=1 pair=3 slot=1 use=3 ms=0.729951978
+TIME count=4 round=9 pos=1 pair=3 slot=2 use=3 ms=0.731423974
+TIME count=4 round=9 pos=1 pair=3 slot=3 use=0 ms=0.733792007
+TIME count=4 round=9 pos=2 pair=2 slot=0 use=0 ms=0.733471990
+TIME count=4 round=9 pos=2 pair=2 slot=1 use=2 ms=0.752031982
+TIME count=4 round=9 pos=2 pair=2 slot=2 use=2 ms=0.749279976
+TIME count=4 round=9 pos=2 pair=2 slot=3 use=0 ms=0.727263987
+TIME count=4 round=10 pos=0 pair=3 slot=0 use=3 ms=0.731519997
+TIME count=4 round=10 pos=0 pair=3 slot=1 use=0 ms=0.729152024
+TIME count=4 round=10 pos=0 pair=3 slot=2 use=0 ms=0.730112016
+TIME count=4 round=10 pos=0 pair=3 slot=3 use=3 ms=0.727424026
+TIME count=4 round=10 pos=1 pair=1 slot=0 use=1 ms=0.758368015
+TIME count=4 round=10 pos=1 pair=1 slot=1 use=0 ms=0.730048001
+TIME count=4 round=10 pos=1 pair=1 slot=2 use=0 ms=0.729247987
+TIME count=4 round=10 pos=1 pair=1 slot=3 use=1 ms=0.759360015
+TIME count=4 round=10 pos=2 pair=2 slot=0 use=2 ms=0.745440006
+TIME count=4 round=10 pos=2 pair=2 slot=1 use=0 ms=0.728640020
+TIME count=4 round=10 pos=2 pair=2 slot=2 use=0 ms=0.728223979
+TIME count=4 round=10 pos=2 pair=2 slot=3 use=2 ms=0.749375999
+TIME count=4 round=11 pos=0 pair=2 slot=0 use=0 ms=0.730848014
+TIME count=4 round=11 pos=0 pair=2 slot=1 use=2 ms=0.749823987
+TIME count=4 round=11 pos=0 pair=2 slot=2 use=2 ms=0.749664009
+TIME count=4 round=11 pos=0 pair=2 slot=3 use=0 ms=0.728416026
+TIME count=4 round=11 pos=1 pair=1 slot=0 use=0 ms=0.729088008
+TIME count=4 round=11 pos=1 pair=1 slot=1 use=1 ms=0.760767996
+TIME count=4 round=11 pos=1 pair=1 slot=2 use=1 ms=0.762560010
+TIME count=4 round=11 pos=1 pair=1 slot=3 use=0 ms=0.726815999
+TIME count=4 round=11 pos=2 pair=3 slot=0 use=0 ms=0.728576005
+TIME count=4 round=11 pos=2 pair=3 slot=1 use=3 ms=0.731328011
+TIME count=4 round=11 pos=2 pair=3 slot=2 use=3 ms=0.727648020
+TIME count=4 round=11 pos=2 pair=3 slot=3 use=0 ms=0.727904022
+GRAPH role=0 count=1 nodes=32 verified=1
+GRAPH role=33 count=1 nodes=32 verified=1
+GRAPH role=30 count=1 nodes=32 verified=1
+GRAPH role=0 count=1 nodes=32 verified=1
+TIME count=1 round=0 pos=0 pair=1 slot=0 use=0 ms=0.694912016
+TIME count=1 round=0 pos=0 pair=1 slot=1 use=1 ms=0.744159997
+TIME count=1 round=0 pos=0 pair=1 slot=2 use=1 ms=0.742367983
+TIME count=1 round=0 pos=0 pair=1 slot=3 use=0 ms=0.694239974
+TIME count=1 round=0 pos=1 pair=2 slot=0 use=0 ms=0.693279982
+TIME count=1 round=0 pos=1 pair=2 slot=1 use=2 ms=0.738336027
+TIME count=1 round=0 pos=1 pair=2 slot=2 use=2 ms=0.741087973
+TIME count=1 round=0 pos=1 pair=2 slot=3 use=0 ms=0.693535984
+TIME count=1 round=0 pos=2 pair=3 slot=0 use=0 ms=0.693823993
+TIME count=1 round=0 pos=2 pair=3 slot=1 use=3 ms=0.698624015
+TIME count=1 round=0 pos=2 pair=3 slot=2 use=3 ms=0.695168018
+TIME count=1 round=0 pos=2 pair=3 slot=3 use=0 ms=0.697824001
+TIME count=1 round=1 pos=0 pair=3 slot=0 use=3 ms=0.693440020
+TIME count=1 round=1 pos=0 pair=3 slot=1 use=0 ms=0.693408012
+TIME count=1 round=1 pos=0 pair=3 slot=2 use=0 ms=0.694880009
+TIME count=1 round=1 pos=0 pair=3 slot=3 use=3 ms=0.692896008
+TIME count=1 round=1 pos=1 pair=2 slot=0 use=2 ms=0.740671992
+TIME count=1 round=1 pos=1 pair=2 slot=1 use=0 ms=0.694144011
+TIME count=1 round=1 pos=1 pair=2 slot=2 use=0 ms=0.693503976
+TIME count=1 round=1 pos=1 pair=2 slot=3 use=2 ms=0.737919986
+TIME count=1 round=1 pos=2 pair=1 slot=0 use=1 ms=0.744063973
+TIME count=1 round=1 pos=2 pair=1 slot=1 use=0 ms=0.694144011
+TIME count=1 round=1 pos=2 pair=1 slot=2 use=0 ms=0.698239982
+TIME count=1 round=1 pos=2 pair=1 slot=3 use=1 ms=0.743327975
+TIME count=1 round=2 pos=0 pair=2 slot=0 use=0 ms=0.695775986
+TIME count=1 round=2 pos=0 pair=2 slot=1 use=2 ms=0.739328027
+TIME count=1 round=2 pos=0 pair=2 slot=2 use=2 ms=0.738752007
+TIME count=1 round=2 pos=0 pair=2 slot=3 use=0 ms=0.692928016
+TIME count=1 round=2 pos=1 pair=3 slot=0 use=0 ms=0.693055987
+TIME count=1 round=2 pos=1 pair=3 slot=1 use=3 ms=0.695616007
+TIME count=1 round=2 pos=1 pair=3 slot=2 use=3 ms=0.695200026
+TIME count=1 round=2 pos=1 pair=3 slot=3 use=0 ms=0.694719970
+TIME count=1 round=2 pos=2 pair=1 slot=0 use=0 ms=0.695295990
+TIME count=1 round=2 pos=2 pair=1 slot=1 use=1 ms=0.741439998
+TIME count=1 round=2 pos=2 pair=1 slot=2 use=1 ms=0.743744016
+TIME count=1 round=2 pos=2 pair=1 slot=3 use=0 ms=0.692672014
+TIME count=1 round=3 pos=0 pair=1 slot=0 use=1 ms=0.743520021
+TIME count=1 round=3 pos=0 pair=1 slot=1 use=0 ms=0.697055995
+TIME count=1 round=3 pos=0 pair=1 slot=2 use=0 ms=0.695263982
+TIME count=1 round=3 pos=0 pair=1 slot=3 use=1 ms=0.742847979
+TIME count=1 round=3 pos=1 pair=3 slot=0 use=3 ms=0.696192026
+TIME count=1 round=3 pos=1 pair=3 slot=1 use=0 ms=0.698271990
+TIME count=1 round=3 pos=1 pair=3 slot=2 use=0 ms=0.697759986
+TIME count=1 round=3 pos=1 pair=3 slot=3 use=3 ms=0.695999980
+TIME count=1 round=3 pos=2 pair=2 slot=0 use=2 ms=0.745696008
+TIME count=1 round=3 pos=2 pair=2 slot=1 use=0 ms=0.694495976
+TIME count=1 round=3 pos=2 pair=2 slot=2 use=0 ms=0.697951972
+TIME count=1 round=3 pos=2 pair=2 slot=3 use=2 ms=0.739264011
+TIME count=1 round=4 pos=0 pair=3 slot=0 use=0 ms=0.696255982
+TIME count=1 round=4 pos=0 pair=3 slot=1 use=3 ms=0.693247974
+TIME count=1 round=4 pos=0 pair=3 slot=2 use=3 ms=0.696160018
+TIME count=1 round=4 pos=0 pair=3 slot=3 use=0 ms=0.696384013
+TIME count=1 round=4 pos=1 pair=1 slot=0 use=0 ms=0.689119995
+TIME count=1 round=4 pos=1 pair=1 slot=1 use=1 ms=0.731552005
+TIME count=1 round=4 pos=1 pair=1 slot=2 use=1 ms=0.729888022
+TIME count=1 round=4 pos=1 pair=1 slot=3 use=0 ms=0.681472003
+TIME count=1 round=4 pos=2 pair=2 slot=0 use=0 ms=0.678399980
+TIME count=1 round=4 pos=2 pair=2 slot=1 use=2 ms=0.729023993
+TIME count=1 round=4 pos=2 pair=2 slot=2 use=2 ms=0.723583996
+TIME count=1 round=4 pos=2 pair=2 slot=3 use=0 ms=0.680447996
+TIME count=1 round=5 pos=0 pair=2 slot=0 use=2 ms=0.727743983
+TIME count=1 round=5 pos=0 pair=2 slot=1 use=0 ms=0.682784021
+TIME count=1 round=5 pos=0 pair=2 slot=2 use=0 ms=0.680383980
+TIME count=1 round=5 pos=0 pair=2 slot=3 use=2 ms=0.730848014
+TIME count=1 round=5 pos=1 pair=1 slot=0 use=1 ms=0.732479990
+TIME count=1 round=5 pos=1 pair=1 slot=1 use=0 ms=0.679520011
+TIME count=1 round=5 pos=1 pair=1 slot=2 use=0 ms=0.685887992
+TIME count=1 round=5 pos=1 pair=1 slot=3 use=1 ms=0.732703984
+TIME count=1 round=5 pos=2 pair=3 slot=0 use=3 ms=0.682272017
+TIME count=1 round=5 pos=2 pair=3 slot=1 use=0 ms=0.680703998
+TIME count=1 round=5 pos=2 pair=3 slot=2 use=0 ms=0.680832028
+TIME count=1 round=5 pos=2 pair=3 slot=3 use=3 ms=0.681568027
+TIME count=1 round=6 pos=0 pair=1 slot=0 use=1 ms=0.729759991
+TIME count=1 round=6 pos=0 pair=1 slot=1 use=0 ms=0.680703998
+TIME count=1 round=6 pos=0 pair=1 slot=2 use=0 ms=0.678911984
+TIME count=1 round=6 pos=0 pair=1 slot=3 use=1 ms=0.732159972
+TIME count=1 round=6 pos=1 pair=2 slot=0 use=2 ms=0.724960029
+TIME count=1 round=6 pos=1 pair=2 slot=1 use=0 ms=0.681824028
+TIME count=1 round=6 pos=1 pair=2 slot=2 use=0 ms=0.678816020
+TIME count=1 round=6 pos=1 pair=2 slot=3 use=2 ms=0.729439974
+TIME count=1 round=6 pos=2 pair=3 slot=0 use=3 ms=0.679423988
+TIME count=1 round=6 pos=2 pair=3 slot=1 use=0 ms=0.682431996
+TIME count=1 round=6 pos=2 pair=3 slot=2 use=0 ms=0.682111979
+TIME count=1 round=6 pos=2 pair=3 slot=3 use=3 ms=0.678752005
+TIME count=1 round=7 pos=0 pair=3 slot=0 use=0 ms=0.680832028
+TIME count=1 round=7 pos=0 pair=3 slot=1 use=3 ms=0.680927992
+TIME count=1 round=7 pos=0 pair=3 slot=2 use=3 ms=0.681183994
+TIME count=1 round=7 pos=0 pair=3 slot=3 use=0 ms=0.678272009
+TIME count=1 round=7 pos=1 pair=2 slot=0 use=0 ms=0.680768013
+TIME count=1 round=7 pos=1 pair=2 slot=1 use=2 ms=0.727263987
+TIME count=1 round=7 pos=1 pair=2 slot=2 use=2 ms=0.728896022
+TIME count=1 round=7 pos=1 pair=2 slot=3 use=0 ms=0.680544019
+TIME count=1 round=7 pos=2 pair=1 slot=0 use=0 ms=0.683712006
+TIME count=1 round=7 pos=2 pair=1 slot=1 use=1 ms=0.733183980
+TIME count=1 round=7 pos=2 pair=1 slot=2 use=1 ms=0.730656028
+TIME count=1 round=7 pos=2 pair=1 slot=3 use=0 ms=0.683264017
+TIME count=1 round=8 pos=0 pair=2 slot=0 use=2 ms=0.727392018
+TIME count=1 round=8 pos=0 pair=2 slot=1 use=0 ms=0.679135978
+TIME count=1 round=8 pos=0 pair=2 slot=2 use=0 ms=0.679935992
+TIME count=1 round=8 pos=0 pair=2 slot=3 use=2 ms=0.726176023
+TIME count=1 round=8 pos=1 pair=3 slot=0 use=3 ms=0.680960000
+TIME count=1 round=8 pos=1 pair=3 slot=1 use=0 ms=0.679711998
+TIME count=1 round=8 pos=1 pair=3 slot=2 use=0 ms=0.681343973
+TIME count=1 round=8 pos=1 pair=3 slot=3 use=3 ms=0.680032015
+TIME count=1 round=8 pos=2 pair=1 slot=0 use=1 ms=0.728799999
+TIME count=1 round=8 pos=2 pair=1 slot=1 use=0 ms=0.680127978
+TIME count=1 round=8 pos=2 pair=1 slot=2 use=0 ms=0.679903984
+TIME count=1 round=8 pos=2 pair=1 slot=3 use=1 ms=0.730048001
+TIME count=1 round=9 pos=0 pair=1 slot=0 use=0 ms=0.681375980
+TIME count=1 round=9 pos=0 pair=1 slot=1 use=1 ms=0.729824007
+TIME count=1 round=9 pos=0 pair=1 slot=2 use=1 ms=0.730368018
+TIME count=1 round=9 pos=0 pair=1 slot=3 use=0 ms=0.680351973
+TIME count=1 round=9 pos=1 pair=3 slot=0 use=0 ms=0.681024015
+TIME count=1 round=9 pos=1 pair=3 slot=1 use=3 ms=0.679584026
+TIME count=1 round=9 pos=1 pair=3 slot=2 use=3 ms=0.679679990
+TIME count=1 round=9 pos=1 pair=3 slot=3 use=0 ms=0.681056023
+TIME count=1 round=9 pos=2 pair=2 slot=0 use=0 ms=0.703584015
+TIME count=1 round=9 pos=2 pair=2 slot=1 use=2 ms=0.746272027
+TIME count=1 round=9 pos=2 pair=2 slot=2 use=2 ms=0.745567977
+TIME count=1 round=9 pos=2 pair=2 slot=3 use=0 ms=0.706272006
+TIME count=1 round=10 pos=0 pair=3 slot=0 use=3 ms=0.705280006
+TIME count=1 round=10 pos=0 pair=3 slot=1 use=0 ms=0.701792002
+TIME count=1 round=10 pos=0 pair=3 slot=2 use=0 ms=0.705312014
+TIME count=1 round=10 pos=0 pair=3 slot=3 use=3 ms=0.704128027
+TIME count=1 round=10 pos=1 pair=1 slot=0 use=1 ms=0.753696024
+TIME count=1 round=10 pos=1 pair=1 slot=1 use=0 ms=0.704927981
+TIME count=1 round=10 pos=1 pair=1 slot=2 use=0 ms=0.702463984
+TIME count=1 round=10 pos=1 pair=1 slot=3 use=1 ms=0.750271976
+TIME count=1 round=10 pos=2 pair=2 slot=0 use=2 ms=0.749375999
+TIME count=1 round=10 pos=2 pair=2 slot=1 use=0 ms=0.703616023
+TIME count=1 round=10 pos=2 pair=2 slot=2 use=0 ms=0.702880025
+TIME count=1 round=10 pos=2 pair=2 slot=3 use=2 ms=0.747648001
+TIME count=1 round=11 pos=0 pair=2 slot=0 use=0 ms=0.702528000
+TIME count=1 round=11 pos=0 pair=2 slot=1 use=2 ms=0.746559978
+TIME count=1 round=11 pos=0 pair=2 slot=2 use=2 ms=0.746303976
+TIME count=1 round=11 pos=0 pair=2 slot=3 use=0 ms=0.703999996
+TIME count=1 round=11 pos=1 pair=1 slot=0 use=0 ms=0.702687979
+TIME count=1 round=11 pos=1 pair=1 slot=1 use=1 ms=0.752319992
+TIME count=1 round=11 pos=1 pair=1 slot=2 use=1 ms=0.751680017
+TIME count=1 round=11 pos=1 pair=1 slot=3 use=0 ms=0.706431985
+TIME count=1 round=11 pos=2 pair=3 slot=0 use=0 ms=0.703776002
+TIME count=1 round=11 pos=2 pair=3 slot=1 use=3 ms=0.704320014
+TIME count=1 round=11 pos=2 pair=3 slot=2 use=3 ms=0.705376029
+TIME count=1 round=11 pos=2 pair=3 slot=3 use=0 ms=0.702528000
+PASS three cases=9 timings=288
