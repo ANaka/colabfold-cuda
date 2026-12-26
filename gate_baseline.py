@@ -16,7 +16,8 @@ import subprocess
 def chip():
     """'m2', 'm5', 'm4-pro' - the Apple chip, from the CPU's brand string."""
     try:
-        brand = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
+        p = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
+        brand = p.stdout if p.returncode == 0 else ""
     except OSError:
         brand = ""
     slug = re.sub(r"[^a-z0-9]+", "-", brand.strip().lower().replace("apple", "")).strip("-")
@@ -75,9 +76,11 @@ def gpu():
         except OSError:
             name = ""
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower().replace("nvidia", "")).strip("-")
-    if visible is not None and slug in ("", "unknown", "n-a", "no-devices-were-found"):
-        raise RuntimeError(f"cannot identify CUDA device 0 with CUDA_VISIBLE_DEVICES={visible!r}")
-    return slug or "unknown"
+    if slug in ("", "unknown", "n-a", "no-devices-were-found"):
+        if visible is not None:
+            raise RuntimeError(f"cannot identify CUDA device 0 with CUDA_VISIBLE_DEVICES={visible!r}")
+        return "unknown"
+    return slug
 
 
 def cuda_baseline(here, write=False):

@@ -45,5 +45,25 @@ class GateBaselineTest(unittest.TestCase):
                 gate_baseline.baseline(d, write=True)
 
 
+    def test_gpu_normalizes_placeholder_nvidia_smi_strings_when_env_unset(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")}
+        for raw in ("N/A\n", "No devices were found\n"):
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(gate_baseline, "_cuda_name", return_value=None), \
+                    mock.patch.object(gate_baseline.subprocess, "run",
+                                      return_value=types.SimpleNamespace(returncode=0, stdout=raw)):
+                self.assertEqual(gate_baseline.gpu(), "unknown")
+                with self.assertRaises(RuntimeError):
+                    gate_baseline.cuda_baseline(d, write=True)
+
+    def test_chip_ignores_nonzero_sysctl_stdout(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gate_baseline.subprocess, "run",
+                                  return_value=types.SimpleNamespace(returncode=1, stdout="sysctl: unknown oid\n")):
+            self.assertEqual(gate_baseline.chip(), "unknown")
+            with self.assertRaises(RuntimeError):
+                gate_baseline.baseline(d, write=True)
+
+
 if __name__ == "__main__":
     unittest.main()
