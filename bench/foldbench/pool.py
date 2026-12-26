@@ -8,6 +8,7 @@ One pair of scored run folders (score.py's) per model; a model run at several se
 <default>,<default>:<mode>,<mode>, its seeds' interfaces counted together and resampled with their target. The interval is a paired percentile bootstrap: 20,000 resamples
 of the targets within each model, both runs of a pair on the same targets, the models then pooled over interfaces."""
 import csv, math, os, sys
+from decimal import Decimal, InvalidOperation
 import numpy as np
 
 FILES = ("interface_protein_protein_ost.csv", "interface_antibody_antigen_ost.csv", "interface_protein_peptide_ost.csv",
@@ -23,15 +24,41 @@ def _score_key(raw):
     return -v if math.isfinite(v) else math.inf
 
 
+def _integer_id(row, field):
+    # Keep the CSV number syntax and finite range, but check and convert the original
+    # digits. Rounding through float can merge distinct IDs even before truncation.
+    raw = row[field]
+    try:
+        value = Decimal(raw)
+        if math.isfinite(float(raw)) and value == value.to_integral_value():
+            return int(value)
+    except (InvalidOperation, TypeError, ValueError):
+        pass
+    raise ValueError(f"{row['pdb_id']}: expected an integer {field}, got {raw!r}")
+
+
+def _sample(row):
+    return _integer_id(row, "seed"), _integer_id(row, "sample")
+
+
 def top(run, listed=None):
     """(target, chain, chain) -> DockQ in the one sample the model ranks first of the target (ties: the lowest seed, then
     sample); an interface that sample has no score for is reported, never taken from another sample, and so is every
     interface of a target none of whose samples has a finite ranking score. Every interface the run lists is added to `listed`"""
     best, out, seen = {}, {}, set()
+    rankings = {}
     with open(os.path.join(run, "eval/run/prediction_reference.csv")) as fp:
         for r in csv.DictReader(fp):
-            rank = (_score_key(r["ranking_score"]), int(float(r["seed"])), int(float(r["sample"])))
-            if r["pdb_id"] not in best or rank < best[r["pdb_id"]]: best[r["pdb_id"]] = rank
+            target = r["pdb_id"]
+            seed, sample = _sample(r)
+            score = _score_key(r["ranking_score"])
+            if math.isfinite(score):
+                key = (target, seed, sample)
+                if key in rankings and rankings[key] != score:
+                    raise ValueError(f"conflicting ranking_score for {key}")
+                rankings[key] = score
+            rank = (score, seed, sample)
+            if target not in best or rank < best[target]: best[target] = rank
     unranked = sorted(t for t, rank in best.items() if rank[0] == math.inf)
     for t in unranked: del best[t]      # (no sample of it has a finite score: the model ranked none first, so none stands in)
     if unranked: print(f"  {os.path.basename(os.path.normpath(run))}: {len(unranked)} targets without a finite ranking score, counted as unscored: {unranked[:4]}")
@@ -42,10 +69,13 @@ def top(run, listed=None):
             for r in csv.DictReader(fp):
                 k = (r["pdb_id"], r["interface_chain_id_1"], r["interface_chain_id_2"])
                 seen.add(k)
-                if k[0] not in best or (int(float(r["seed"])), int(float(r["sample"]))) != best[k[0]][1:]: continue
+                if k[0] not in best or _sample(r) != best[k[0]][1:]: continue
                 if r["dockq_score"]:
                     v = float(r["dockq_score"])
-                    if math.isfinite(v) and 0 <= v <= 1: out[k] = v
+                    if math.isfinite(v) and 0 <= v <= 1:
+                        if k in out and out[k] != v:
+                            raise ValueError(f"conflicting DockQ for {k} in top sample {best[k[0]][1:]}")
+                        out[k] = v
     if listed is not None: listed |= seen
     if seen - out.keys(): print(f"  {os.path.basename(os.path.normpath(run))}: no DockQ in the top sample for {len(seen - out.keys())} interfaces: {sorted(seen - out.keys())[:4]}")
     return out
@@ -56,7 +86,7 @@ def paired_by_seed(a, b):
     union of interfaces depends on which runs are paired. Runs of other seeds stay as listed, and are named."""
     def seeds(run):
         with open(os.path.join(run, "eval/run/prediction_reference.csv")) as fp:
-            return tuple(sorted({int(float(r["seed"])) for r in csv.DictReader(fp)}))
+            return tuple(sorted({_integer_id(r, "seed") for r in csv.DictReader(fp)}))
     sa, sb = [seeds(r) for r in a], [seeds(r) for r in b]
     if sa == sb: return b
     if sorted(sa) == sorted(sb) and len(set(sb)) == len(sb): return [b[sb.index(s)] for s in sa]
@@ -97,4 +127,7 @@ def main(pairs):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2: sys.exit(__doc__)
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ValueError as exc:
+        sys.exit(str(exc))
