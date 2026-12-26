@@ -2865,10 +2865,19 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16 * warps * C * 2 + (size_t)C * 16 * 2; }
 // norm + head-major raw bias for C 64/256/384/512 (false: not this width, or the device's shared memory); ntr > 0: the
 // norm written transposed over an ntr x ntr grid (the column direction's rows, which a gather pass otherwise makes)
+#ifndef LF_LNH_MOL1
+#define LF_LNH_MOL1 1   // (Mol-1's 320 and 448: the pair-logits LN + head projection fused, as at 384/512; 0 = layerNormK + GEMM + layout)
+#endif
 inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
                         const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0,
                         half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f) {
   if (heads > 16) return false;
+  const bool wideOk = (C == 256 || C == 384 || C == 512 || (LF_LNH_MOL1 && (C == 320 || C == 448)));
+  if (!norm && !biasOut && raw && wideOk && lnh90::canRunWide(PAIR16, C, pair, rows, heads)) {
+    std::string wb = heads == 16 ? projName
+                                 : concatColumns(projName + "~pad16", C, {{projName, heads, false}, {"", 16 - heads, false}});
+    if (lnh90::runWide(PAIR16, C, pair, W(scaleName), W(offsetName), Wh(wb), raw, rows, heads)) return true;
+  }
   auto runW = [&](auto width, auto warpsTag) -> bool {
     constexpr int CC = decltype(width)::value, WARPS = decltype(warpsTag)::value, R = 16 * WARPS;   // (8 warps: no faster; 2 warps: 48 KB at C 512 on T4)
     constexpr size_t smem = lnNormHeadsSmem<CC>(WARPS);
@@ -2889,9 +2898,6 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
     case 64: return run(std::integral_constant<int, 64>{});
     case 128: return run(std::integral_constant<int, 128>{});
     case 256: return run(std::integral_constant<int, 256>{});
-#ifndef LF_LNH_MOL1
-#define LF_LNH_MOL1 1   // (Mol-1's 320 and 448: the pair-logits LN + head projection fused, as at 384/512; 0 = layerNormK + GEMM + layout)
-#endif
 #if LF_LNH_MOL1
     case 320: return run(std::integral_constant<int, 320>{});
     case 448: return run(std::integral_constant<int, 448>{});
