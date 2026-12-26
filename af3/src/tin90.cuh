@@ -15,6 +15,10 @@
 #endif
 #include <cuda_fp8.h>
 
+#ifndef LF_AF2_TIN3WG
+#define LF_AF2_TIN3WG 1
+#endif
+
 namespace tin90 {
 __device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 constexpr int C = 128, KS = C / 16, R = 2, NTHR = R * 128, STG = 16384;
@@ -29,6 +33,9 @@ template <bool GATE = true, int NST = 2, bool P16 = false, int RR = R> struct La
 static_assert(Lay<false, 2, true>::SMEM <= 232448, "tin90 P16 shared memory");
 static_assert(Lay<true, 2>::SMEM <= 232448 && Lay<false, 2>::SMEM <= 232448 && Lay<false, 3>::SMEM <= 232448, "tin90 shared memory");
 static_assert(Lay<false, 2, false, 3>::SMEM <= 232448, "tin90 three-warpgroup shared memory");
+#if LF_AF2_TIN3WG
+static_assert(Lay<false, 2, false, 3>::SMEM == 230456, "AF2 tin3: biases stay in global memory");
+#endif
 
 struct Params {
   CUtensorMap mp;            // the pair bf16 [L][L][C]: dims {C, L, L}, box {64, 64, 1} (T: {64, 1, 64}), 128B swizzle
@@ -135,13 +142,15 @@ __device__ __forceinline__ void fenceR16(uint32_t (&d)[16]) {
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
   using namespace tr90;
   using LY = Lay<GATE, NST, P16 && RR != 3, RR>;      // (three warpgroups: the 16-bit planes staged in the tile's stage alone)
   static_assert(!(P16 && GATE), "tin90 P16: the form without the gating linear");
+  static_assert(!AF2_BIAS || (!GATE && RR == 3 && !SWZ && !FOLD && !N64PP && !PK && !HACC),
+                "AF2 tin3 requires unfused LN, FP32 accumulation and the scalar epilogue");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem + LY::W_O;
   float* sG = reinterpret_cast<float*>(smem + LY::GB_O);
@@ -399,13 +408,15 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const int nbb = SWZ ? (nb ^ 1) : nb;
             float2 bp = make_float2(0.f, 0.f), bg = bp;
             if constexpr (!FOLD) {
-              if (!interleaved && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
+              // Interleaved: blk*128 + 8*off == 64*piece; x/y are the even/odd columns.
+              // Load only this fragment here, never the 512 biases into shared memory.
+              if ((AF2_BIAS || !interleaved) && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
             }
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
               return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
-            if (p.pk && (FOLD || !p.bias)) {
+            if (!AF2_BIAS && p.pk && (FOLD || !p.bias)) {
               auto gate2 = [](float p0, float p1, float g0, float g1, uint32_t hm) {
                 uint32_t t, r;
                 asm("{\n .reg .b32 h;\n mul.rn.bf16x2 h, %1, %2;\n tanh.approx.bf16x2 %0, h;\n}\n" : "=r"(t) : "r"(packB2(g0, g1)), "r"(0x3F003F00u));
@@ -467,7 +478,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       const uint32_t mrow = lane & 7, mch = mrow >> 1;
       const uint32_t hmAB = packH(0.5f * mA, 0.5f * mB);
 #if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
-      if (p.pk && (FOLD || !p.bias)) {
+      if (!AF2_BIAS && p.pk && (FOLD || !p.bias)) {
 #pragma unroll
         for (int n4 = 0; n4 < count; n4 += 4) {
           uint32_t pk[4];
@@ -515,7 +526,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           for (int m = 0; m < 4; ++m) {
             const int nb = n4 + m;
             float2 bp = make_float2(0.f, 0.f), bg = bp;      // (this thread's two columns of the block: a's channel and b's)
-            if (!interleaved && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
+            if ((AF2_BIAS || !interleaved) && p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * (off + nb) + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * (off + nb) + 2 * q)); }
             const __nv_fp8x2_e4m3 ea(make_float2((accP[4 * nb] + bp.x) * sg(gates[4 * nb] + bg.x) * mA, (accP[4 * nb + 2] + bp.x) * sg(gates[4 * nb + 2] + bg.x) * mB));
             const __nv_fp8x2_e4m3 eb(make_float2((accP[4 * nb + 1] + bp.y) * sg(gates[4 * nb + 1] + bg.y) * mA, (accP[4 * nb + 3] + bp.y) * sg(gates[4 * nb + 3] + bg.y) * mB));
             pk[m] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&ea)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&eb)) << 16);
@@ -991,6 +1002,33 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
 #endif
 
 #if !defined(LF_TIN90_TU)
+#if LF_AF2_TIN3WG
+// AF2's ptc::kMajor(w.wpg, C, 4*C) already transposed [C][512] to [512][C].
+// Reorder whole FP16 rows, preserving every bit and the original K=0..127 order:
+// [P(64*p:64*p+64), G(64*p:64*p+64)] for p=0..3. No LN or bias folding.
+inline const half* packedAf2Three(const half* wk) {
+  // A separate cache: neither packed4 nor either folded layout can alias this key.
+  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(wk);
+  if (it != made.end()) return it->second;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  // A first-use source may itself be produced inside this graph. Use the baseline
+  // until warmup can populate the cache, rather than publish a graph-owned copy.
+  if (cap != cudaStreamCaptureStatusNone) return nullptr;
+  half* d; CK(keptMalloc(&d, (size_t)512 * C * sizeof(half)));
+  for (int piece = 0; piece < 4; ++piece) {
+    CK(cudaMemcpyAsync(d + (128 * piece) * C, wk + (64 * piece) * C,
+                       (size_t)64 * C * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(d + (128 * piece + 64) * C, wk + (256 + 64 * piece) * C,
+                       (size_t)64 * C * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+  }
+  pdlMarkPack();
+  return made[wk] = d;
+}
+#endif
 // the three weights K-major in one buffer, [640][C]: the projection's 2 C columns, the gate's, the gating linear's C - made once
 inline const half* packed(const half* Wp, const half* Wgate, const half* Wg) {
   static LF_TLS std::map<const half*, half*> made;
@@ -1133,6 +1171,22 @@ inline bool threeGroups() {
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
+#if LF_AF2_TIN3WG
+template <bool P16, class P>
+inline bool launchAf2Three(const P& p, int sms) {
+  constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
+  // 384-thread launch bounds leave at most 168 allocated registers/thread on
+  // Hopper (64,512/65,536 registers). Verify STACK:0 and spills with ptxas.
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    smemAttrNamed((tin90K<false, 2, P, P16, 3, false, false, false, false, false, true>), bytes, "tin90K<af2,3wg>");
+    ready = true;
+  }
+  trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, false, false, false, false, false, true>,
+                   dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
+  return true;
+}
+#endif
 template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool HACC64 = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
@@ -1182,6 +1236,16 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n6
   return launchThree<P16, false, false, false>(p, sms);
 }
 #else
+#if LF_AF2_TIN3WG
+bool tu_launchAf2ThreeP(bool p16, const Params& p, int sms, cudaStream_t stream, bool usePdl);
+bool tu_launchAf2ThreeE(bool p16, const EdgeParams& p, int sms, cudaStream_t stream, bool usePdl);
+template <bool P16, class P>
+inline bool launchAf2Three(const P& p, int sms) {
+  const bool usePdl = ((trunkPdlMask() & 1) != 0) && pdlUse();
+  if constexpr (std::is_same_v<P, EdgeParams>) return tu_launchAf2ThreeE(P16, p, sms, STREAM, usePdl);
+  else return tu_launchAf2ThreeP(P16, p, sms, STREAM, usePdl);
+}
+#endif
 bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl);
 bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl);
 void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl);
@@ -1275,19 +1339,26 @@ struct LnhForkAfter {
 // the OUTGOING layout for either direction, as the e4m3 form's (T: the pair read transposed) - the contraction then sums over the
 // contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
 // TIN90_P16=0 for triIn256K
+// af2Standalone explicitly opts in with the baseline [512][C] packedW and FP32 bias;
+// default callers (including AF3 packedW users) keep their existing dispatch.
 inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
+                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr,
+                  [[maybe_unused]] bool af2Standalone = false) {
   static const bool on = hopperKernels();
-  const bool tin3 = threeGroups() && !packedW && !bias;
   static const bool tinSwzEnv = true;
   static const bool tinFoldEnv = true;
   const bool launches = on && pair16 && L >= h90TriMin() && Lp % 16 == 0;
+  const half* af2W3 = nullptr;
+#if LF_AF2_TIN3WG
+  if (launches && af2Standalone && packedW && bias && threeGroups()) af2W3 = packedAf2Three(packedW);
+#endif
+  const bool tin3 = af2W3 || (threeGroups() && !packedW && !bias);
   Params p;
-  const LnhForkAfter lnhAfter{ lnhTake(launches && tin3 && tinFoldEnv, p), stDeferMode(false, L) };
+  const LnhForkAfter lnhAfter{ lnhTake(launches && tin3 && tinFoldEnv && !af2W3, p), stDeferMode(false, L) };
   if (!launches) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
-  const bool tinSwz = tin3 && tinSwzEnv;
-  const bool tinFold = tin3 && tinFoldEnv;
+  const bool tinSwz = tin3 && tinSwzEnv && !af2W3;
+  const bool tinFold = tin3 && tinFoldEnv && !af2W3;
   static const int tinN64ppEnv = -1;
   static const bool tinPk = true;
   static const int tin16HaccEnv = haccAllowed() ? -1 : 0;
@@ -1300,7 +1371,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, abSw);
   p.mt = p.ma;
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                    packedW ? packedW : (useTin16Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinN64pp ? packed4iFolded64(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))))),
+                    af2W3 ? af2W3 : (packedW ? packedW : (useTin16Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinN64pp ? packed4iFolded64(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))))),
                     { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                     { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
@@ -1345,12 +1416,20 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
       e.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {C, (uint64_t)L, (uint64_t)L},
                         {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
       auto edgeMap = [&](__nv_bfloat16* v) {
-        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, v, {(uint64_t)Lp, (uint64_t)Lp, C},
+        // AF2's baseline never writes padding rows. Clip the final four-row
+        // group at L so masked negative zeros cannot replace their zero fill.
+        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, v, {(uint64_t)Lp, (uint64_t)(af2W3 ? L : Lp), C},
                           {(uint64_t)Lp * 2, plane * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
+#if LF_AF2_TIN3WG
+      if (af2W3) return launchAf2Three<true>(e, sms);
+#endif
       return launchThreeSwzFold<true>(e, sms, tinSwz, tinFold, tinN64pp, useTin16Hacc);
     }
+#if LF_AF2_TIN3WG
+    if (af2W3) return launchAf2Three<true>(p, sms);
+#endif
     return launchThreeSwzFold<true>(p, sms, tinSwz, tinFold, tinN64pp, useTin16Hacc);
   }
 #if defined(LF_AF3_MAIN_TU)
@@ -1366,14 +1445,19 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
+                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr,
+                [[maybe_unused]] bool af2Standalone = false) {
   static const bool hopper = hopperKernels();
   static const bool tinSwzEnv = true;
   static const bool tinFoldEnv = true;
   const bool launches = hopper && pair16 && L >= h90TriMin() && Lp % 16 == 0;
-  const bool tin3 = !t2 && threeGroups() && !packedW && !bias;
-  const bool tinSwz = tin3 && tinSwzEnv;
-  const bool tinFold = tin3 && tinFoldEnv;
+  const half* af2W3 = nullptr;
+#if LF_AF2_TIN3WG
+  if (launches && !t2 && af2Standalone && packedW && bias && threeGroups()) af2W3 = packedAf2Three(packedW);
+#endif
+  const bool tin3 = af2W3 || (!t2 && threeGroups() && !packedW && !bias);
+  const bool tinSwz = tin3 && tinSwzEnv && !af2W3;
+  const bool tinFold = tin3 && tinFoldEnv && !af2W3;
   Params p;
   const LnhForkAfter lnhAfter{ lnhTake(launches && tinFold, p), stDeferMode(true, L) };
   if (!launches) return false;
@@ -1407,15 +1491,14 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     tin90K<true, 2><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
 #endif
   } else {
-    // Prepacked weights have a different column order. Keep the
-    // biased epilogue in the two-group kernel to limit registers.
+    // Only the explicit AF2 opt-in reorders prepacked weights for three groups.
     static const bool skipRows = true;
     static const bool tin8HaccEnv = haccAllowed();
     const bool useEdge8 = skipRows && sms >= 114 && L < Lp && Lp <= (L / 64) * 64 + 32 &&
         ((L >= 193 && L <= 207) || (L >= 257 && L <= 268) || (tinFast && L >= 513 && L <= 528));
     const bool useTin8Hacc = tin8HaccEnv && L >= 384 && tin3 && tinSwz && tinFold && tinFast && !packedW && !useEdge8;
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-                      packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))),
+                      af2W3 ? af2W3 : (packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                       { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if !defined(LF_AF3_MAIN_TU)
@@ -1446,7 +1529,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       EdgeParams e{};
       static_cast<Params&>(e) = p;
       static const bool tinWideEdge = true;
-      const bool wideE = tin3 && tinWideEdge && Lp == (L / 64) * 64 + 32;
+      const bool wideE = tin3 && !af2W3 && tinWideEdge && Lp == (L / 64) * 64 + 32;
       e.a = wideE ? nullptr : a; e.b = wideE ? nullptr : b;
       setTilesRow(e, L / 64);
       e.body = L * e.tilesRow;
@@ -1459,6 +1542,10 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                            {(uint64_t)Lp, plane}, {wideE ? 32u : 16u, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
+#if LF_AF2_TIN3WG
+      // Keep AF2's narrow edge layout and padding writes identical to two groups.
+      if (af2W3) return launchAf2Three<false>(e, sms);
+#endif
       if (tin3) return launchThreeSwzFold<false>(e, sms, tinSwz, tinFold);
 #if defined(LF_AF3_MAIN_TU)
       tu_launchTin2Wg(3, nullptr, &e, sms, STREAM, ((trunkPdlMask() & 1) != 0) && pdlUse());
@@ -1469,6 +1556,11 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
 #endif
       return true;
     }
+    // Other partial FP8 tiles (including L=400 and L=1000) use the ordinary
+    // tensor maps and per-position masks, exactly as the baseline dispatcher.
+#if LF_AF2_TIN3WG
+    if (af2W3) return launchAf2Three<false>(p, sms);
+#endif
     if (tin3) return launchThreeSwzFold<false>(p, sms, tinSwz, tinFold, useTin8Hacc, useTin8Hacc);
 #if defined(LF_AF3_MAIN_TU)
     tu_launchTin2Wg(2, &p, nullptr, sms, STREAM, ((trunkPdlMask() & 1) != 0) && pdlUse());

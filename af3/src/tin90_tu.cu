@@ -26,6 +26,22 @@ static inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_
 
 namespace tin90 {
 
+#if LF_AF2_TIN3WG
+// Match the header's inline AF2 path for builds that define LF_AF3_MAIN_TU:
+// both plane precisions and both ordinary/4x16-edge Params must be emitted.
+bool tu_launchAf2ThreeP(bool p16, const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  if (p16) return launchAf2Three<true>(p, sms);
+  return launchAf2Three<false>(p, sms);
+}
+
+bool tu_launchAf2ThreeE(bool p16, const EdgeParams& p, int sms, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  if (p16) return launchAf2Three<true>(p, sms);
+  return launchAf2Three<false>(p, sms);
+}
+#endif
+
 bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   if (p16) return launchThreeSwzFold<true>(p, sms, swz, fold, n64pp, hacc64);
