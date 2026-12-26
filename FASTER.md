@@ -400,6 +400,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | cpp #242, #243 | AZML | featurisers | Nucleo pairs species without the query row, an all-empty `--a3m` is refused, RFdiffusion's weights past 2 GB are read with 64-bit seeks. |
 | `cf-ef2 --profile` | this branch | ESMFold2 | Prints the sampler's kernels too, in a table of their own. |
 | featuriser | CubeJerry (colabfold-cpp #225), AZML (#238 to #241) | host | RFdiffusion's featuriser streams its tables; guards against empty and missing tables. Same bytes on 80 RFdiffusion runs and 1,050 others. |
+| `ef2/src/diffusion.cuh` (`LF_EF2_TOK_GEMM`) | PLUMB (af3's own denoiser GEMMs) | H100, ESMFold2 both checkpoints | the sampler's token-block projections on our Hopper GEMMs in place of cuBLASLt's, to 4,096 rows: sampler -3.7/-6.0/-3.0/-2.1% at 200/400/600/800 tokens x 5 samples, the same bytes at every length from 100 to 1,000. The dependent-launch chain on the same blocks: no gain (0 to +3%), not taken |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

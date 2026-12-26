@@ -1165,6 +1165,27 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
                                               out, T, C, ld, o, og, ogb, T0);
 }
 
+// The token blocks' projections on this repo's own Hopper GEMMs (af3/src/dgemm90.cuh; the shapes af3's denoiser takes them at) for cuBLASLt's: f16
+// rows summed in f32, the same bytes. H100, 5 samples, 134 steps: -3.7% of the sampler at 200 tokens, -6.0% at 400, -3.0% at 600, -2.1% at 800;
+// +1% at 1,000, so up to 4,096 rows (tokens x samples). False: not this shape, card or length. Off: --define=LF_EF2_TOK_GEMM=0
+#ifndef LF_EF2_TOK_GEMM
+#define LF_EF2_TOK_GEMM 1
+#endif
+inline bool tokGemm90(int M, const half* y) { return LF_EF2_TOK_GEMM && hopperKernels() && M >= 64 && M <= 4096 && ((uintptr_t)y & 15) == 0; }
+inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
+  if (!tokGemm90(M, y) || N != 768 || (K != 768 && K != 1536)) return false;
+  const half* km = ptc::kMajor(w, K, N);
+  if (K == 1536 && M > 1216 && M <= 1368) dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(x, km, y, M, N, K, 1.f, false);
+  else if (K == 1536 && M > 2160 && M <= 2736) dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(x, km, y, M, N, K, 1.f, false);
+  else dgemm90::launchF16ZeroY192Out(x, km, y, M, N, K, 1.f, false);
+  return true;
+}
+inline bool tokQkvg90(const half* x, const half* w, half* y, int M, int K, int N) {     // (past useF16Qkv's 1,024 rows)
+  if (!tokGemm90(M, y) || K != 768 || N != 3072 || M <= 1024) return false;
+  dgemm90::launchF16ZeroY192(x, ptc::kMajor<true>(w, K, N), y, M, N, K);
+  return true;
+}
+
 inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
   int T1 = d.T, T = S * T1, T0 = S > 1 ? T1 : 0, C = d.Ct, Hh = d.heads, D = C / Hh, ld = d.entries * C, nb = d.tokenBlocks;
   size_t tcVec = (C & 3) == 0 ? (size_t)T * (C >> 2) : (size_t)T * C;
@@ -1188,6 +1209,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
     if (dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
@@ -1203,6 +1225,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
     if (oH && dgemm90::useF16Out(T, C, C))
       dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
+    else if (oH && tokProj90(oh, Fh(B + "attention/outWeights"), reinterpret_cast<half*>(o), T, C, C)) {}
     else if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
     else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
@@ -1212,7 +1235,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     if (oH && upsw90::useF16(T, C, Hd)) {
       const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
       upsw90::runF16(xh, wUp, gh, T, C, Hd);
-      ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
+      if (!tokProj90(gh, Fh(B + "transition/outWeights"), reinterpret_cast<half*>(o), T, Hd, C))
+        ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
     } else {
       float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
       // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
