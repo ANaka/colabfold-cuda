@@ -4,12 +4,12 @@
 // stock origin/faster SASS 100% bit-exact. C <= 256 (Chai-1, Protenix-2, OpenBind-0, Boltz-2, RF3) stays untouched.
 //
 // Scope control (-DLF_MXFP8_WIDE_SM12=<mode>):
-//   0 : compiled out (pure-SASS bit-exact opt-out)
-//   1 : active in BOTH `default` (--fp8) AND `--fp8 --approx` on sm_120a / sm_121a (default)
+//   0 : compiled out (default until it is scored on FoldBench: it changes the arithmetic of default runs)
+//   1 : active in BOTH `default` (--fp8) AND `--fp8 --approx` on sm_120a / sm_121a
 //   2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
 #ifndef LF_MXFP8_WIDE_SM12
-#define LF_MXFP8_WIDE_SM12 1
+#define LF_MXFP8_WIDE_SM12 0
 #endif
 #if LF_MXFP8_WIDE_SM12
 #include <cstdint>
