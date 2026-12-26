@@ -231,13 +231,18 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
 
 // the softmax cross-entropy of one row, its gradient (softmax - one hot, times `scale`) into g
 inline double softmaxXent(const double* logits, int K, int label, double scale, double* g) {
-  double mx = logits[0];
-  for (int k = 1; k < K; ++k) mx = std::max(mx, logits[k]);
-  double z = 0;
-  for (int k = 0; k < K; ++k) z += std::exp(logits[k] - mx);
-  const double lse = mx + std::log(z);
-  if (g) for (int k = 0; k < K; ++k) g[k] += scale * (std::exp(logits[k] - lse) - (k == label ? 1 : 0));
-  return lse - logits[label];
+  int peak = 0;
+  for (int k = 1; k < K; ++k) if (logits[k] > logits[peak]) peak = k;
+  // Stay in shifted coordinates and keep the peak's unit mass separate from small tails.
+  const double mx = logits[peak];
+  double tail = 0;
+  for (int k = 0; k < K; ++k) if (k != peak) tail += std::exp(logits[k] - mx);
+  const double logZ = std::log1p(tail);
+  if (g) for (int k = 0; k < K; ++k) {
+    const double logp = (logits[k] - mx) - logZ;
+    g[k] += scale * (k == label ? std::expm1(logp) : std::exp(logp));
+  }
+  return (mx - logits[label]) + logZ;
 }
 inline bool resolutionOk(const Truth& T, const Weights& W) { return T.resolution >= W.minResolution && T.resolution <= W.maxResolution; }
 
@@ -503,27 +508,29 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
   out.structure = (1 - W.sidechainFrac) * out.bbFape + W.sidechainFrac * out.scFape + W.chi * out.chi +
                   W.angleNorm * out.angleNorm + W.violation * out.violation;
   out.total = W.structure * out.structure;
+  // Clear missing heads on reuse. Resolution-filtered heads keep their full gradient shape.
   // the distogram: the pseudo-beta's distance in 64 bins (63 breaks from 2.3125 to 21.6875 A)
-  if (P.distogram) {
-    zeros(G.distogram, (size_t)L * L * 64);
+  zeros(G.distogram, P.distogram ? (size_t)L * L * 64 : 0);
+  if (!G.distogram.empty()) {
     double den = 1e-6, s = 0;
     for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) den += T.pseudoBetaMask[i] * T.pseudoBetaMask[j];
     for (int i = 0; i < L; ++i)
       for (int j = 0; j < L; ++j) {
         const double m = T.pseudoBetaMask[i] * T.pseudoBetaMask[j];
+        if (m == 0) continue;
         double d2 = 0;
         for (int c = 0; c < 3; ++c) d2 += (T.pseudoBeta[i * 3 + c] - T.pseudoBeta[j * 3 + c]) * (T.pseudoBeta[i * 3 + c] - T.pseudoBeta[j * 3 + c]);
         int bin = 0;
         for (int b = 0; b < 63; ++b) { const double br = 2.3125 + (21.6875 - 2.3125) * b / 62; if (d2 > br * br) ++bin; }
         const size_t o = ((size_t)i * L + j) * 64;
-        s += m * softmaxXent(P.distogram + o, 64, bin, W.distogram * m / den, m != 0 ? &G.distogram[o] : nullptr);
+        s += m * softmaxXent(P.distogram + o, 64, bin, W.distogram * m / den, &G.distogram[o]);
       }
     out.distogram = s / den; out.total += W.distogram * out.distogram;
   }
   // the masked MSA: 23 classes, on the BERT-masked positions
-  if (P.maskedMsa) {
-    const size_t R = (size_t)P.msaRows * L;
-    zeros(G.maskedMsa, R * 23);
+  const size_t R = P.maskedMsa ? (size_t)P.msaRows * L : 0;
+  zeros(G.maskedMsa, R * 23);
+  if (R > 0) {
     double den = 1e-8, s = 0;
     for (size_t r = 0; r < R; ++r) den += P.bertMask[r];
     for (size_t r = 0; r < R; ++r) {
@@ -533,52 +540,56 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     }
     out.maskedMsa = s / den; out.total += W.maskedMsa * out.maskedMsa;
   }
-  const double resOk = resolutionOk(T, W) ? 1 : 0;
+  const bool resOk = resolutionOk(T, W);
   // pLDDT: the per-residue CA lDDT of the final structure (no gradient), in 50 bins
   out.lddtCa = lddtCa(T, P.pos14);
-  if (P.plddt) {
-    zeros(G.plddt, (size_t)L * 50);
+  zeros(G.plddt, P.plddt ? (size_t)L * 50 : 0);
+  if (resOk && !G.plddt.empty()) {
     double den = 1e-8, s = 0;
     for (int i = 0; i < L; ++i) den += T.mask37[(size_t)i * 37 + 1];
     for (int i = 0; i < L; ++i) {
       const double m = T.mask37[(size_t)i * 37 + 1];
+      if (m == 0) continue;
       const int bin = std::min((int)std::floor(out.lddtCa[i] * 50), 49);
-      s += m * softmaxXent(P.plddt + (size_t)i * 50, 50, bin, W.plddt * resOk * m / den, m != 0 ? &G.plddt[(size_t)i * 50] : nullptr);
+      s += m * softmaxXent(P.plddt + (size_t)i * 50, 50, bin, W.plddt * m / den, &G.plddt[(size_t)i * 50]);
     }
-    out.plddt = resOk * s / den; out.total += W.plddt * out.plddt;
+    out.plddt = s / den; out.total += W.plddt * out.plddt;
   }
   // experimentally resolved: per atom37 slot the residue type has, a sigmoid cross-entropy against the truth's mask
-  if (P.resolved) {
-    zeros(G.resolved, (size_t)L * 37);
+  zeros(G.resolved, P.resolved ? (size_t)L * 37 : 0);
+  if (resOk && !G.resolved.empty()) {
     double den = 1e-8, s = 0;
     for (int k = 0; k < L * 37; ++k) den += T.atomExists37[k];
     for (int k = 0; k < L * 37; ++k) {
-      const double z = P.resolved[k], y = T.mask37[k], e = T.atomExists37[k];
-      const double lp = -std::log1p(std::exp(-std::fabs(z))) + std::min(z, 0.0);       // log sigmoid(z)
-      const double lq = lp - z;                                                       // log sigmoid(-z)
-      s += e * (-y * lp - (1 - y) * lq);
-      G.resolved[k] += W.resolved * resOk * e / den * (1 / (1 + std::exp(-z)) - y);
+      const double e = T.atomExists37[k];
+      if (e == 0) continue;
+      const double z = P.resolved[k], y = T.mask37[k];
+      // Evaluate the smaller sigmoid directly to retain the gradient at large margins.
+      const double t = std::exp(-std::fabs(z)), tail = t / (1 + t);
+      s += e * (std::log1p(t) + (z >= 0 ? (1 - y) * z : -y * z));
+      G.resolved[k] += W.resolved * e / den * (z >= 0 ? (1 - y) - tail : tail - y);
     }
-    out.resolved = resOk * s / den; out.total += W.resolved * out.resolved;
+    out.resolved = s / den; out.total += W.resolved * out.resolved;
   }
   // PAE: the final backbone's aligned error (no gradient), in 64 bins (63 breaks from 0 to 31 A)
-  if (P.pae && NL > 0) {
-    zeros(G.pae, (size_t)L * L * 64);
+  zeros(G.pae, P.pae && NL > 0 ? (size_t)L * L * 64 : 0);
+  if (resOk && !G.pae.empty()) {
     const double* F = P.traj + (size_t)(NL - 1) * L * 12;
     double den = 1e-8, s = 0;
     for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) den += bbMask[i] * bbMask[j];
     for (int i = 0; i < L; ++i)
       for (int j = 0; j < L; ++j) {
         const double m = bbMask[i] * bbMask[j];
+        if (m == 0) continue;
         double a[3], b[3];
         toLocal(F + (size_t)i * 12, F + (size_t)j * 12 + 9, a); toLocal(&gtBb[(size_t)i * 12], &gtBb[(size_t)j * 12 + 9], b);
         const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
         int bin = 0;
         for (int k = 0; k < 63; ++k) { const double br = 31.0 * k / 62; if (e2 > br * br) ++bin; }
         const size_t o = ((size_t)i * L + j) * 64;
-        s += m * softmaxXent(P.pae + o, 64, bin, W.pae * resOk * m / den, m != 0 ? &G.pae[o] : nullptr);
+        s += m * softmaxXent(P.pae + o, 64, bin, W.pae * m / den, &G.pae[o]);
       }
-    out.pae = resOk * s / den; out.total += W.pae * out.pae;
+    out.pae = s / den; out.total += W.pae * out.pae;
   }
   return out;
 }
