@@ -13,6 +13,8 @@ The first comparison cleared the noise threshold by only 0.010 µs. We repeated 
 
 For the reference and grouped kernels, CUDA 13.0.88 emitted 80 registers per thread, no stack or spills, and 14 static 3D TMA load sites each. Both fit one block per SM. Including 1,024 static bytes, shared memory was 231,592 and 215,144 bytes per block respectively. Transfer counts below are logical requests based on the loop and branch structure.
 
+**Follow-up.** On a [third H100](../four16) both settings missed the same-build noise cutoff. The [additional known-answer and padding checks](../qtcheck) passed. Keep these sessions separate.
+
 ## Comparison
 
 This is an isolated synthetic attention benchmark for n = 1,000. Both kernels use half-precision K/V, unsigned byte bias, 16 heads, five samples and a 48-wide head. The last key tile has 40 live rows and uses the 48-key arithmetic path.
