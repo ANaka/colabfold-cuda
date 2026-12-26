@@ -12,7 +12,7 @@
 //     outside CUDA graph capture via keptMalloc (CaptureRelaxed) and freed in FORGET_HOOKS via lfFree.
 //   - Zero-bank-conflict XOR-swizzled BK=64 SMEM ring (ST=4 64 KB on 164 KB A100/A30, ST=3 48 KB on 100 KB sm_86),
 //     precomputed SMEM base addresses with constant +1024 B immediate ldmatrix strides, cross-k32 ldsm4 overlap,
-//     full 32-bit int32 -> float conversion (exact for K=768/1536 > 256), and coalesced 16-byte uint4 stores.
+//     exact int32 accumulation with int32 -> float dequantization (float cast exact up to 2^24, i.e. K <= 1040; rare sums > 2^24 at K=1536 round in the cast), and coalesced 16-byte uint4 stores.
 //   - Straggler-aware SM wave selector across 128x128 (8w), 128x64 (4w), and 64x64 (4w) tiles.
 //   - Strict safety: active ONLY when int8Asked() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() >= 80 && ccOf() < 89;
 //     Boltz-2 (anyUp) keeps QKVg in exact FP16 (matching Hopper/Blackwell). Opt-out: --define=LF_DIFF_I8_SM80=0.
