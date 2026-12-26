@@ -1,0 +1,234 @@
+{
+  "schema": 1,
+  "setup": {
+    "seed_commit": "705e6dd3a4400d9b76c5ac86f0bd6a766e0b9e2d",
+    "source_commit": "60f1620623186b4bc2305e86590135b15a9ca87a",
+    "split_commit": "89a6aa784ffc4bb4705a034c7dfa4c5232ce29b5",
+    "cross_driver_sha256": "d0b2e594cc1b6bec32b3e2f1d1983d341935cb3d08b0c2a8bd91c172e61badaa",
+    "words_reader_sha256": "750384121335848a86643ffd24461948f4d2b013b229ef0f510a2aeb5a82a9b2",
+    "cuda": "13.0.88",
+    "target": "sm_90a",
+    "parts": 4,
+    "jobs": 5,
+    "nvcc_threads": 1,
+    "split_compile": 1,
+    "prior_positive": 537,
+    "active": 472,
+    "registrations": 4043,
+    "templates": 3753
+  },
+  "runs": [
+    {
+      "run": "F1",
+      "mode": "--family-hints",
+      "exit": 0,
+      "elapsed_ns": 782332527415,
+      "driver_s": 730.2,
+      "front_s": 50.5,
+      "main": [
+        560
+      ],
+      "compiled_parts": [
+        [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      ],
+      "low_kib": 11029104,
+      "samples": 13,
+      "launcher_checks": 23,
+      "module_entries": [
+        850,
+        1059,
+        1109,
+        1090,
+        1095,
+        18
+      ],
+      "unique_names": 4061,
+      "instructions": 10911888,
+      "sha256": {
+        "sorted_words": "4d243f871fcf300ad06b1f281158a8c7aa79ef5109dcf1578716eaca74852805",
+        "sorted_resources": "ec4f4629064a259a92de422189ce15ecb288840b9475a6802303d29f853dad8d",
+        "ordered_words": "6ec75bda4db4e0cff507244a70711176d54cfa2974b3fdd555d90a3eda1df4f9",
+        "ordered_resources": "e2bcd52e589e8e3b5ab8de38a199937fe5cd00398f0ac25934908c1e29c9d4cf",
+        "owners": "78c6cbdef5585e37ce73ce8af773b3ec2f394483f74a5e1f0fdd7a199f4b1d67",
+        "device_image": "d7f1eea97f962b9c44c11437ecacf8d5523269959289647a2eebcadd6ae0b0ef",
+        "modules": [
+          "1856f2c3ce55aa6a37f3697cfd36107c6e1af6e5e31739ad9a89554fa7192bbe",
+          "f4a781c926a893b964d970dad289c62acea04ff38feeb54a2ed47d507fb4e737",
+          "d2abc86e783ee0feeb55fdb02f08e9d9cdd2a60e37864c595776f8c79f6b0f28",
+          "031ccb85279e0b5c898e08ef8a582725814b600665a096358c93f4227cc6cd3d",
+          "28b29b1b19ec47c3df4eff303daa87f1667ebbdbe39e3567e52016791bb5508c",
+          "497163bade0f5c69c9435f37173fef643d287c78301873fb3a0475f0ba784d71"
+        ]
+      }
+    },
+    {
+      "run": "E1",
+      "mode": "--pin-hints",
+      "exit": 0,
+      "elapsed_ns": 1393441291540,
+      "driver_s": 1345.5,
+      "front_s": 46.5,
+      "main": [
+        472,
+        552
+      ],
+      "compiled_parts": [
+        [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      ],
+      "low_kib": 10778796,
+      "samples": 23,
+      "launcher_checks": 23,
+      "module_entries": [
+        842,
+        1062,
+        1110,
+        1093,
+        1096,
+        18
+      ],
+      "unique_names": 4061,
+      "instructions": 10911888,
+      "sha256": {
+        "sorted_words": "4d243f871fcf300ad06b1f281158a8c7aa79ef5109dcf1578716eaca74852805",
+        "sorted_resources": "ec4f4629064a259a92de422189ce15ecb288840b9475a6802303d29f853dad8d",
+        "ordered_words": "bf778850e45401c795af6a9fab14ae042a6536f19464c459102145593243ac70",
+        "ordered_resources": "92a12edc9664962ee2585985814ea374a114cd197bb2ba251910ebb559596dba",
+        "owners": "f16f7204eac48ec41766e7b99166aa6f7acc29aea51d9d9cff4368de44af5869",
+        "device_image": "f9cecc6fb4b7f7fb4129a570844d8292a95bb788a322247053b44cfed03e8ba5",
+        "modules": [
+          "9367337b22d6fde13f14758193b3b3c4323a6966865e2541cbae8938d0655df5",
+          "2f9400ae30e8430bee6379b142e698baf88c43f6bb290a5d74e7f2aac38f3b2e",
+          "38f7e7036b6502e7d80c66a360b7ffe62610487f7f9590a063165e58ecd879ac",
+          "4b17e17df7e932329eec4861a04e564c9134f72a6cae8e7d2f33b88e734701b9",
+          "b34c104a9b480ed31d3da12602f7bae0dc3d03ad6839766519bee6d4f66d5c68",
+          "497163bade0f5c69c9435f37173fef643d287c78301873fb3a0475f0ba784d71"
+        ]
+      }
+    },
+    {
+      "run": "E2",
+      "mode": "--pin-hints",
+      "exit": 0,
+      "elapsed_ns": 1474646907578,
+      "driver_s": 1423.7,
+      "front_s": 49.3,
+      "main": [
+        472,
+        552
+      ],
+      "compiled_parts": [
+        [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      ],
+      "low_kib": 10498376,
+      "samples": 24,
+      "launcher_checks": 23,
+      "module_entries": [
+        842,
+        1062,
+        1110,
+        1093,
+        1096,
+        18
+      ],
+      "unique_names": 4061,
+      "instructions": 10911888,
+      "sha256": {
+        "sorted_words": "4d243f871fcf300ad06b1f281158a8c7aa79ef5109dcf1578716eaca74852805",
+        "sorted_resources": "ec4f4629064a259a92de422189ce15ecb288840b9475a6802303d29f853dad8d",
+        "ordered_words": "bf778850e45401c795af6a9fab14ae042a6536f19464c459102145593243ac70",
+        "ordered_resources": "92a12edc9664962ee2585985814ea374a114cd197bb2ba251910ebb559596dba",
+        "owners": "f16f7204eac48ec41766e7b99166aa6f7acc29aea51d9d9cff4368de44af5869",
+        "device_image": "f9cecc6fb4b7f7fb4129a570844d8292a95bb788a322247053b44cfed03e8ba5",
+        "modules": [
+          "9367337b22d6fde13f14758193b3b3c4323a6966865e2541cbae8938d0655df5",
+          "2f9400ae30e8430bee6379b142e698baf88c43f6bb290a5d74e7f2aac38f3b2e",
+          "38f7e7036b6502e7d80c66a360b7ffe62610487f7f9590a063165e58ecd879ac",
+          "4b17e17df7e932329eec4861a04e564c9134f72a6cae8e7d2f33b88e734701b9",
+          "b34c104a9b480ed31d3da12602f7bae0dc3d03ad6839766519bee6d4f66d5c68",
+          "497163bade0f5c69c9435f37173fef643d287c78301873fb3a0475f0ba784d71"
+        ]
+      }
+    },
+    {
+      "run": "F2",
+      "mode": "--family-hints",
+      "exit": 0,
+      "elapsed_ns": 734067418600,
+      "driver_s": 686.2,
+      "front_s": 46.5,
+      "main": [
+        560
+      ],
+      "compiled_parts": [
+        [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      ],
+      "low_kib": 10863288,
+      "samples": 12,
+      "launcher_checks": 23,
+      "module_entries": [
+        850,
+        1059,
+        1109,
+        1090,
+        1095,
+        18
+      ],
+      "unique_names": 4061,
+      "instructions": 10911888,
+      "sha256": {
+        "sorted_words": "4d243f871fcf300ad06b1f281158a8c7aa79ef5109dcf1578716eaca74852805",
+        "sorted_resources": "ec4f4629064a259a92de422189ce15ecb288840b9475a6802303d29f853dad8d",
+        "ordered_words": "6ec75bda4db4e0cff507244a70711176d54cfa2974b3fdd555d90a3eda1df4f9",
+        "ordered_resources": "e2bcd52e589e8e3b5ab8de38a199937fe5cd00398f0ac25934908c1e29c9d4cf",
+        "owners": "78c6cbdef5585e37ce73ce8af773b3ec2f394483f74a5e1f0fdd7a199f4b1d67",
+        "device_image": "d7f1eea97f962b9c44c11437ecacf8d5523269959289647a2eebcadd6ae0b0ef",
+        "modules": [
+          "1856f2c3ce55aa6a37f3697cfd36107c6e1af6e5e31739ad9a89554fa7192bbe",
+          "f4a781c926a893b964d970dad289c62acea04ff38feeb54a2ed47d507fb4e737",
+          "d2abc86e783ee0feeb55fdb02f08e9d9cdd2a60e37864c595776f8c79f6b0f28",
+          "031ccb85279e0b5c898e08ef8a582725814b600665a096358c93f4227cc6cd3d",
+          "28b29b1b19ec47c3df4eff303daa87f1667ebbdbe39e3567e52016791bb5508c",
+          "497163bade0f5c69c9435f37173fef643d287c78301873fb3a0475f0ba784d71"
+        ]
+      }
+    }
+  ]
+}
