@@ -181,7 +181,7 @@ def frontend(work, flags, folder):
 def scan(folder, i, probe=False):
     raw = folder / (f"p{i}.cubin" if probe else f"p{i}.raw.o")
     refs = set()
-    seen = set() if probe else None
+    seen = set()
     count = 0
     current = None
     with (
@@ -191,8 +191,7 @@ def scan(folder, i, probe=False):
         for line in proc.stdout:
             if b"Function :" in line:
                 current = line.split()[2].rstrip(b":").decode()
-                if probe:
-                    seen.add(current)
+                seen.add(current)
                 count += 1
             # sm_90a can read __constant__ data directly from bank 3.
             # Pin these readers too so host updates reach the same module.
@@ -200,10 +199,13 @@ def scan(folder, i, probe=False):
                 ensure(current, "Unattributed device-global reference")
                 refs.add(current)
         ensure(proc.wait() == 0 and count > 0, f"Failed disassembly scan of part {i}")
-    (folder / f"p{i}.gl").write_text(f"#functions {count}\n" + "".join(k + "\n" for k in sorted(refs)))
+    # Other entries in the image can hide a missing template in the count.
     owners = pins["names"](folder / f"part{i}.syms")
-    if probe:
-        ensure(owners <= seen, f"Incomplete discovery image for part {i}")
+    missing = owners - seen
+    if missing:
+        image = "discovery image" if probe else "object disassembly"
+        raise ValueError(f"Incomplete {image} for part {i}. Missing assigned name {min(missing)}")
+    (folder / f"p{i}.gl").write_text(f"#functions {count}\n" + "".join(k + "\n" for k in sorted(refs)))
     return refs & owners
 
 

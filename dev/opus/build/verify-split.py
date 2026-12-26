@@ -170,6 +170,29 @@ def check_header_order(tmp):
         check(True)
 
 
+def check_scan(folder):
+    """A non-owner cannot stand in for a missing entry, even with a successful exit."""
+    from unittest.mock import patch
+
+    scan = runpy.run_path(str(script))["scan"]
+    (folder / "part1.syms").write_text("_Z1av\n_Z1bv\n")
+    with patch.object(sp, "Popen") as popen:
+        proc = popen.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+        for probe in (False, True):
+            proc.stdout = [b"Function : _Z1av\n", b"Function : _Z1cv\n", b"c[0x3]\n"]
+            try:
+                scan(folder, 1, probe)
+            except ValueError as exc:
+                if "_Z1bv" not in str(exc):
+                    raise
+            else:
+                raise RuntimeError("Missing assigned kernel passed the scan")
+            proc.stdout.extend([b"Function : _Z1bv\n", b"c[0x4]\n"])
+            if scan(folder, 1, probe) != {"_Z1bv"}:
+                raise RuntimeError("Incorrect device-global ownership")
+
+
 def check_registration_tail(base, tmp):
     """Truncate a private copy around a device-global kernel and compare the assignments."""
     v = runpy.run_path(str(script))
@@ -228,6 +251,7 @@ def test():
     with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
         tmp = Path(tmp)
         check_header_order(tmp.resolve())
+        check_scan(tmp)
         src = tmp / "input"
         p = src / "af3/src"
         for name in ("af3/src", "cpp/featurise", "ef2/src", "af2/src", "plm"):
