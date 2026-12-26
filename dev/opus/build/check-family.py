@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 exporter = runpy.run_path(str(Path(__file__).with_name("export-family.py")))
 split = exporter["split"]
@@ -56,6 +57,43 @@ class Families(unittest.TestCase):
         self.assertEqual(names(folder / "part1.syms") | names(folder / "part2.syms"), {old, fresh, side})
         split["assign"](stub, folder, 2, keep)
         self.assertEqual(names(folder / "part0.syms"), {main})
+
+    def test_scan_assignments(self):
+        # The two same<> specializations share a CRC bucket. side<> lives in the other.
+        a, b, c = "_Z4sameILi1EEvi", "_Z4sameILi2EEvi", "_Z4sideILi4EEvi"
+        folder = self.root / ".sp"
+        folder.mkdir()
+        stub = folder / "stub.c"
+        registrations(stub, [a, b, c])
+        (self.root / "cf-af3-sp").write_bytes(b"test")
+        (folder / "newpin").touch()
+        for i in range(3):
+            (folder / f"p{i}.o").write_bytes(b"test")
+
+        def place(main):
+            split["assign"](stub, folder, 2, {main})
+            (self.root / ".sp-pin").write_text(main + "\n")
+
+        def scan(i):
+            with patch("subprocess.Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                proc.wait.return_value = 0
+                proc.stdout = [f"Function : {key}\n".encode() for key in names(folder / f"part{i}.syms")]
+                self.assertEqual(split["scan"](folder, i), set())
+
+        place(a)
+        scan(1)
+        scan(2)
+        self.assertEqual(exporter["export"](self.root)["positive"], [a])
+        place(b)  # Same counts and empty reader lists, different side 2 owner.
+        for check in (split["replay"], exporter["export"]):
+            with self.assertRaisesRegex(ValueError, "Scan assignment mismatch"):
+                check(self.root)
+        scan(2)
+        self.assertEqual(exporter["export"](self.root)["positive"], [b])
+        (folder / "p1.gl").write_text("#functions 1\n")
+        with self.assertRaisesRegex(ValueError, "Mixed legacy"):
+            exporter["export"](self.root)
 
     def test_invalid(self):
         for text in (

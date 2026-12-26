@@ -121,20 +121,33 @@ def preflight(root, stub, include):
     return (extra | pins) if include else extra
 
 
+def owner_tag(kernels):
+    data = "\n".join(sorted(kernels)).encode("ascii")
+    return "#owners-sha256 " + hashlib.sha256(data).hexdigest()
+
+
 def audit(root, stage):
     folder, owners, templates, current, pins = inventory(root)
     parts = len(owners) - 1
     if stage == "final":
         ensure(not text(folder / "newpin").strip(), "Unresolved pins")
         ensure(not list(folder.glob("*.glfail")), "At least one device-global scan failed")
+        tagged = 0
         for i, kernels in enumerate(owners):
             obj = folder / f"p{i}.o"
             ensure(obj.is_file() and obj.stat().st_size > 0, f"Missing object {i}")
             if i:
-                gl = text(folder / f"p{i}.gl")
-                size = re.findall(r"(?m)^#functions (\d+)$", gl)
-                ensure(len(size) == 1 and int(size[0]) >= len(kernels), f"Bad disassembly inventory {i}")
-                ensure(not (kernels & set(gl.splitlines())), f"Live reference outside main in {i}")
+                gl = text(folder / f"p{i}.gl").splitlines()
+                size = re.fullmatch(r"#functions (\d+)", gl[0]) if gl else None
+                ensure(size and int(size[1]) >= len(kernels), f"Bad disassembly inventory {i}")
+                tags = [line for line in gl[1:] if line.startswith("#")]
+                if tags:
+                    ensure(tags == [owner_tag(kernels)], f"Scan assignment mismatch in part {i}")
+                    tagged += 1
+                ensure(not kernels.intersection(gl), f"Live reference outside main in {i}")
+        ensure(tagged in (0, parts), "Mixed legacy and tagged split scans")
+        if not tagged:
+            print("Legacy scans lack assignment digests.", file=sys.stderr)
         binary = root / "cf-af3-sp"
         ensure(
             binary.is_file() and not binary.is_symlink() and binary.stat().st_size > 0, "Missing executable"

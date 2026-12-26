@@ -160,6 +160,11 @@ constant banks 3 or 4 in the main module. This includes reads of initialized
 tables even when the host never updates them. The scan does not follow calls
 to out-of-line device functions. Rebuild to check an older slot for bank 3
 accesses. Replay only checks the reports saved by its original builder.
+New reports record a digest of the assigned template names on each side.
+Replay and family export reject a report for a different set of owners or
+a mix of old and new reports. A fully legacy split still works with a warning.
+These checks cannot identify an object swapped under the same assignments.
+Keep the complete split together.
 
 ## Credits
 

@@ -235,7 +235,8 @@ def scan(folder, i, probe=False):
     if missing:
         image = "discovery image" if probe else "object disassembly"
         raise ValueError(f"Incomplete {image} for part {i}. Missing assigned name {min(missing)}")
-    (folder / f"p{i}.gl").write_text(f"#functions {count}\n" + "".join(k + "\n" for k in sorted(refs)))
+    report = [f"#functions {count}", pins["owner_tag"](owners), *sorted(refs)]
+    (folder / f"p{i}.gl").write_text("\n".join(report) + "\n")
     return refs & owners
 
 
