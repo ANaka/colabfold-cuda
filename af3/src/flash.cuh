@@ -3289,6 +3289,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 }
 #endif
 #include "tok90.cuh"
+#include "diffattn80.cuh"
 // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a T4
 inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
@@ -3585,6 +3586,10 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       else flashGridHalfRun<D, 4, 64, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
     }
+#if LF_DIFF_ATTN80
+    if (!mask && !FLASH_QHI && r0 == 0 && !tr &&
+        diffattn80::tryRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
+#endif
     // from ~1,300 tokens the denoiser's 48-wide heads through flashGrid2R's arithmetic (f16 scores seeded from the bias, the
     // speculative softmax, two query tiles a warp - the Hopper token attention's (tok90) ideas on mma.sync): boltz2, five
     // samples, the token attention's 4,800 calls 1,542 -> 1,477 ms at 1,348 tokens, 1,823 -> 1,656 at 1,490, 2,139 -> 1,952
