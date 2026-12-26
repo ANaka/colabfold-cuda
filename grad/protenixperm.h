@@ -201,15 +201,31 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   };
   auto centreSlot = [&](int t) { return hasCentre(t) ? P.centre[t] - t * D : -1; };
   auto gtResolved = [&](int t) { return hasCentre(t) && P.gm[P.centre[t]] > 0; };
-  // Split entities whose copies have different (molTok, ri) tokenisations so incompatible copies cannot swap.
+  // truthOf copies by slot. Require the same token positions and atom names
+  // (including padding), but let the resolved masks differ between copies.
   std::vector<int> ent(P.n);
   {
-    using Tokens = std::vector<std::pair<int, int>>;
+    using Tokens = std::vector<int>;
     std::map<std::pair<int, int>, Tokens> copies;
-    for (int t = 0; t < P.n; ++t) copies[{P.ent[t], P.asym[t]}].push_back({P.molTok[t], P.ri[t]});
-    std::map<std::pair<int, Tokens>, int> kinds; std::map<std::pair<int, int>, int> kindOf;
-    for (auto& [copy, toks] : copies) kindOf[copy] = kinds.insert({{copy.first, toks}, (int)kinds.size() + 1}).first->second;
-    for (int t = 0; t < P.n; ++t) ent[t] = kindOf[{P.ent[t], P.asym[t]}];
+    for (int t = 0; t < P.n; ++t) copies[{P.ent[t], P.asym[t]}].push_back(t);
+    const size_t namedTokens = D > 0 ? P.name.size() / D : 0;
+    auto tokenLess = [&](int t, int u) {
+      const auto a = std::tie(P.ent[t], P.molTok[t], P.ri[t]);
+      const auto b = std::tie(P.ent[u], P.molTok[u], P.ri[u]);
+      if (a != b) return a < b;
+      // An out-of-crop token without a complete row cannot establish a match.
+      if ((size_t)std::max(t, u) >= namedTokens) return t < u;
+      const auto x = P.name.begin() + (size_t)t * D, y = P.name.begin() + (size_t)u * D;
+      return std::lexicographical_compare(x, x + D, y, y + D);
+    };
+    auto copyLess = [&](const Tokens& a, const Tokens& b) {
+      return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), tokenLess);
+    };
+    std::map<Tokens, int, decltype(copyLess)> kinds(copyLess);
+    for (const auto& [copy, toks] : copies) {
+      const int kind = kinds.try_emplace(toks, (int)kinds.size() + 1).first->second;
+      for (int t : toks) ent[t] = kind;
+    }
   }
   // ---- the label (get_gt_full_complex_features): the crop's entities at the positions any copy holds
   std::set<int> cropAsym;
