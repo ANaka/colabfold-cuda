@@ -52,10 +52,10 @@ class ExportAndA3mTests(unittest.TestCase):
             shard = bundle / "w.bin"
             offset = 0
             raw_buf = bytearray()
-            for _, name in mod.NAMES.items():
-                arr = np.ones((2,), dtype="<f4")
+            for name, shape in mod.SHAPES.items():
+                arr = np.ones(shape, dtype="<f4")
                 manifest["tensors"][name] = {
-                    "dtype": "float32", "shape": [2], "file": "w.bin", "byteOffset": offset,
+                    "dtype": "float32", "shape": list(arr.shape), "file": "w.bin", "byteOffset": offset,
                 }
                 raw_buf.extend(arr.tobytes())
                 offset += arr.nbytes
@@ -107,12 +107,14 @@ class ExportAndA3mTests(unittest.TestCase):
                 "alphafold3.model.params": fake_params,
             }), mock.patch.object(sys, "argv", [
                 "add_chai1_structure_to_blob.py", f"--bundle={bundle}", f"--reference={tmp}", str(blob)
-            ]):
-                with self.assertRaises(RuntimeError):
+            ]), mock.patch.object(sys, "path", sys.path.copy()):
+                with self.assertRaisesRegex(RuntimeError, r"round-trip record count mismatch \(0 != 4\)"):
                     mod.main()
 
             # Original blob must remain untouched when round-trip validation fails.
+            self.assertEqual(calls["read"], 2)
             self.assertEqual(blob.read_bytes(), original_bytes)
+            self.assertFalse(blob.with_name(blob.name + ".part").exists())
 
     def test_synth_a3m_filters_nucleic_polymers_and_checks_count(self):
         fake_gemmi = types.ModuleType("gemmi")

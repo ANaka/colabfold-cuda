@@ -26,19 +26,25 @@ import sys
 
 import numpy as np
 
-NAMES = {
-    ('diffuser/chai1_structure_token_pair', 'weights'): 'diffuser/chai1_structure_token_pair/weights',
-    ('diffuser/chai1_structure_token_pair', 'bias'): 'diffuser/chai1_structure_token_pair/bias',
-    ('diffuser/chai1_structure_bond', 'weights'): 'diffuser/chai1_structure_bond/weights',
+SHAPES = {
+    'diffuser/chai1_structure_token_pair/weights': (163, 256),
+    'diffuser/chai1_structure_token_pair/bias': (256,),
+    'diffuser/chai1_structure_bond/weights': (1, 256),
 }
+NAMES = {tuple(name.rsplit('/', 1)): name for name in SHAPES}
 
 
 def bundle_tensor(root, name):
     manifest = json.loads((root / 'manifest.json').read_text())['tensors'][name]
     if manifest['dtype'] != 'float32':
         raise SystemExit('%s is %s in %s; want the float32 bundle' % (name, manifest['dtype'], root))
-    n = int(np.prod(manifest['shape']))
-    return np.fromfile(root / manifest['file'], '<f4', count=n, offset=manifest['byteOffset']).reshape(manifest['shape'])
+    shape = SHAPES[name]
+    dims = manifest['shape']
+    # JSON booleans and integral floats can compare equal to integer dimensions.
+    if dims != list(shape) or not all(type(d) is int for d in dims):
+        raise RuntimeError('%s has shape %s, expected %s' % (name, dims, shape))
+    n = int(np.prod(shape))
+    return np.fromfile(root / manifest['file'], '<f4', count=n, offset=manifest['byteOffset']).reshape(shape)
 
 
 def main():
@@ -63,16 +69,26 @@ def main():
         if dtypes not in ({'float32'}, {'float16'}):
             raise SystemExit('%s: its unquantised tensors are %s' % (path, sorted(dtypes)))
         dtype = np.float32 if dtypes == {'float32'} else np.float16
-        out = io.BytesIO()
-        for s, n, a in kept:
-            out.write(params.encode_record(s, n, a))
+        expected = kept.copy()
         for (s, n), v in values.items():
-            out.write(params.encode_record(s, n, v.astype(dtype)))
+            # A finite bundle value can overflow in a half-precision blob.
+            with np.errstate(over='ignore'):
+                a = v.astype(dtype)
+            if not np.isfinite(a).all():
+                raise SystemExit('%s: %s/%s contains non-finite %s values' % (path, s, n, np.dtype(dtype).name))
+            expected.append((s, n, a))
+        out = io.BytesIO()
+        for s, n, a in expected:
+            out.write(params.encode_record(s, n, a))
         data = zstandard.ZstdCompressor(level=19, threads=-1).compress(out.getvalue())
         check = list(params.read_records(io.BytesIO(zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)).read())))
-        if len(check) != len(kept) + len(values):
+        if len(check) != len(expected):
             raise RuntimeError('%s: round-trip record count mismatch (%d != %d)'
-                               % (path, len(check), len(kept) + len(values)))
+                               % (path, len(check), len(expected)))
+        for (s, n, a), (scope, name, actual) in zip(expected, check):
+            if ((s, n) != (scope, name) or a.shape != actual.shape or a.dtype != actual.dtype or
+                    not np.array_equal(a.ravel().view(np.uint8), actual.ravel().view(np.uint8))):
+                raise RuntimeError('%s: round-trip record mismatch for %s/%s' % (path, s, n))
         tmp = path.with_name(path.name + '.part')
         try:
             tmp.write_bytes(data)
