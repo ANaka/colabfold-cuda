@@ -88,6 +88,20 @@ class ProfileTest(unittest.TestCase):
                     self.assertIn(key, err.exception.output)
                     self.assertNotIn("span ", err.exception.output)
 
+    def test_foreign_kernel_bridges_gap(self):
+        # X changes the largest gap but disappears from the resulting fold.
+        rows = [(0, 1, "A"), (1, 10, "X"), (10, 11, "B"), (15, 17, "A"), (16, 18, "B")]
+        view = ["--joint", "A", "B"]
+        self.assertIn("B='B' x 1", self.profile(rows, *view))
+        for column in ("devices", "processes"):
+            ids = {column: [0, 1, 0, 0, 0]}
+            with self.subTest(column=column):
+                with self.assertRaises(subprocess.CalledProcessError) as err:
+                    self.profile(rows, *view, **ids)
+                self.assertIn("expected one non-null", err.exception.output)
+                out = self.profile(rows, *view, "--window-ns", "10000000", "18000000", **ids)
+                self.assertIn("B='B' x 2", out)
+
     def test_sources_in_window(self):
         rows = [(1, 3, "other"), (2, 8, "A"), (3, 9, "B"), (8, 12, "other")]
         ids = dict(devices=[1, 0, 0, 2], processes=[7, 8, 8, 9])
