@@ -4536,18 +4536,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const int liveRows = (!tok && mg::WORLD == 1) ? (int)rows : (int)grows;
           if (!qDone && (qkvg8 || vg8)) {
             struct Q8 { uint8_t* w = nullptr; float a[4]; };
-            static std::map<const half*, Q8> packedQ8;      // (by the weight, as OUT's: forgotten with it)
+            static std::map<std::pair<const half*, int>, Q8> packedQ8; // (by weight + #1109 drop, forgotten with it)
             static const bool hookQ8 = (FORGET_HOOKS.push_back([] { packedQ8.clear(); }), true);
             (void)hookQ8;
             const half* wqh = x8Mixed ? x8MixWeight(wq, C, 4 * Wd) : Wh(wq);      // (#867: the row-mixed twin where the writer mixed)
-            auto& w8 = packedQ8[wqh];
+            const int dropQ = tri90::w8DropUp(liveRows);
+            auto& w8 = packedQ8[std::make_pair(wqh, dropQ)];
             if (!w8.w) {                                     // [4 Wd (n)][C (k)] e4m3, each of q, k, v, gate at its own power of two
               const half* km = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
               const size_t e = (size_t)Wd * C;
               w8.w = tri90_wpool8(4 * e);
+              const float topQ = tri90::w8Top(dropQ);
               for (int q = 0; q < 4; ++q) {
                 const float mx = tri90::absMaxH(km + q * e, e);
-                const float sc = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+                const float sc = mx > 0 ? exp2f(floorf(log2f(topQ / mx))) : 1.f;
                 w8.a[q] = 1.f / (16.f * sc);
                 packMark();
                 tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km + q * e, w8.w + q * e, sc, e);
@@ -4613,10 +4615,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               static const int vtK = getenv("AF3_VT8_K") ? atoi(getenv("AF3_VT8_K")) : 2;            // (stored value = v x 2^k; k=2 avoids tok90 f16 numerator overflow on 600..1400 & kras3)
               static const int vtBn = getenv("AF3_VT8_BN") ? atoi(getenv("AF3_VT8_BN")) : 256;
               if (q8Mode >= 3) {
-                static std::map<const half*, uint8_t*> packedVt;
+                static std::map<std::pair<const half*, int>, uint8_t*> packedVt;
                 static const bool hookVt = (FORGET_HOOKS.push_back([] { packedVt.clear(); }), true);
                 (void)hookVt;
-                uint8_t*& wvp = packedVt[wqh];
+                uint8_t*& wvp = packedVt[std::make_pair(wqh, dropQ)];
                 if (!wvp) {
                   wvp = tri90_wpool8((size_t)Wd * C);
                   packMark();
@@ -4678,7 +4680,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               }
               if (!mixed && q8Mode == 4) {
                 // (no table yet inside a capture, or AF3_QKVG8_MIX=0: all four f16 out of the plain e4m3 grid, as =2; V^T not used)
-                dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd);
+                dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
               } else
               if (!mixed) {
                 // ([q | k]: an f16 persistent tile over N = 2 Wd, rows 4 Wd wide - 192 x 256 where that is one wave and 192 x 192 is
@@ -4687,11 +4689,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 else             dgemm90::launchF16Tile192_3WgWsPersistLd<4, 768>(at(x, C), wkm16, o16, (int)grows, 2 * Wd, C, liveRows, 4 * Wd);
                 if (q8Mode == 3) {
                   if (vgLate) {
-                    if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlkLate<3, 256, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
-                    else             dgemm90::launchFp8ZeroYTileBlkLate<3, 192, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
+                    if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlkLate<3, 256, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd, liveRows);
+                    else             dgemm90::launchFp8ZeroYTileBlkLate<3, 192, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd, liveRows);
                   } else {
-                    if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
-                    else             dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd);
+                    if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd, liveRows);
+                    else             dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wg8, o16 + 3 * Wd, (int)grows, Wd, C, w8.a + 3, Wd, 4 * Wd, liveRows);
                   }
                   if (vtBn == 192) {
                     if (vgLate) dgemm90::launchFp8VtTile<192, 4, true>(wv, x8, vt, n, NS, heads, C, vtAlpha);
@@ -4701,13 +4703,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                     else        dgemm90::launchFp8VtTile<256, 4, false>(wv, x8, vt, n, NS, heads, C, vtAlpha);
                   }
                 } else if (vgLate) {
-                  if (vgTile == 1)      dgemm90::launchFp8ZeroYTileBlkLate<2, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
-                  else if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlkLate<3, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
-                  else                  dgemm90::launchFp8ZeroYTileBlkLate<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                  if (vgTile == 1)      dgemm90::launchFp8ZeroYTileBlkLate<2, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd, liveRows);
+                  else if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlkLate<3, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd, liveRows);
+                  else                  dgemm90::launchFp8ZeroYTileBlkLate<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd, liveRows);
                 } else {
-                  if (vgTile == 1)      dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
-                  else if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
-                  else                  dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd);
+                  if (vgTile == 1)      dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd, liveRows);
+                  else if (vgTile == 0) dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd, liveRows);
+                  else                  dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, wvg, o16 + 2 * Wd, (int)grows, 2 * Wd, C, w8.a + 2, Wd, 4 * Wd, liveRows);
                 }
               }
               if (qk8 && mixed) {
@@ -4734,18 +4736,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               half* o16 = at(qkvg, 4 * Wd);
               static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
               if (qkv8Nw4 && grows > 1920 && grows <= 2048)
-                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S);
+                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows);
               else
-                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S);
+                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows);
               static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
               if (qkExpandEnv > 0)
                 pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(qBiasKey), 1.f / QK8_S, (int)(qkExpandEnv > 1));
               else { qkBlk = qk8; qkMustRun = true; }
             } else
-            if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
-            else if (q8Tile == 1) dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
-            else if (q8Tile == 2) dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
-            else                  dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd);
+            if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
+            else if (q8Tile == 1) dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
+            else if (q8Tile == 2) dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
+            else                  dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
             qDone = qkvEarly = true;
           }
           if (x8Mixed && !qDone) { fprintf(stderr, "diffusion: block %d wrote a mixed e4m3 row and no e4m3 projection read it\n", b); lfExit(1); }
@@ -4918,15 +4920,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         const half* wo = Wh(B + ".Transition2");
         if (dgemm90::useFp8OutZy((int)grows, Wd, C, att)) {
-          static std::map<const half*, std::pair<uint8_t*, float>> packed8P32;
+          static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8P32;
           static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
           (void)hookP32;
-          auto& w8 = packed8P32[wo];
+          const int dropOD = tri90::w8DropOD((int)krows);
+          auto& w8 = packed8P32[std::make_pair(wo, dropOD)];
           if (!w8.first) {
             const half* km = dgemm90::kMajorPerm32(wo, Wd, C);
             const size_t e = (size_t)Wd * C;
             const float mx = tri90::absMaxH(km, e);
-            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(dropOD) / mx))) : 1.f;
             w8.first = tri90_wpool8(e);
             packMark();
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
@@ -4939,7 +4942,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dgemm90::FuseResP fr{reinterpret_cast<half*>(DT_ACT_BF16), z, dtOffPtr, (int)ldr, n, (int)krows, aPropFuse};
             attResFused = dgemm90::runFp8OutZyFuseRes(o8, w8.first, att, (int)grows, outAlpha, fr);
           }
-          if (!attResFused) dgemm90::runFp8OutZy(o8, w8.first, att, (int)grows, outAlpha);
+          if (!attResFused) dgemm90::runFp8OutZy(o8, w8.first, att, (int)grows, outAlpha, (int)krows);
         } else {
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -5018,7 +5021,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
+          const int dropU = (pm == 3) ? tri90::w8DropUp((int)krows) : 0;
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, dropU);
           upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, pm);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
@@ -5068,9 +5072,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           //  capture measures the weight's range with a sync, which a capture cannot do: make both packs on the eager step)
           if (!capturingNow()) {
             const int pmOther = upsw90::packMode8((int)krows, C, I, gated, bfork);
-            if (pmOther != pm) (void)upsw90::packUpW8(Wh(w1), C, I, 2, pmOther);
+            if (pmOther != pm) (void)upsw90::packUpW8(Wh(w1), C, I, 2, pmOther, (pmOther == 3) ? tri90::w8DropUp((int)krows) : 0);
           }
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, (pm == 3) ? tri90::w8DropUp((int)krows) : 0);
           upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm);
           up8 = upSw90Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
@@ -5098,15 +5102,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
           const half* w2 = Wh(B + ".ffwTransition2");
           if (dgemm90::useFp8DownZy((int)grows, I, C, proj)) {
-            static std::map<const half*, std::pair<uint8_t*, float>> packed8P32;
+            static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8P32;
             static const bool hookP32 = (FORGET_HOOKS.push_back([] { packed8P32.clear(); }), true);
             (void)hookP32;
-            auto& w8 = packed8P32[w2];
+            const int dropOD = tri90::w8DropOD((int)krows);
+            auto& w8 = packed8P32[std::make_pair(w2, dropOD)];
             if (!w8.first) {
               const half* km = dgemm90::kMajorPerm32(w2, I, C);
               const size_t e = (size_t)I * C;
               const float mx = tri90::absMaxH(km, e);
-              w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+              w8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(dropOD) / mx))) : 1.f;
               w8.first = tri90_wpool8(e);
               packMark();
               tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
@@ -5118,7 +5123,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               dgemm90::FuseResP fr{reinterpret_cast<half*>(DT_ACT_BF16), z + C, dtOffPtr, (int)ldr, n, (int)krows, aPropFuse};
               prevResFused = dgemm90::runFp8DownZyFuseRes(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha, fr);
             }
-            if (!prevResFused) dgemm90::runFp8DownZy(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+            if (!prevResFused) dgemm90::runFp8DownZy(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha, (int)krows);
           } else {
             static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
             static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);

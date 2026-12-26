@@ -2070,6 +2070,15 @@ static int foldMain(int argc, char** argv) {
         CK(cudaMemcpyToSymbol(tk90::TOK_S192_OVF_MASK, &z0, sizeof(z0)));
         CK(cudaMemcpyToSymbol(tk90::TOK_S192_OVF_MAX, &z1, sizeof(z1)));
       }
+      {
+        unsigned dMask = 0u;
+        CK(cudaMemcpyFromSymbol(&dMask, fl90::LF_FL_DIFF_HACC8_OVF, sizeof(dMask)));
+        if (dMask) {
+          fprintf(stderr, "  diag: diff_hacc8_ovf_mask=0x%x\n", dMask);
+          unsigned z0 = 0u;
+          CK(cudaMemcpyToSymbol(fl90::LF_FL_DIFF_HACC8_OVF, &z0, sizeof(z0)));
+        }
+      }
       fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
               "FP32 accumulators and native math\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone;

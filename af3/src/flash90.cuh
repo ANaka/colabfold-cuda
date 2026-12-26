@@ -84,8 +84,18 @@ inline LF_TLS GateOut GATE_OUT;
 // (PV_HACC_OFF, latched for the rest of the fold's seed groups and reset at each new fold / served job boundary).
 // Every lane of an overflowed row raises the flag: atomicExch, on a branch a fold does not take.
 __device__ unsigned LF_FL_PVOVF;
+__device__ unsigned LF_FL_DIFF_HACC8_OVF;
 // (PV_HACC_HOLD: common.cuh, beside PV_HACC_OFF - the PV8T producers read it)
 inline LF_TLS bool PV_HACC_USED = false;   // (a half-accumulator kernel has been launched or captured: else nothing to read)
+inline LF_TLS unsigned* DIFF_HACC8_OVF_PTR = nullptr;
+inline unsigned* diffHacc8OvfPtr() {
+  if (!DIFF_HACC8_OVF_PTR) {
+    void* vp = nullptr;
+    CK(cudaGetSymbolAddress(&vp, LF_FL_DIFF_HACC8_OVF));
+    DIFF_HACC8_OVF_PTR = static_cast<unsigned*>(vp);
+  }
+  return DIFF_HACC8_OVF_PTR;
+}
 inline bool approxExpAllowed() { return lfmath::allowLegacyApprox() && !PV_HACC_OFF; }
 inline LF_TLS unsigned* PV_OVF_PTR = nullptr;
 inline unsigned* pvOvfPtr() {
@@ -105,6 +115,8 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_OVF_PTR = static_cast<unsigned*>(vp);
   const unsigned z = 0u;
   CK(cudaMemcpyToSymbol(LF_FL_PVOVF, &z, sizeof z));
+  CK(cudaMemcpyToSymbol(LF_FL_DIFF_HACC8_OVF, &z, sizeof z));
+  DIFF_HACC8_OVF_PTR = nullptr;
 }
 inline bool pvOverflowed() {
   if (V8T_MISS) {   // (PV8T V^T-only: a flash call did not take the V^T its producer wrote instead of V - the group runs again)
@@ -1085,15 +1097,25 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
 // its own warpgroup (ldmatrix.trans of the f16 V/256 stage, x16 -> e4m3(V/16)), into a K-major 64B-swizzled [40][64] e4m3 tile
 // whose rows 32..39 hold the '|1' column (2^-4): O = sum 2^d V, l = sum 2^d, output scale 1 (= #195's). The keys inside each
 // 16 are permuted (0 1 8 9 2 3 10 11 ..) so the f16 score layout packs into the k32 A fragment with one PRMT per four.
-FL90_DEVI uint32_t foldBpv8(uint32_t c, float thOff) {   // (#1042/#1043: (64 - 8c) x 2^-24 at thOff=6.5, (80 - 8c) x 2^-24 at <=4.5; code <= 124)
+template <bool PV8_E5 = false>
+FL90_DEVI uint32_t foldBpv8(uint32_t c, float thOff) {   // (#1103d PV8_E5: e5m2 A=32 (32 - 4c) x 2^-24 at thOff=12.5; e4m3: (64/80 - 8c) x 2^-24)
   uint32_t b;
-  const uint32_t add = (thOff > 4.5f) ? 0x00400040u : 0x00500050u;
-  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(add));
+  if constexpr (PV8_E5) {
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80048004u), "r"(0x00200020u));
+  } else {
+    const uint32_t add = (thOff > 4.5f) ? 0x00400040u : 0x00500050u;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(add));
+  }
   return b;
 }
+template <bool PV8_E5 = false>
 FL90_DEVI uint32_t pv8Code(uint32_t s, uint32_t b) {
   uint32_t r;
-  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00080008u), "r"(b));
+  if constexpr (PV8_E5) {
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00040004u), "r"(b));
+  } else {
+    asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00080008u), "r"(b));
+  }
   return r;
 }
 FL90_DEVI uint32_t prmt6420(uint32_t a, uint32_t b) {
@@ -1101,12 +1123,19 @@ FL90_DEVI uint32_t prmt6420(uint32_t a, uint32_t b) {
   asm("prmt.b32 %0, %1, %2, 0x6240;" : "=r"(r) : "r"(a), "r"(b));   // (#411: keys 2t, 2t + 8, 2t + 1, 2t + 9 - the V^T packers' order; the name kept)
   return r;
 }
+template <bool PV8_E5 = false>
 FL90_DEVI void mmaOLH8(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uint64_t b) {
-  asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
-               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(l[0]), "+r"(l[1])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+  if constexpr (PV8_E5) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e5m2.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(l[0]), "+r"(l[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+  } else {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 1, 1, 1;\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(l[0]), "+r"(l[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+  }
 }
-template <bool IS_FIRST, int N>
+template <bool IS_FIRST, int N, bool PV8_E5 = false>
 FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc<true>& acc, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad, uint32_t v8,
                           uint64_t v8Hi = ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62), float thOff = 4.5f) {
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -1135,13 +1164,13 @@ FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc<true>& acc, __half2& threshol
       acc.scaleH(__low2half2(sch), __high2half2(sch));
     }
     threshold = __hadd2(cNew, kOff);
-    bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
+    bFold = foldBpv8<PV8_E5>(asU32(__hmax2(cNew, kLow)), thOff);
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
   const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
   acc.fence();
 #pragma unroll
-  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+  for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<PV8_E5>(S[i], (i & 1) ? b1 : b0);
   {   // (ChatGPT: pack BEFORE the wgmma fence, into S itself, so the A words live where the f16 path's do until the wait)
     uint32_t w[8];
     w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
@@ -1153,8 +1182,8 @@ FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc<true>& acc, __half2& threshol
   }
   fenceR(S);
   wgFence();
-  mmaOLH8(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8Hi);
-  if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8Hi);
+  mmaOLH8<PV8_E5>(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8Hi);
+  if constexpr (N >= 48) mmaOLH8<PV8_E5>(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8Hi);
   wgCommit();
 }
 // H100A 87f3d05 / neon 777ba7d: one warp computes 16 rows of P [V | 1] for the 1..16-live-query tail tile, keeping mmaOL FP32 order.
@@ -6771,7 +6800,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
 }
 // 8-bit (E4M3 Q/K, FP16 V/Bias) R=4 rows x TQ=2 query tiles (5.0 KiB/unit vs 8.0 KiB/unit streamRows8: -37.5% TMA bytes,
 // NST=4, QSLOTS=2, 198,752 B SMEM, zero Q scaling, single m64n{64,48,32,16}k32 SS-WGMMA per query tile, 0 R2UR, REG:96 STACK:0).
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool PV_HACC = false, bool PV8 = false, bool V8T = false>
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool PV_HACC = false, bool PV8 = false, bool V8T = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 4, QSLOTS = 2;
@@ -7166,7 +7195,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (PV8) {
-        softmaxPV8<IS_FIRST, N>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi, p.pv8Th);
+        softmaxPV8<IS_FIRST, N, PV8_E5>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi, p.pv8Th);
         return;
       }
       if constexpr (EXP_FMA == 24 && PV_HACC) {
@@ -7291,20 +7320,35 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
     trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   auto goPv8 = [&](auto rhTag) {   // (PV8: 199680 + 8 x 2560 B)
+    const bool useE5 = p.pv8Th > 6.5f;
     if (p.pv8t) {   // (V8T: 4 x 34816 + 2048 + 2 x 16384 + 12 x 8 = 174176 B)
       constexpr size_t SMEM8T = 174176;
       ++V8T_LAUNCHES;
-      auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true, true>;
-      static LF_TLS bool ready = false;
-      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
-      trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8T, p);
+      if (useE5) {
+        auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true, true, true>;
+        static LF_TLS bool readyE5 = false;
+        if (!readyE5) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); readyE5 = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8T, p);
+      } else {
+        auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true, true, false>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8T, p);
+      }
       return;
     }
     constexpr size_t SMEM8 = 199680 + 8 * 2560;
-    auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true>;
-    static LF_TLS bool ready = false;
-    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
-    trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8, p);
+    if (useE5) {
+      auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true, false, true>;
+      static LF_TLS bool readyE5 = false;
+      if (!readyE5) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); readyE5 = true; }
+      trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8, p);
+    } else {
+      auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true, false, false>;
+      static LF_TLS bool ready = false;
+      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
+      trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8, p);
+    }
   };
   auto goEf = [&](auto rhTag, auto soloTag) {
     if constexpr (!decltype(soloTag)::value) {
@@ -7688,7 +7732,7 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
 #endif
 // (claude, ChatGPT #154) 8-bit 4 rows x 4 query tiles: streamRows8_4x3K with a fourth tile, NST=3 (56 KiB stages)
 template <bool V> struct HintTag { static constexpr bool value = V; };
-template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1>
+template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1, bool PV8_E5 = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
   constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
@@ -8377,7 +8421,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
+        bFold = foldBpv8<PV8_E5>(asU32(__hmax2(cNew, kLow)), thOff);
       }
       loadBiasOnly(tqNext, t, s, Snext, widthTag, lastTag);
       __syncwarp();
@@ -8387,7 +8431,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t v8 = V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF);
       acc.fence();
 #pragma unroll
-      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<PV8_E5>(S[i], (i & 1) ? b1 : b0);
       {
         uint32_t w[8];
         w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
@@ -8398,8 +8442,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int i = 0; i < 8; ++i) S[i] = w[i];
       }
       fenceR(S); wgFence();
-      mmaOLH8(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
-      if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
+      mmaOLH8<PV8_E5>(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
+      if constexpr (N >= 48) mmaOLH8<PV8_E5>(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
       if constexpr (V8T) {
         // (#370 ChatGPT / claude: fuse next QK into PV WGMMA group across all V8T LAST widths; 0 C7512, ARRIVE 56->41)
         const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)s * (STG >> 4));
@@ -8444,7 +8488,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
+        bFold = foldBpv8<PV8_E5>(asU32(__hmax2(cNew, kLow)), thOff);
       }
       barWait(full + sNext, phNext);                 // (claude PREB_NEXT: the next STEP's first bias tile, early, as PreB does within a step)
       loadBiasOnly(0, tNext, sNext, Snext, nextWidthTag, nextLastTag);
@@ -8455,7 +8499,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t v8 = V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF);
       acc.fence();
 #pragma unroll
-      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<PV8_E5>(S[i], (i & 1) ? b1 : b0);
       {
         uint32_t w[8];
         w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
@@ -8466,8 +8510,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int i = 0; i < 8; ++i) S[i] = w[i];
       }
       fenceR(S); wgFence();
-      mmaOLH8(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
-      if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
+      mmaOLH8<PV8_E5>(acc.l, acc.o, S, (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi);
+      if constexpr (N >= 48) mmaOLH8<PV8_E5>(acc.l, acc.o, S + 4, (uint64_t)(((v8 + 32u) >> 4) & 0x3fffu) | v8DescHi);
       if constexpr (V8T) {
         // (#370 ChatGPT / claude: fuse next QK into PV WGMMA group across all V8T LAST widths; 0 C7512, ARRIVE 56->41)
         const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)sNext * (STG >> 4));
@@ -8550,7 +8594,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldBpv8(asU32(__hmax2(cNew, kLow)), thOff);
+        bFold = foldBpv8<PV8_E5>(asU32(__hmax2(cNew, kLow)), thOff);
       }
       if constexpr (NEXT_STAGE) {   // (the next stage's held blocks; the old ones died with row 3's seed)
         barWait(full + sQK, phNext);
@@ -8564,7 +8608,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t v8 = v8BS(s, r);
       acc.fence();
 #pragma unroll
-      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code(S[i], (i & 1) ? b1 : b0);
+      for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<PV8_E5>(S[i], (i & 1) ? b1 : b0);
       {
         uint32_t w[8];
         w[0] = prmt6420(S[0], S[2]); w[1] = prmt6420(S[1], S[3]);
@@ -8579,8 +8623,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       fenceR(S); fenceR(Snext); wgFence();
       {
         const uint64_t v8d = (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi;
-        mmaOLH8(acc.l, acc.o, S, v8d);
-        if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, v8d + 2ull);
+        mmaOLH8<PV8_E5>(acc.l, acc.o, S, v8d);
+        if constexpr (N >= 48) mmaOLH8<PV8_E5>(acc.l, acc.o, S + 4, v8d + 2ull);
       }
       {
         const uint64_t kd = kdBS(sQK, rQK);
@@ -8597,7 +8641,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (PV8) {
-        softmaxPV8<IS_FIRST, N>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi, p.pv8Th);
+        softmaxPV8<IS_FIRST, N, PV8_E5>(S, acc, threshold, bFold, ovfBad, V8T ? (v0Stage + (uint32_t)s * STG) : (v8Base + (u & 1u) * (uint32_t)V8_BUF), v8DescHi, p.pv8Th);
         return;
       }
       if constexpr (EF == 24) {
@@ -8743,7 +8787,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } else {
           if (lane == 0) barArrive(qEmpty + qs);
           uint32_t ovf3 = 0u;
-          softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovf3, v8BS(curS, 3), v8DescHi, p.pv8Th);
+          softmaxPV8<decltype(firstTag)::value, decltype(curW)::value, PV8_E5>(next, a3, thresh3, bFold3, ovf3, v8BS(curS, 3), v8DescHi, p.pv8Th);
           ovfAll |= ovf3 >> 3;
           wgWait0(); fenceR(next); a3.fence();
           if (lane == 0) barArrive(empty + curS);
@@ -8871,19 +8915,26 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     if (useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
       if (!approxExpAllowed()) goSplit(std::integral_constant<int, 0>{});
       else if (mode == 3 && lfmath::allowApprox() && pv8Env() && ps.use195 && ps.outSc == 1.f) {   // (PV8, the split arm)
-        if (ps.pv8t && ps.biasT) {
-          ++V8T_LAUNCHES;
-          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 1>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 2>, SMEM8T, std::integral_constant<int, 0>{});
-        } else if (ps.pv8t) {
-          ++V8T_LAUNCHES;
-          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 1>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 2>, SMEM8T, std::integral_constant<int, 4>{});
-        } else {
-        constexpr size_t SMEM8 = 207872 + 8 * 2560;
-        auto kernel = streamRows8_4x4K<LAST, true, 24, true, true>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
-        trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
-        }
+        const bool useE5 = ps.pv8Th > 6.5f;
+        auto launchSplitE5 = [&](auto e5Tag) {
+          constexpr bool E5 = decltype(e5Tag)::value;
+          constexpr int tOff = E5 ? 100 : 0;
+          if (ps.pv8t && ps.biasT) {
+            ++V8T_LAUNCHES;
+            launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1, E5>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 1, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 0>{});
+          } else if (ps.pv8t) {
+            ++V8T_LAUNCHES;
+            launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1, E5>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 1, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 4>{});
+          } else {
+            constexpr size_t SMEM8 = 207872 + 8 * 2560;
+            auto kernel = streamRows8_4x4K<LAST, true, 24, true, true, false, false, 1, E5>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
+            trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
+          }
+        };
+        if (useE5) launchSplitE5(std::true_type{});
+        else       launchSplitE5(std::false_type{});
       }
       else                     goSplit(std::integral_constant<int, 24>{});
       return;
@@ -8901,11 +8952,16 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       constexpr size_t SMEM_P8 = 3 * 53248 + 2048 + 32768 + 8 * 8;   // (194,624)
       ps.items = ps.heads * ((ps.rows + 7) / 8) * (2 * (qt1 / 4) + 1);
       ++V8T_LAUNCHES;
-      auto launchP8 = [&](auto rhTag, auto btTag) {
-        launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 2>, SMEM_P8, std::integral_constant<int, 8 + (decltype(rhTag)::value ? 1 : 0) + (decltype(btTag)::value ? 2 : 0)>{});
+      auto launchP8 = [&](auto rhTag, auto btTag, auto e5Tag) {
+        constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value, E5 = decltype(e5Tag)::value;
+        launchQS(streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 2, E5>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 2, E5>, SMEM_P8, std::integral_constant<int, (E5 ? 100 : 0) + 8 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{});
       };
-      if (useRh) { if (ps.biasT) launchP8(std::true_type{}, std::true_type{}); else launchP8(std::true_type{}, std::false_type{}); }
-      else       { if (ps.biasT) launchP8(std::false_type{}, std::true_type{}); else launchP8(std::false_type{}, std::false_type{}); }
+      auto goP8 = [&](auto e5Tag) {
+        if (useRh) { if (ps.biasT) launchP8(std::true_type{}, std::true_type{}, e5Tag); else launchP8(std::true_type{}, std::false_type{}, e5Tag); }
+        else       { if (ps.biasT) launchP8(std::false_type{}, std::true_type{}, e5Tag); else launchP8(std::false_type{}, std::false_type{}, e5Tag); }
+      };
+      if (ps.pv8Th > 6.5f) goP8(std::true_type{});
+      else                 goP8(std::false_type{});
       return;
     }
   }
@@ -8923,12 +8979,16 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       if (deal800) { ps.tailP = 14; ps.tailHA = 76; ps.tailHB = 28; }
       else { ps.tailP = (ps.items + std::min(ps.items, sms) - 1) / std::min(ps.items, sms); ps.tailHA = ps.tailHB = 0; }
       ++V8T_LAUNCHES;
-      auto launchT = [&](auto rhTag, auto btTag) {
-        constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;
-        launchQS(streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 2>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 2>, SMEM_P8, std::integral_constant<int, 20 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{});
+      auto launchT = [&](auto rhTag, auto btTag, auto e5Tag) {
+        constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value, E5 = decltype(e5Tag)::value;
+        launchQS(streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 2, E5>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 2, E5>, SMEM_P8, std::integral_constant<int, (E5 ? 100 : 0) + 20 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{});
       };
-      if (useRh) { if (ps.biasT) launchT(std::true_type{}, std::true_type{}); else launchT(std::true_type{}, std::false_type{}); }
-      else       { if (ps.biasT) launchT(std::false_type{}, std::true_type{}); else launchT(std::false_type{}, std::false_type{}); }
+      auto goT = [&](auto e5Tag) {
+        if (useRh) { if (ps.biasT) launchT(std::true_type{}, std::true_type{}, e5Tag); else launchT(std::true_type{}, std::false_type{}, e5Tag); }
+        else       { if (ps.biasT) launchT(std::false_type{}, std::true_type{}, e5Tag); else launchT(std::false_type{}, std::false_type{}, e5Tag); }
+      };
+      if (ps.pv8Th > 6.5f) goT(std::true_type{});
+      else                 goT(std::false_type{});
       return;
     }
   }
@@ -8941,21 +9001,27 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goPv8 = [&](auto rhTag) {   // (PV8: #195's output scale 1 and V/256 producer; 207872 + 8 x 2560 B)
-    if (ps.pv8t && ps.biasT) {
-      ++V8T_LAUNCHES;
-      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, true, 2>, SMEM8T, std::integral_constant<int, 12 + (decltype(rhTag)::value ? 1 : 0)>{});
-      return;
-    }
-    if (ps.pv8t) {
-      ++V8T_LAUNCHES;
-      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, false, 2>, SMEM8T, std::integral_constant<int, 16 + (decltype(rhTag)::value ? 1 : 0)>{});
-      return;
-    }
-    constexpr size_t SMEM8 = 207872 + 8 * 2560;
-    auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true>;
-    static LF_TLS bool ready = false;
-    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
-    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
+    auto goPv8E5 = [&](auto e5Tag) {
+      constexpr bool RHV = decltype(rhTag)::value, E5 = decltype(e5Tag)::value;
+      constexpr int tOff = E5 ? 100 : 0;
+      if (ps.pv8t && ps.biasT) {
+        ++V8T_LAUNCHES;
+        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 1, E5>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 2, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 1, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 12 + (RHV ? 1 : 0)>{});
+        return;
+      }
+      if (ps.pv8t) {
+        ++V8T_LAUNCHES;
+        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 1, E5>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 2, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 1, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 16 + (RHV ? 1 : 0)>{});
+        return;
+      }
+      constexpr size_t SMEM8 = 207872 + 8 * 2560;
+      auto kernel = streamRows8_4x4K<LAST, RHV, 24, false, true, false, false, 1, E5>;
+      static LF_TLS bool ready = false;
+      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
+      trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
+    };
+    if (ps.pv8Th > 6.5f) goPv8E5(std::true_type{});
+    else                 goPv8E5(std::false_type{});
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -10324,7 +10390,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.outSc = pl8.outScale();
               p.use195 = pl8.use195;
               static const bool pv8Th65 = !(getenv("AF3_PV8_65") && !atoi(getenv("AF3_PV8_65")));
-              p.pv8Th = CONF_LAST_BLOCK ? 2.5f : (p.n > 1400 ? 3.5f : ((lfmath::allowApprox2() && pv8Th65) ? 6.5f : 4.5f));   // (#1042/#1043 a2-only; CONF_LAST_BLOCK / >1400 keep 80)
+              static const int pv8E5Env = getenv("AF3_PV8_E5") ? atoi(getenv("AF3_PV8_E5")) : 1;   // (#1103d: 1=unified e5m2 A32/12.5 in 8a2; 2=excl CONF_LAST_BLOCK; 0=e4m3 off)
+              const bool pv8E5On = lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && (pv8E5Env == 1 || (pv8E5Env == 2 && !CONF_LAST_BLOCK));
+              // values above 6.5 select the e5m2 instance (PV8_E5=true), whose code range allows up to 14.5 at A 32
+              p.pv8Th = pv8E5On ? 12.5f : (CONF_LAST_BLOCK ? 2.5f : (p.n > 1400 ? 3.5f : ((lfmath::allowApprox2() && pv8Th65) ? 6.5f : 4.5f)));
               p.use246 = pl8.use246;
               p.kvf = kvFirst(true, pl8.mode == 3);
               vsg.ok = true;
