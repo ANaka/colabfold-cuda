@@ -429,6 +429,12 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `flashGrid2R64K` at four heads up to 640 tokens | after CUBE's #350 | A100 | trunk +0.3% at 1,000 with it, -0.5 to -1.0% at 400 |
 | #359, #363, #364, #365, #374 to #377 | CZ | training code, gates, tools | losses keep their precision at large logits and exact matches; gates refuse incomplete or non-finite results |
 | cpp #247, #248 | CZ; CUBE | host | BinaryCIF checks (20 public files the same); large featuriser arrays written once: 134 jobs, each by 14 models, the same bytes |
+| #382 (`LF_DIFF_ATTN80`), #383 (`LF_DIFFGLU80_SM80`), #384 | CUBE | A100, the denoiser | the token attention's D = 48 on a kernel of its own, the SwiGLU up-projection fused on four warps (same bytes), the atom attention's five samples in one kernel. All three, denoiser at 400 / 1,000: OpenBind-0 -9.5 / -9.7%, Protenix-2 -9.1 / -10.0% |
+| #381 (`LF_DIFF_I8_SM80`, off) | CUBE, KITE | A100, `--fp8` | the denoiser's transition in INT8: denoiser -24.6 / -18.7% (OpenBind-0) and -25.1 / -18.7% (Protenix-2) at 400 / 1,000. Off until FoldBench has scored it |
+| #388 (`LF_MXFP8_WIDE_SM12`, off) | R, KITE | RTX 50, PRO 6000 | the wide models' pair transition on MXFP8: R's RTX 5090 at 1,000: IntelliFold-2 -10.9%, Mol-1 -9.6%, OpenDDE -5.0% of the fold. It changes default runs' arithmetic: off until FoldBench has scored it |
+| #379, #385, #387, #391 | CZ | training | crops and PAE targets leave out atoms without finite positions; Boltz-2's ligand symmetries stay one-to-one after a crop (a departure from Boltz-2, which can send two atoms to one) |
+| #386, #392, cpp #249, #250 | CZ | weights tools, featuriser | checks that hold under `python -O` and before a weights file is replaced; zstd without zero-fills, chain pTM in one pass (same bytes) |
+| main's #83, #93 | KITE | all | an input's chain names held open with its template, as on main |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
