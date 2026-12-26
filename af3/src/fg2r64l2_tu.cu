@@ -255,7 +255,7 @@ fg2r64A16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
                              __hmax2(asH2(sh[mt][2][1]), asH2(sh[mt][3][1])));
         uint32_t a = asU32(x0), b2 = asU32(x1);
         uint32_t bm = asU32(__hmax2(asH2(__byte_perm(a, b2, 0x5410u)), asH2(__byte_perm(a, b2, 0x7632u))));
-        const bool need = (tile == 0) || (asU32(__hgt2(asH2(bm), __hadd2(mxh[mt], asH2(SPEC_RISE_H2)))) != 0u);
+        const bool need = (tile == 0) || (asU32(__hgt2(__hsub2(asH2(bm), mxh[mt]), asH2(SPEC_RISE_H2))) != 0u);
         if (__any_sync(0xFFFFFFFFu, need)) {
           bm = asU32(__hmax2(asH2(bm), asH2(__shfl_xor_sync(0xFFFFFFFFu, bm, 1))));
           bm = asU32(__hmax2(asH2(bm), asH2(__shfl_xor_sync(0xFFFFFFFFu, bm, 2))));
@@ -279,13 +279,13 @@ fg2r64A16K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
       for (int t = 0; t < 2; ++t) {
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
-          const uint32_t hp = asU32(__hadd2(mxh[mt], asH2(P_ADD_H2)));
-          const __half2 hn0 = asH2(__byte_perm(hp, hp, 0x1010u));
-          const __half2 hn1 = asH2(__byte_perm(hp, hp, 0x3232u));
-          sh[mt][2 * t][0]     = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][0]), hn0)));
-          sh[mt][2 * t][1]     = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][1]), hn1)));
-          sh[mt][2 * t + 1][0] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][0]), hn0)));
-          sh[mt][2 * t + 1][1] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hn1)));
+          const uint32_t mh = asU32(mxh[mt]);
+          const __half2 hn0 = asH2(__byte_perm(mh, mh, 0x1010u));
+          const __half2 hn1 = asH2(__byte_perm(mh, mh, 0x3232u));
+          sh[mt][2 * t][0]     = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][0]), hn0), asH2(P_ADD_H2))));
+          sh[mt][2 * t][1]     = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][1]), hn1), asH2(P_ADD_H2))));
+          sh[mt][2 * t + 1][0] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][0]), hn0), asH2(P_ADD_H2))));
+          sh[mt][2 * t + 1][1] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][1]), hn1), asH2(P_ADD_H2))));
           const uint32_t pa[4] = {sh[mt][2 * t][0], sh[mt][2 * t][1], sh[mt][2 * t + 1][0], sh[mt][2 * t + 1][1]};
           mma16816_lsum(lsum0[mt], lsum2[mt], pa, ONES_H2, ONES_H2);
         }
@@ -516,7 +516,6 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
       }
 
       constexpr float P_SUB = 2.f;                                    // P in [0, 4], under SPEC_RISE=0.5 <= 5.66
-      __half2 hn[MT][2];
       float t0_[MT], t1_[MT];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
@@ -533,13 +532,6 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) over |= t0_[mt] > mx[mt][0] + 0.5f || t1_[mt] > mx[mt][1] + 0.5f;
         full = __any_sync(~0u, over);
-        if (!full) {
-#pragma unroll
-          for (int mt = 0; mt < MT; ++mt) {
-            hn[mt][0] = __float2half2_rn(mx[mt][0] - P_SUB);
-            hn[mt][1] = __float2half2_rn(mx[mt][1] - P_SUB);
-          }
-        }
       }
       const uint32_t vOff0 = kv64ByteOff(((lane >> 3) & 1) * 8 + (lane & 7), lane >> 4);
       uint32_t v0[4], v1[4];
@@ -552,13 +544,10 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
           t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
           t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
           if (tile == 0) {
-            const float n0 = __half2float(__float2half(fmaxf(t0, -32768.f)));
-            const float n1 = __half2float(__float2half(fmaxf(t1, -32768.f)));
-            mx[mt][0] = n0; mx[mt][1] = n1;
-            hn[mt][0] = __float2half2_rn(n0 - P_SUB); hn[mt][1] = __float2half2_rn(n1 - P_SUB);
+            mx[mt][0] = fmaxf(t0, -32768.f);
+            mx[mt][1] = fmaxf(t1, -32768.f);
           } else {
-            const float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0)));
-            const float n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
+            const float n0 = fmaxf(mx[mt][0], t0), n1 = fmaxf(mx[mt][1], t1);
             const float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
             mx[mt][0] = n0; mx[mt][1] = n1;
             const __half2 h0 = __float2half2_rn(c0), h1 = __float2half2_rn(c1);
@@ -568,16 +557,23 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
               o[mt][et][1] = asU32(__hmul2(asH2(o[mt][et][1]), h1));
             }
             lsum0[mt] *= c0; lsum2[mt] *= c1;
-            hn[mt][0] = __float2half2_rn(n0 - P_SUB); hn[mt][1] = __float2half2_rn(n1 - P_SUB);
           }
         }
       }
 
+      // Split FP32 (mx - P_SUB) = hi + lo so (s - hi) - lo stays exact even when |mx| >= 2048 (FP16 ULP >= 2).
       uint32_t pa[MT][4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
+        const float m0 = mx[mt][0] - P_SUB, m1 = mx[mt][1] - P_SUB;
+        const __half h0 = __float2half_rn(fminf(fmaxf(m0, -65504.f), 65504.f));
+        const __half h1 = __float2half_rn(fminf(fmaxf(m1, -65504.f), 65504.f));
+        const __half2 hi0 = __half2half2(h0), hi1 = __half2half2(h1);
+        const __half2 lo0 = __float2half2_rn(m0 - __half2float(h0));
+        const __half2 lo1 = __float2half2_rn(m1 - __half2float(h1));
         auto e = [&](int nt, int hr) {
-          return e4m3x2(ex2h2(asU32(__hsub2(asH2(sh[mt][nt][hr]), hn[mt][hr]))));
+          const __half2 d = __hsub2(asH2(sh[mt][nt][hr]), hr ? hi1 : hi0);
+          return e4m3x2(ex2h2(asU32(__hsub2(d, hr ? lo1 : lo0))));
         };
         pa[mt][0] = e(0, 0) | (e(1, 0) << 16);
         pa[mt][1] = e(0, 1) | (e(1, 1) << 16);
