@@ -68,6 +68,10 @@ void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const 
   gStream = stream; gPdl = usePdl;
   zy8::runQkv(x8, w8, xSc, wSc, out, M, sms);
 }
+void tu_runQkv16(const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  if (hacc) zy8::runQkv16<true>(x, w, out, M, sms); else zy8::runQkv16<false>(x, w, out, M, sms);
+}
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runF16Qkv(x, wKMajor, out, M);

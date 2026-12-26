@@ -6603,6 +6603,7 @@ void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float 
 void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
 void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl);
 void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms, cudaStream_t stream, bool usePdl);
+void tu_runQkv16(const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl);
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
@@ -6647,6 +6648,10 @@ inline bool zy8Takes(int M, int K, int N, const half* out) {
 #ifndef LF_ZY8_QKV90
 #define LF_ZY8_QKV90 1
 #endif
+// zy8out90.cuh's qkv16K: the 16-bit Q, K, V and G projection while one wave of its tiles holds it (2,112 rows on 132 SMs)
+#ifndef LF_ZY16_QKV90
+#define LF_ZY16_QKV90 1
+#endif
 inline bool zy8QkvTakes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   return LF_ZY8_90 && LF_ZY8_QKV90 && sms >= 128 && fp8Denoiser() && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) &&
@@ -6655,6 +6660,14 @@ inline bool zy8QkvTakes(int M, int K, int N, const half* out) {
 inline void runZy8Qkv(const uint8_t* x8, const uint8_t* w8Perm, const float* xSc, const float* wSc, half* out, int M) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   tu_runZy8Qkv(x8, w8Perm, xSc, wSc, out, M, sms, STREAM, pdlUse());
+}
+inline bool qkv16Takes(int M, int K, int N, const half* out) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_ZY16_QKV90 && sms >= 128 && hopperKernels() && N == 3072 && K == 768 && !((uintptr_t)out & 15) && M >= 64 && ((M + 191) / 192) * 12 <= sms;
+}
+inline void runQkv16(const half* x, const half* wPerm, half* out, int M) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  tu_runQkv16(x, wPerm, out, M, (dgemm16HaccMask() & 1) != 0, sms, STREAM, pdlUse());
 }
 inline void runZy8(const uint8_t* x8, const uint8_t* w8Perm, half* out, int M, int K, float alpha) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();

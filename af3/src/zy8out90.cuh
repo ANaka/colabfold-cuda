@@ -174,11 +174,153 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
 // every tile its own SM (the caller has asked zy8QkvTakes: the largest one does). The same bytes as qkvAllE8_144WsPersistK.
 inline void runQkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms) {
   const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
-  if (m64 * 32 <= sms)       launch<1, 96, 6, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
-  else if (m64 * 16 <= sms)  launch<1, 192, 5, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
-  else if (m128 * 16 <= sms) launch<2, 192, 5, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  if (m64 * 32 <= sms)       launch<1, 96, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  else if (m64 * 16 <= sms)  launch<1, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+  else if (m128 * 16 <= sms) launch<2, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
   else if (m192 * 16 <= sms) launch<3, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
   else                       launch<4, 192, 4, 768, true>(x8, w8, out, M, 1.f, 3072, xSc, wSc);
+}
+
+// The 16-bit Q, K, V and G projection in the same shape (WARP's f16Tile192ZeroYK and f16Tile192x256_3WgZeroYK, e149e7ab): X [M][768] and
+// W [3072][768] f16, W's rows permuted inside each 32 (kMajor<true>), 64 of K a stage. HACC: f16 sums, else f32: in both the
+// products and their order are those of f16CtK and launchF16ZeroY192, so the bytes are too.
+template <int NW, int BN, int ST, bool HACC>
+__global__ void __launch_bounds__(128 * NW, 1) qkv16K(const __grid_constant__ P p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 64 * NW, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, CH = 768 / BK, PRE = NW == 1 ? 2 : 1;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int m0 = (int)blockIdx.x * BM, n0 = (int)blockIdx.y * BN;
+  constexpr int HB = BN > 128 ? BN / 2 : BN, HA = BM > 128 ? BM / 2 : BM;
+  auto loadB = [&](int s, int ch) {
+    tma_load_2d(sB + s * BB, &p.tmW, bars + s, ch * BK, n0);
+    if constexpr (HB < BN) tma_load_2d(sB + s * BB + HB * BK * 2, &p.tmW, bars + s, ch * BK, n0 + HB);
+  };
+  auto loadA = [&](int s, int ch) {
+    tma_load_2d(sA + s * AB, &p.tmX, bars + s, ch * BK, m0);
+    if constexpr (HA < BM) tma_load_2d(sA + s * AB + HA * BK * 2, &p.tmX, bars + s, ch * BK, m0 + HA);
+  };
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    if constexpr (NW > 1) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) mbar_init(bars + ST + s, 4 * NW);
+    }
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < PRE; ++s) { mbar_expect(bars + s, SB); loadB(s, s); }
+  }
+  static_assert((NW > 1 ? 2 : 1) * ST * 8 <= 96, "qkv16 spare word");
+  if (tid == 128 * NW - 1) {
+    uint32_t w, t = (uint32_t)p.M;
+    asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w) : "l"(p.warm) : "memory");
+    t ^= w;
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t) : "memory");
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < PRE; ++s) loadA(s, s);
+#pragma unroll
+    for (int s = PRE; s < ST; ++s) { mbar_expect(bars + s, SB); loadB(s, s); loadA(s, s); }
+  }
+  __syncthreads();
+
+  const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)wg * (uint32_t)(64 * BK * 2)), dB0 = desc_sw128(smem_u32(sB));
+  std::conditional_t<HACC, uint32_t[BN / 4], float[BN / 2]> acc;
+  auto mma4 = [&](auto sdTag, uint64_t dA, uint64_t dB) {
+    constexpr int SD = decltype(sdTag)::value;
+    wgmma_fence();
+    auto one = [&](auto sd, uint64_t o) {
+      constexpr int D = decltype(sd)::value;
+      if constexpr (HACC) {
+        if constexpr (BN == 96) wgmma_f16h_n96<D>(acc, dA + o, dB + o);
+        else if constexpr (BN == 192) wgmma_f16h_n192<D>(acc, dA + o, dB + o);
+        else wgmma_f16h_n256<D>(acc, dA + o, dB + o);
+      } else {
+        if constexpr (BN == 96) wgmma_f16_n96<D>(acc, dA + o, dB + o);
+        else if constexpr (BN == 192) wgmma_f16_n192<D>(acc, dA + o, dB + o);
+        else wgmma_f16_n256<D>(acc, dA + o, dB + o);
+      }
+    };
+    one(std::integral_constant<int, SD>{}, 0ull);
+    one(std::integral_constant<int, 1>{}, 2ull);
+    one(std::integral_constant<int, 1>{}, 4ull);
+    one(std::integral_constant<int, 1>{}, 6ull);
+    wgmma_commit();
+  };
+  mbar_wait(bars, 0);
+  mma4(std::integral_constant<int, 0>{}, dA0, dB0);
+  auto step = [&](int ch) {
+    const int cur = ch % ST, old = ch - 1, nxt = old + ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    mma4(std::integral_constant<int, 1>{}, dA0 + (uint64_t)(cur * (AB >> 4)), dB0 + (uint64_t)(cur * (BB >> 4)));
+    if (nxt < CH) {
+      const int rs = old % ST;
+      wgmma_wait<1>();
+      if constexpr (NW > 1) { if (lane == 0) mbar_arrive_cta(bars + ST + rs); }
+      if (tid == 0) {
+        if constexpr (NW > 1) mbar_wait(bars + ST + rs, (uint32_t)(old / ST) & 1u);
+        mbar_expect(bars + rs, SB);
+        loadB(rs, nxt);
+        loadA(rs, nxt);
+      }
+    }
+  };
+#pragma unroll 4
+  for (int ch = 1; ch < CH; ++ch) step(ch);
+  wgmma_wait<0>();
+
+  const int g = lane >> 2, tig = lane & 3, r0 = m0 + wg * 64 + wiw * 16 + g;
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int row = r0 + 8 * side;
+    if (row < p.M) {
+      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+#pragma unroll
+      for (int gg = 0; gg < BN / 32; ++gg) {
+        uint4 v;
+        if constexpr (HACC) {
+          const uint32_t* a = acc + gg * 8 + side;
+          v = make_uint4(a[0], a[2], a[4], a[6]);
+        } else {
+          const float* a = acc + gg * 16 + 2 * side;
+          v = make_uint4(pack_h2(a[0], a[1]), pack_h2(a[4], a[5]), pack_h2(a[8], a[9]), pack_h2(a[12], a[13]));
+        }
+        *reinterpret_cast<uint4*>(dst + gg * 32) = v;
+      }
+    }
+  }
+#endif
+}
+
+template <int NW, int BN, int ST, bool HACC>
+inline void launchQkv16(const half* x, const half* w, half* out, int M) {
+  constexpr int BM = 64 * NW, smem = ST * (BM + BN) * 128 + 128, K = 768, N = 3072;
+  static_assert(smem <= 232448, "qkv16 smem");
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(qkv16K<NW, BN, ST, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  P p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, BM > 128 ? BM / 2 : BM);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, N, (size_t)K * 2, 64, BN > 128 ? BN / 2 : BN);
+  p.out = out; p.warm = reinterpret_cast<const uint8_t*>(w); p.M = M; p.N = N;
+  pdlLaunch(qkv16K<NW, BN, ST, HACC>, dim3((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN)), dim3(128 * NW), smem, p);
+}
+// (the caller has asked qkv16Takes: the largest tile gives every tile its own SM)
+template <bool HACC>
+inline void runQkv16(const half* x, const half* w, half* out, int M, int sms) {
+  const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
+  if (m64 * 32 <= sms)       launchQkv16<1, 96, 6, HACC>(x, w, out, M);
+  else if (m64 * 16 <= sms)  launchQkv16<1, 192, 5, HACC>(x, w, out, M);
+  else if (m128 * 16 <= sms) launchQkv16<2, 192, 4, HACC>(x, w, out, M);
+  else if (m192 * 16 <= sms) launchQkv16<3, 192, 4, HACC>(x, w, out, M);
+  else                       launchQkv16<3, 256, 4, HACC>(x, w, out, M);
 }
 
 // The smallest tile that still gives every tile its own SM (the caller has asked fits(): the largest one does)

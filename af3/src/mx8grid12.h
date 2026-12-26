@@ -11,7 +11,7 @@
 //                            C=128, --no-fp8*, --f32, and non-sm_120a/121a cards 100% untouched.
 #pragma once
 #ifndef LF_MXFP8_GRID_SM12
-#define LF_MXFP8_GRID_SM12 1
+#define LF_MXFP8_GRID_SM12 0      // (off until FoldBench has scored the wide models with it)
 #endif
 #ifndef LF_MXFP8_GRID_MIN_C
 #define LF_MXFP8_GRID_MIN_C 256

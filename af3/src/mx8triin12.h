@@ -8,7 +8,7 @@
 //                             leaves C=128, --no-fp8*, --f32, and non-sm_120a/121a cards 100% untouched.
 #pragma once
 #ifndef LF_MXFP8_TRIIN_SM12
-#define LF_MXFP8_TRIIN_SM12 0      // (off until FoldBench has scored the wide models with it)
+#define LF_MXFP8_TRIIN_SM12 1      // (FoldBench, RTX PRO 6000, five wide models, seeds 42 and 43: share acceptable +0.29 [-0.78, +1.30] points)
 #endif
 #if LF_MXFP8_TRIIN_SM12
 #include <cuda.h>
