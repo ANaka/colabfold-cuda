@@ -2115,8 +2115,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
               {"fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf"})) {
     half* qkvg = scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
-    // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
-    uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    // (sm_12x: V written straight into flash8's transposed form from L >= 512; below 512, fp8VtK is L2-resident and -2.8% to -8.2% faster, same bytes)
+    uint8_t* vt8 = f8 && ccMajor() == 12 && L >= 512 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
     // (a Hopper card: the gate made by the output kernel from the pair, q, k and v alone projected and the attention af3's own four-query
     // kernels - flash90.cuh's GATE_OUT, as pairtrack.cuh asks for it)
     static const bool gateOutOn = hopperKernels();
