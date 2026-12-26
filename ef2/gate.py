@@ -343,7 +343,11 @@ def main():
                 f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}{ms}  "
             print(f"{name:24s} {body}{verdict}", flush=True)
     if not only or "oracles" in only:
-        for name, data in ([] if METAL else oracle_cases()):   # (the oracle arms are this card's)
+        cases = [] if METAL else oracle_cases()
+        if only and not cases:
+            print("No oracle comparisons ran for the requested --only selection.")
+            failed += 1
+        for name, data in cases:
             for arm, fast in (("f32", False), ("fast", True)):
                 got, error = run_oracle(data, fast)
                 if error:

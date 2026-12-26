@@ -89,8 +89,13 @@ def fold(args, gpus, flags, out):
 def rmsd(a, b, chain_ids):
     r = subprocess.run([sys.executable, str(ROOT / "af3/score.py"), str(a), str(b), chain_ids], capture_output=True, text=True)
     if r.returncode != 0: return None
-    m = re.search(r"CA RMSD ([\d.]+)", r.stdout)
-    return float(m[1]) if m else None
+    m = re.search(r"CA RMSD (\S+)", r.stdout)
+    if not m: return None
+    try:
+        value = float(m[1])
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def main():
@@ -177,7 +182,9 @@ def main():
                      f"{r.get('total_ms')} | {r.get('wall_s')} | {x} | {pk} | {r['ok']} |")
     (out / "multigpu-report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
-    failed = (any(not c["one"]["ok"] or not c["many"]["ok"] for c in report["correctness"])
+    comparisons = ("one_vs_crystal", "many_vs_crystal", "many_vs_one")
+    failed = (any(not c["one"]["ok"] or not c["many"]["ok"] or any(c.get(k) is None for k in comparisons)
+                  for c in report["correctness"])
               or any(not r["ok"] for r in report["scaling"]))
     if failed:
         sys.exit(1)
