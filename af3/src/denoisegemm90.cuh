@@ -417,6 +417,21 @@ __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, 
   }
 }
 
+// (claude #1070) one column slice of a tile: 32 * NG columns stored and checked like dgStoreAndCheck
+template <int NG>
+__device__ __forceinline__ void dgStoreSlice(half* dst, const uint32_t* acc, int o, int row, int liveM) {
+  __half2 m{};
+#pragma unroll
+  for (int gg = 0; gg < NG; ++gg) {
+    const int b = gg * 8;
+    const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
+    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+    m = gg == 0 ? dgLeafMaxAbs(w0, w1) : dgStepMaxAbs(m, w0, w1);
+    m = dgStepMaxAbs(m, w2, w3);
+  }
+  if (row < liveM) dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&m)));
+}
+
 __device__ __forceinline__ uint32_t dgFuseSigmU32(uint32_t raw, __half2 h05, __half2 h05_64) {
   __half2 hx = __hmul2(*reinterpret_cast<const __half2*>(&raw), h05);
   uint32_t t;
@@ -765,6 +780,16 @@ __device__ __forceinline__ void wgmma_f16h_n192(uint32_t (&d)[48], uint64_t da, 
   }
 }
 
+__device__ __forceinline__ void wgmma_f16h_part96(uint32_t* d, uint64_t da, uint64_t db) {   // (#1070)
+  asm volatile("wgmma.mma_async.sync.aligned.m64n96k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, %24, %25, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23])
+      : "l"(da), "l"(db));
+}
+__device__ __forceinline__ void wgmma_f16h_part128(uint32_t* d, uint64_t da, uint64_t db) {   // (#1070)
+  asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),"+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),"+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31])
+      : "l"(da), "l"(db));
+}
 template <int SD>
 __device__ __forceinline__ void wgmma_f16h_n256(uint32_t (&d)[64], uint64_t da, uint64_t db) {
   if constexpr (SD == 0) {
@@ -3575,6 +3600,7 @@ f16Tile192ZeroYK(const __grid_constant__ F16N256P p) {
 #endif
 }
 
+
 // 3-WG FP16 X @ W^T (BM=192, BN=192, BK=64, ST=4, 384 thr, 192 KiB SMEM <= 196 KiB) with PERM32 + ZeroY STG.128 + PRE_W=1 + PDL.
 // ChatGPT #46: drops QKVG waves 3->2 at L=600 (256 vs 288 tiles) and 5->4 at L=1200 (512 vs 564 tiles).
 template <int ST, int KFIX = 0, bool HACC = false, bool FUSE_RES = false>
@@ -3881,6 +3907,145 @@ f16Tile192x256_3WgZeroYK(const __grid_constant__ F16N256P p) {
 #endif
 }
 
+template <int ST, int KFIX>
+__global__ void __launch_bounds__(384, 1)
+f16Tile192x256_3WgZeroYFinK(const __grid_constant__ F16N256P p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BN = 256, BK = 64, AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int m0 = (int)(p.nFast ? blockIdx.y : blockIdx.x) * BM, n0 = (int)(p.nFast ? blockIdx.x : blockIdx.y) * BN;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    fence_barrier_init();
+    if (nch > 0) {
+      mbar_expect(bars + 0, SB);
+      tma_load_2d(sB,                &p.tmW, bars + 0, 0, n0);
+      tma_load_2d(sB + 128 * BK * 2, &p.tmW, bars + 0, 0, n0 + 128);
+    }
+  }
+  __syncthreads();
+  static_assert(ST * 8 <= 96, "#643 spare word");
+  if (tid == 384 - 1) {
+    uint32_t t643 = (uint32_t)p.M;
+    if (p.warm != nullptr) {
+      uint32_t w643;
+      asm volatile("ld.global.u8 %0, [%1];\n" : "=r"(w643) : "l"(p.warm) : "memory");
+      t643 ^= w643;
+    }
+    asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
+  }
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+    if (nch > 0) {
+      tma_load_2d(sA,               &p.tmX, bars + 0, 0, m0);
+      tma_load_2d(sA + 96 * BK * 2, &p.tmX, bars + 0, 0, m0 + 96);
+    }
+  }
+  if (tid == 32) {
+#pragma unroll
+    for (int s = 1; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sB + s * BB,                &p.tmW, bars + s, s * BK, n0);
+        tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, bars + s, s * BK, n0 + 128);
+        tma_load_2d(sA + s * AB,                &p.tmX, bars + s, s * BK, m0);
+        tma_load_2d(sA + s * AB + 96 * BK * 2,  &p.tmX, bars + s, s * BK, m0 + 96);
+      }
+    }
+  }
+
+  const uint64_t dA0 = desc_sw128(smem_u32(sA) + (uint32_t)__shfl_sync(~0u, wg, 0) * (uint32_t)(64 * BK * 2));
+  const uint64_t dB0 = desc_sw128(smem_u32(sB));
+  uint32_t acc[64];
+  auto mma4 = [&](auto sdTag, uint64_t dA, uint64_t dB) {
+    constexpr int SD = decltype(sdTag)::value;
+    wgmma_fence();
+      wgmma_f16h_n256<SD>(acc, dA,        dB);
+      wgmma_f16h_n256<1> (acc, dA + 2ull, dB + 2ull);
+      wgmma_f16h_n256<1> (acc, dA + 4ull, dB + 4ull);
+      wgmma_f16h_n256<1> (acc, dA + 6ull, dB + 6ull);
+    wgmma_commit();
+  };
+  mbar_wait(bars + 0, 0);
+  mma4(std::integral_constant<int, 0>{}, dA0, dB0);
+  auto stepCh = [&](int ch) {
+    const int cur = ch % ST, oldCh = ch - 1, nxtCh = oldCh + ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    mma4(std::integral_constant<int, 1>{},
+         dA0 + (uint64_t)(cur * (AB >> 4)),
+         dB0 + (uint64_t)(cur * (BB >> 4)));
+    if (nxtCh < nch) {
+      wgmma_wait<1>();
+      __syncthreads();
+      if (tid == 0) {
+        const int rs = oldCh % ST;
+        mbar_expect(bars + rs, SB);
+        tma_load_2d(sB + rs * BB,                &p.tmW, bars + rs, nxtCh * BK, n0);
+        tma_load_2d(sB + rs * BB + 128 * BK * 2, &p.tmW, bars + rs, nxtCh * BK, n0 + 128);
+        tma_load_2d(sA + rs * AB,                &p.tmX, bars + rs, nxtCh * BK, m0);
+        tma_load_2d(sA + rs * AB + 96 * BK * 2,  &p.tmX, bars + rs, nxtCh * BK, m0 + 96);
+      }
+    }
+  };
+  // (claude #1070, ChatGPT's form: the last three panels need no refill, so their products run in two column slices, N1 then N2, and the
+  //  N1 columns are stored while the N2 products run. Same products in the same order for every column: byte-identical.)
+  static_assert(ST == 4 && (KFIX >> 6) == 12, "last three panels resident");
+  constexpr int N1 = 128, N2 = 128;
+#pragma unroll 4
+  for (int ch = 1; ch < 9; ++ch) stepCh(ch);
+  wgmma_wait<0>();
+  uint32_t s1[N1 / 4], s2[N2 / 4];
+#pragma unroll
+  for (int i = 0; i < N1 / 4; ++i) asm volatile("mov.b32 %0, %1;\n" : "=r"(s1[i]) : "r"(acc[i]));
+#pragma unroll
+  for (int i = 0; i < N2 / 4; ++i) asm volatile("mov.b32 %0, %1;\n" : "=r"(s2[i]) : "r"(acc[N1 / 4 + i]));
+  auto slice = [&](int s, auto second) {
+    const uint64_t dA = dA0 + (uint64_t)(s * (AB >> 4)), dB = dB0 + (uint64_t)(s * (BB >> 4));
+    wgmma_fence();
+#pragma unroll
+    for (int q = 0; q < 8; q += 2) {
+      if constexpr (decltype(second)::value) wgmma_f16h_part128(s2, dA + (uint64_t)q, dB + (uint64_t)(N1 * 8 + q));
+      else                                   wgmma_f16h_part128(s1, dA + (uint64_t)q, dB + (uint64_t)q);
+    }
+    wgmma_commit();
+  };
+#pragma unroll
+  for (int ch = 9; ch < 12; ++ch) { mbar_wait(bars + (ch & 3), (ch >> 2) & 1); slice(ch & 3, std::false_type{}); }
+#pragma unroll
+  for (int ch = 9; ch < 12; ++ch) slice(ch & 3, std::true_type{});
+  asm volatile("wgmma.wait_group.sync.aligned 3;\n" ::: "memory");
+
+  const int g = lane >> 2, tig = lane & 3;
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0;
+    if (row < p.M) {
+      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+      dgStoreSlice<4>(dst + 0, s1, side ? 1 : 0, row, p.liveM);
+    }
+  }
+  wgmma_wait<0>();
+#pragma unroll
+  for (int side = 0; side < 2; ++side) {
+    const int row = side ? r1 : r0;
+    if (row < p.M) {
+      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+      dgStoreSlice<4>(dst + 128, s2, side ? 1 : 0, row, p.liveM);
+    }
+  }
+#endif
+}
+
 template <int ST, int KFIX = 0>
 inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 192, BN = 256, BK = 64;
@@ -3895,6 +4060,14 @@ inline void launchF16Tile192x256_3Wg(const half* x, const half* wKMajorPerm32, h
     makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, 128);
     p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
     const bool nf = zyNFastOn() && N == 768 && M > N && ((N / BN) & 1); p.nFast = nf ? 1 : 0;
+    if constexpr (ST == 4 && KFIX == 768) {
+      static const bool fin = !(getenv("AF3_FIN_Q") && !atoi(getenv("AF3_FIN_Q")));     // (#1070: default on, =0 off)
+      static LF_TLS bool attrF = false;
+      if (fin && !nf && N == 3072) {     // (QKVG only)
+        if (!attrF) { CK(cudaFuncSetAttribute(f16Tile192x256_3WgZeroYFinK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrF = true; }
+        pdlLaunch(f16Tile192x256_3WgZeroYFinK<ST, KFIX>, dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p); return;
+      }
+    }
     pdlLaunch(f16Tile192x256_3WgZeroYK<ST, KFIX, true>, nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
     return;
   }

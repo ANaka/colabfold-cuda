@@ -972,7 +972,7 @@ template <bool P6 = false>
 FL90_DEVI uint32_t foldB192s(uint32_t x, bool p6D4 = false) {
   uint32_t b;
   if constexpr (P6) {
-    const uint32_t add = p6D4 ? 0x00e000e0u : 0x01200120u;
+    const uint32_t add = p6D4 ? 0x00c000c0u : 0x01200120u;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80108010u), "r"(add));
   } else
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(x), "r"(0x80408040u), "r"(0x04800480u));
@@ -4016,7 +4016,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EF == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && p.use195);
+            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4175,7 +4175,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && p.use195);
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4656,7 +4656,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -4719,7 +4719,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -4925,7 +4925,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5650,7 +5650,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-        const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+        const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
         const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
         __half2 cOld = kLow;
         if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -5702,7 +5702,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -5804,7 +5804,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-            const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+            const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
             const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
             __half2 cOld = kLow;
             if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6007,7 +6007,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t sBaseR = startBaseBs + (uint32_t)r * startStepR;
         if constexpr (!BS16_INTERLEAVE) {
           uint32_t ovfTmp = 0u;
-          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
+          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
           if (ovfTmp) {
             if (ovfTmp & 0x00008000u) ovfPack |= (1u << (2 * r));
             if (ovfTmp & 0x80000000u) ovfPack |= (2u << (2 * r));
@@ -6021,7 +6021,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6102,7 +6102,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6353,7 +6353,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-                const float thOff = (FZ ? true : p.use195) ? (P6 ? 12.5f : 8.5f) : 4.5f;
+                const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
                 const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
                 __half2 cOld = kLow;
                 if constexpr (!IS_FIRST) { cOld = __hsub2(thresh2, kOff); both = __hmax2_nan(both, cOld); }
