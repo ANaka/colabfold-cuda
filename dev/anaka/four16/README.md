@@ -1,6 +1,6 @@
 # Four-map and five-map QT16 comparison
 
-**Stop at the isolated screen.** The four-map version was faster than the reference in all 96 quartets at n = 1,000, but it missed the noise cutoff with prefetch enabled. This card also had higher same-build noise for the five-map version than [the first two cards](../qt16). Keep the sessions separate.
+**Stop at the isolated screen.** The four-map version was faster than the reference in all 96 quartets at n = 1,000, but it missed the noise cutoff with prefetch enabled. This card also had higher same-build noise for the five-map version than [the first two cards](../qt16). Keep the sessions separate. See also the [drift analysis across all three cards](../qt16/drift.md).
 
 | Grouped layout | Early bias prefetch | Reference / grouped | Paired saving | Twice same-build p95 | Quartets faster | Decision |
 |---|---|---:|---:|---:|---:|---|
