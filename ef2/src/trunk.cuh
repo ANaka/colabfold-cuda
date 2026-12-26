@@ -1254,6 +1254,33 @@ constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
 // a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
 // the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
 static std::function<void(float*, int)> EF2_PASS_MSA;
+// Hopper's kernels for the work around the blocks, once a pass (pass90_tu.cu): the pair-weighted averaging (msa16.cuh), and the recycle's
+// dropout, LayerNorm, projection and decay (foldingTrunk). Off: --define=LF_EF2_PWA90=0, --define=LF_EF2_REC90=0
+#ifndef LF_EF2_PWA90
+#define LF_EF2_PWA90 1
+#endif
+#ifndef LF_EF2_REC90
+#define LF_EF2_REC90 1
+#endif
+#if defined(LF_EF2_MAIN_TU)                      // (the unit is cf-ef2's: msap and bioemu2, on these headers, do not link it)
+#include "pass90.h"
+#define LF_EF2_PWA90_HERE LF_EF2_PWA90
+#define LF_EF2_REC90_HERE LF_EF2_REC90
+#else
+#define LF_EF2_PWA90_HERE 0
+#define LF_EF2_REC90_HERE 0
+#endif
+#if LF_EF2_REC90_HERE
+inline const half* recycleProjection90() {
+  static std::map<const half*, half*> packed;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  (void)hook;
+  const half* w = Fh("recycle/projection");
+  auto it = packed.find(w);
+  if (it == packed.end()) { half* p = wpool<half>(256 * 256); pass90::packProjection(w, p, STREAM); it = packed.emplace(w, p).first; }
+  return it->second;
+}
+#endif
 // the full ESMFold2's z_init as the encoder leaves it, bf16 (ef2.cu, LF_EF2_ZI16): the recycle reads it as it is, where it was widened
 // into zInitP and read back from there. Null: zInitP
 inline const __nv_bfloat16* EF2_ZI16 = nullptr;
@@ -1291,6 +1318,12 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     __nv_bfloat16* p16Buf = p16 ? scratch<__nv_bfloat16>("ef2.p16", P * C) : nullptr;
     __nv_bfloat16* lmBuf16 = zLoop ? scratch<__nv_bfloat16>(lmBuf, P * C) : p16Buf;
     float* inject = p16Lm ? nullptr : scratch<float>("trunk.inject", P * C);
+#if LF_EF2_REC90_HERE
+    // the language model's pair with the dropout's 1 / (1 - p) in it, bf16: each pass then only drops values, and reads half the bytes
+    const bool rec90 = zLoop && hopperKernels();
+    __nv_bfloat16* lmScaled = rec90 && p > 0.f && loops > 1 && roomFor(P * C * 2, {"ef2.lmdrop"}) ? scratch<__nv_bfloat16>("ef2.lmdrop", P * C) : nullptr;
+    if (lmScaled) pass90::dropoutScaled(lmZ, lmScaled, P * C, p, STREAM);
+#endif
     size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
     float* xn = scratch<float>("trunk.xn", chunk * C); float* y = scratch<float>("trunk.y", chunk * C);
     for (int loop = 0; loop < loops; ++loop) {
@@ -1299,6 +1332,10 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         size_t n = P * C;
         // (without dropout every pass gives the encoder the same input: its output, in a buffer of its own, stands from the first)
         if (loop == 0 || p > 0.f || !zLoop) {
+#if LF_EF2_REC90_HERE
+          if (lmScaled) pass90::dropout(lmScaled, lmBuf16, n, p, seed, 1000 + loop, STREAM);
+          else
+#endif
           if (p > 0.f) dropoutK<__nv_bfloat16><<<blocks(n), 256, 0, STREAM>>>(lmZ, lmBuf16, n, p, seed, 1000 + loop);
           else ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(lmZ, lmBuf16, n);
           trunkBlocks(nullptr, mask, T, C, "lmEncoder/blocks", 0, lmBlocks, true, false, lmBuf);
@@ -1318,7 +1355,17 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         addK<<<blocks(P * C), 256, 0, STREAM>>>(inject, zInitP, P * C);
         if (check) checkOracle(("pass " + std::to_string(loop) + " inject").c_str(), inject, P * C, "o/loop" + std::to_string(loop) + "/inject");
       }
-      for (size_t r0 = 0; r0 < P; r0 += chunk) {
+      size_t from = 0;
+#if LF_EF2_REC90_HERE
+      if (rec90 && loop > 0) {
+        const float *sc = F("recycle/norm/scale"), *of = F("recycle/norm/offset"), *decay = F("recycle/decay");
+        const half* W = recycleProjection90();
+        if (EF2_ZI16) pass90::recycle(lmBuf16, EF2_ZI16, sc, of, W, decay, p16Buf, P, STREAM);
+        else pass90::recycle(lmBuf16, zInitP, sc, of, W, decay, p16Buf, P, STREAM);
+        from = P;
+      }
+#endif
+      for (size_t r0 = from; r0 < P; r0 += chunk) {
         size_t r = std::min(chunk, P - r0);
         // (--fast, the language model's pair bf16: the normed rows f16 into the projection on the f16 tensor cores, where
         // they were f32 rows on TF32 - an approximation at the trunk's own activation precision)

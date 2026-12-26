@@ -185,12 +185,54 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
     opmAddClampedBf16HV<<<blocks((size_t)bi * T * (C >> 2)), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scale);
   }
 }
+#if LF_EF2_PWA90_HERE
+inline CUtensorMap pwaPlanes(half* p, size_t rows, int nPad, int box) {
+  CUtensorMap m; const cuuint64_t dims[2] = { (cuuint64_t)nPad, rows }, strides[1] = { (cuuint64_t)nPad * 2 };
+  const cuuint32_t boxes[2] = { 64, (cuuint32_t)box }, elem[2] = { 1, 1 };
+  const CUresult r = tc5a::encoder()(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, p, dims, strides, boxes, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                     CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "pass90: cuTensorMapEncodeTiled %d\n", (int)r); lfExit(1); }
+  return m;
+}
+// (w: the softmax, [8 heads][T][T] f32)
+inline void averageHopper(B16* m, const float* w, int S, int T, const std::string& Bn) {
+  struct Packed { half *v, *g, *out; };
+  static std::map<const float*, Packed> packed;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  (void)hook;
+  const float* value = F(Bn + "value");
+  auto it = packed.find(value);
+  if (it == packed.end()) {
+    Packed p{ wpool<half>(128 * 128), wpool<half>(128 * 128), wpool<half>(128 * 128) };
+    pass90::pack(value, F(Bn + "gate"), F(Bn + "output"), p.v, p.g, p.out, STREAM);
+    it = packed.emplace(value, p).first;
+  }
+  const pass90::Weights W{ F(Bn + "normScale"), F(Bn + "normOffset"), it->second.v, it->second.g, it->second.out };
+  const int nPad = (T + 63) / 64 * 64;
+  half* wh = scratch<half>("msa.hw", (size_t)8 * T * nPad);
+  pwaWeightsHK<<<blocks((size_t)8 * T * nPad), 256, 0, STREAM>>>(w, wh, T, nPad, (size_t)8 * T);
+  const int most = std::max(64, (int)(((size_t)256 << 20) / ((size_t)nPad * 256) / 8 * 8));      // 256 MB a buffer: larger chunks are no slower
+  const int chunks = (S + most - 1) / most, Sc = std::min(S, ((S + chunks - 1) / chunks + 7) / 8 * 8);
+  half *v = scratch<half>("msa.hv", (size_t)Sc * nPad * 128), *sig = scratch<half>("msa.hvg", (size_t)Sc * T * 128),
+       *out = scratch<half>("msa.hout", (size_t)Sc * T * 128);
+  const CUtensorMap tmW = pwaPlanes(wh, (size_t)8 * T, nPad, pass90::wide(T) ? 256 : 128);
+  for (int s0 = 0; s0 < S; s0 += Sc) {
+    const int sc = std::min(Sc, S - s0);
+    pass90::run(m + (size_t)s0 * T * 128, W, tmW, pwaPlanes(v, (size_t)8 * (sc / 2) * 32, nPad, 128), v, sig, out, sc, T, nPad, STREAM);
+  }
+}
+#endif
 // m += each head's softmax over the pair averaging the row's values, gated
 inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm, int C, const std::string& Bn) {
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
   const size_t rows = (size_t)S * T, P = (size_t)T * T;
-  half* lnh = scratch<half>("msa.lnh", rows * Cm);
-  layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
+#if LF_EF2_PWA90_HERE
+  const bool hopper = hopperKernels() && heads == 8 && d == 16 && Cm == 128 && (S & 1) == 0 && S >= 32 && T >= 64;
+#else
+  constexpr bool hopper = false;
+#endif
+  half* lnh = hopper ? nullptr : scratch<half>("msa.lnh", rows * Cm);
+  if (!hopper) layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
   float* flat = scratch<float>("msa.flat", P * heads);
   const size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (2 * (size_t)C));
   half* pn = scratch<half>("msa.hpln", chunk * C);
@@ -201,6 +243,9 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
   }
   float* w = scratch<float>("msa.w", (size_t)heads * P);
   pwaSoftmaxK<<<(unsigned)(heads * T), 128, 0, STREAM>>>(flat, w, T, heads);
+#if LF_EF2_PWA90_HERE
+  if (hopper) { averageHopper(m, w, S, T, Bn); return; }
+#endif
   const int Tp = (T + 7) / 8 * 8;
   half* wh = scratch<half>("msa.hw", (size_t)heads * T * Tp);
   pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
