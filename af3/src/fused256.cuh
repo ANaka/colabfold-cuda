@@ -1511,6 +1511,10 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
 
 #include "trouti8.cuh"        // (--fp8 on an Ampere card, 256 to 512 channels: the INT8 tensor cores)
 #include "triout80.cuh"       // (wide-pair Ampere sm_80..88 triOut: zero-spill register-fused I8 & F16)
+#include "mx8triout12.h"      // (wide-pair Blackwell sm_120a/121a zero-scratch 1P MXFP8 triOut)
+#if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
+#include "mx8triout12host.cuh"
+#endif
 // the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in 40aeaf6)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
@@ -1549,6 +1553,12 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
         triout80::runF16<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+#endif
+#if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
+        mx8to12::run<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
 #endif
   constexpr int R = 16 * WARPS;
 #if LF_TRIOUT_VST12 && !LF_REG_STAGES
