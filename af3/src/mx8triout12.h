@@ -12,7 +12,7 @@
 //   -DLF_MXFP8_TRIOUT_SM12=2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
 #ifndef LF_MXFP8_TRIOUT_SM12
-#define LF_MXFP8_TRIOUT_SM12 1
+#define LF_MXFP8_TRIOUT_SM12 0      // (off until FoldBench has scored the wide models with it)
 #endif
 #if LF_MXFP8_TRIOUT_SM12
 #include <cuda.h>
