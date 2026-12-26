@@ -11,6 +11,7 @@
 // The design follows biohub's esm 3.5.1 "fast" Hopper kernels (opt_core's transition and trimul_native output kernel).
 #pragma once
 #include "triin90.cuh"
+#include "trioutin16.h"
 
 namespace tri90 {
 constexpr int TI = 1024, BH = 64, NHC = TI / BH;                    // hidden width, its slices
@@ -4427,6 +4428,28 @@ inline bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
   triOutTrans90F16K<FParams, tri90::TI><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(p);
   return true;
 }
+#if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
+// Zero trailing rows [L, Lp) of all 2*CZ BF16 planes once per trunkBlocks call so padded contractions read clean zeros.
+inline void zeroPlane16(__nv_bfloat16* ab, int L, int Lp) {
+  if (Lp <= L) return;
+  const size_t rowBytes = (size_t)Lp * sizeof(__nv_bfloat16);
+  const size_t planeBytes = (size_t)Lp * rowBytes;
+  const size_t tailBytes = (size_t)(Lp - L) * rowBytes;
+  CK(cudaMemset2DAsync(reinterpret_cast<uint8_t*>(ab) + (size_t)L * rowBytes, planeBytes, 0, tailBytes, (size_t)2 * CZ, STREAM));
+}
+inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab, int L, int Lp,
+                       const std::string& OutN, const std::string& InN) {
+  if (!(PAIR16 && tri90::use(L) && smCount() >= 114)) return false;
+  const TriOutW& ow = getTriOutW(OutN, false);
+  half* wIn = getTriInW16(InN);
+  tu_triOutIn16Launch(prod, pair, ab, ow.wp, wIn,
+                      TRI90_F(OutN + "leftNormInputScale"), TRI90_F(OutN + "leftNormInputOffset"),
+                      TRI90_F(OutN + "centerNormScale"), TRI90_F(OutN + "centerNormOffset"),
+                      TRI90_F(InN + "leftNormInputScale"), TRI90_F(InN + "leftNormInputOffset"),
+                      L, Lp, smCount(), STREAM);
+  return true;
+}
+#endif
 #endif
 
 }  // namespace tri90

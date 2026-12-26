@@ -983,6 +983,48 @@ inline bool blocks8(float* pair, const float* mask, int L, int C, const std::str
   }
   return true;
 }
+// 16-bit twin of blocks8 on Hopper (--no-fp8): fuses outgoing output + incoming input (triOutIn16) and incoming output +
+// transition (triOutTrans16) on an all-ones-mask BF16 pair, keeping f32 sums (bit-exact with triangle256).
+inline bool blocks16Hopper(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
+#if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
+  if (!(PAIR16 && bf16Mma() && !fp8Tensor() && C == tri90::CZ && tri90::use(L) &&
+        tri90::smCount() >= 114 && L >= LF_EF2_OUTIN16_MINL && mask == tri90::ONES_MASK)) return false;
+  auto B = [&](int b) { return prefix + "/" + std::to_string(b) + "/"; };
+  const int Lp = tri16Ld(L, (L + 15) / 16 * 16);
+  const int Le = (L + 7) / 8 * 8;
+  const size_t plane = (size_t)Lp * Lp;
+  using B16 = __nv_bfloat16;
+  B16* a = scratch<B16>("ftri.ab90", 2 * plane * C); B16* b16 = a + plane * C;
+  B16* prod = scratch<B16>("ftri.prod", plane * C);
+  const bool flat = (Lp == L && (L & 7) == 0);
+  tri90::zeroPlane16(a, L, Lp);
+  auto contractT = [&](const B16* x, const B16* y) {
+    if (Lp != L) {
+      bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Le, Le, Le, 1.f, x, Lp, plane, y, Lp, plane, prod, Lp, plane, C);
+    } else {
+      triContractBf16(true, Lp, plane, C, 1.f, y, x, prod, true);
+    }
+  };
+  tri90::triIn(pair, nullptr, B(from) + "triangleMultiplicationOutgoing/", a, nullptr, L, Lp, false, false, 0, 16.f, Le);
+  for (int b = from; b < to; ++b) {
+    const std::string tOut = B(b) + "triangleMultiplicationOutgoing/", tIn = B(b) + "triangleMultiplicationIncoming/", tTr = B(b) + "pairTransition/";
+    if (flat) triContractBf16(true, Lp, plane, C, 1.f, a, b16, prod, true);
+    else contractT(a, b16);                                 // swapped (a, b): transposed outgoing Q[c][j][i] = P_out[c][i][j]
+    if (!tri90::triOutIn16(prod, pair, a, L, Lp, tOut, tIn)) { fprintf(stderr, "ef2: triOutIn16 refused a pair blocks16 took\n"); lfExit(1); }
+    if (flat) triContractBf16(false, Lp, plane, C, 1.f, a, b16, prod, true);
+    else contractT(a, b16);                                 // transposed incoming a, b -> P_in[c][i][j] = sum_k b_in[k][i] a_in[k][j]
+    if (!tri90::triOutTrans16(prod, pair, L, Lp, tIn, tTr)) {
+      tri90::triOutGated(prod, pair, L, Lp, tIn);
+      transition256(pair, (size_t)L * L, C, tTr);
+    }
+    if (b + 1 < to) tri90::triIn(pair, nullptr, B(b + 1) + "triangleMultiplicationOutgoing/", a, nullptr, L, Lp, false, false, 0, 16.f, Le);
+  }
+  return true;
+#else
+  (void)pair; (void)mask; (void)L; (void)C; (void)prefix; (void)from; (void)to;
+  return false;
+#endif
+}
 inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b) {
   std::string B = prefix + "/" + std::to_string(b) + "/";
   // on a card short of room, the triangles in output blocks where the whole forms would not fit with room
@@ -1022,6 +1064,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
         transition256(pair, (size_t)L * L, C, B + "pairTransition/");
       return;
     }
+    if (blocks16Hopper(pair, mask, L, C, prefix, b, b + 1)) return;
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
     if (!triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/"))
       transition256(pair, (size_t)L * L, C, B + "pairTransition/");
@@ -1222,7 +1265,10 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   if (from >= to) return;
   tri90::invalidateZeroPlane();         // (the 8-bit planes' padding is zeroed once: whatever used their scratch since wrote over it)
   auto blocks16 = [&](float* p) {
-    if (FAST && L >= fused256MinTokens() && fused256Fits() && !shortPair((size_t)L * L, C) && blocks8(p, mask, L, C, prefix, from, to)) return;
+    if (FAST && L >= fused256MinTokens() && fused256Fits() && !shortPair((size_t)L * L, C)) {
+      if (blocks8(p, mask, L, C, prefix, from, to)) return;
+      if (blocks16Hopper(p, mask, L, C, prefix, from, to)) return;
+    }
     for (int b = from; b < to; ++b) trunkBlock(p, mask, L, C, prefix, b);
   };
   if (EF2_Z16) {                 // (the pair already bf16: the blocks in place)
