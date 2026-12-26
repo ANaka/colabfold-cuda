@@ -20,7 +20,7 @@ def launch(i, name=A, ns="1,000"):
 
 
 class WarmTest(unittest.TestCase):
-    def report(self, rows, status=0):
+    def report(self, rows, status=0, truncate=False):
         script = Path(__file__).with_name("ncuwarm.sh").read_text()
         command = "sudo -n /usr/local/cuda/bin/ncu"
         self.assertEqual(script.count(command), 1)
@@ -29,7 +29,10 @@ class WarmTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fixture.csv"
             with path.open("w", newline="") as f:
-                csv.writer(f).writerows([("preamble",), HEADER, *rows])
+                csv.writer(f, quoting=csv.QUOTE_ALL).writerows([("preamble",), HEADER, *rows])
+            if truncate:
+                # Keep the first digit of the last quoted value and drop the closing quote.
+                path.write_bytes(path.read_bytes().rsplit(b'"', 2)[0] + b'"5')
             p = subprocess.run(["bash", "-c", script, "test", "demo", "0", "3", "unused"],
                                env=dict(os.environ, TMPDIR=tmp, DATA=str(path), STATUS=str(status)),
                                text=True, capture_output=True)
@@ -47,6 +50,11 @@ class WarmTest(unittest.TestCase):
     def test_failed_capture(self):
         p = self.report(launch(1), status=37)
         self.assertEqual(p.returncode, 37)
+        self.assertEqual(p.stdout, "")
+
+    def test_truncated_value(self):
+        p = self.report(launch(1), truncate=True)
+        self.assertNotEqual(p.returncode, 0)
         self.assertEqual(p.stdout, "")
 
     def test_bad_capture(self):

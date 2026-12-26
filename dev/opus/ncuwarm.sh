@@ -15,7 +15,18 @@ sudo -n /usr/local/cuda/bin/ncu --cache-control none --clock-control none --grap
 python3 - "$out" "$metrics" <<'PY'
 import csv, collections, math, sys
 required = set(sys.argv[2].split(","))
-rows = csv.reader(open(sys.argv[1], newline=""))
+
+
+def capture(path):
+    with open(path, newline="") as f:
+        rows = csv.reader(f, strict=True)
+        try:
+            yield from rows
+        except csv.Error as exc:
+            sys.exit(f"ncuwarm: invalid CSV on line {rows.line_num} ({exc})")
+
+
+rows = capture(sys.argv[1])
 hdr = next((r for r in rows if r and r[0] == "ID"), None)
 if not hdr:
     sys.exit("ncuwarm: missing NCU CSV header")
@@ -25,7 +36,7 @@ for r in rows:
     if not r:
         continue
     if len(r) <= max(ki, mi, vi, ii) or not r[ii] or not r[ki]:
-        sys.exit(f"ncuwarm: incomplete CSV row {rows.line_num}")
+        sys.exit("ncuwarm: incomplete CSV row")
     # Keep the full name. Template parameters often differ beyond column 30.
     launch = d[(r[ii], r[ki])]
     metric = r[mi]
