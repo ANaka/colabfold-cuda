@@ -194,9 +194,10 @@ packTransUpW1K(const half* __restrict__ W1, int C, int I, half* __restrict__ out
 }
 
 // 4-warp 128x128 (64x64/warp, 4.00 MMAs/ldsm4, 48 KB SMEM -> 2 CTAs/SM) exact FP16-weight SwiGLU widening.
-template <int C, class OT>
+template <int C, class OT, bool HACC = false>
 __global__ void __launch_bounds__(128)
-transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __restrict__ out, size_t rows, int I) {
+transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __restrict__ out, size_t rows, int I,
+               unsigned* pvOvf = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #endif
@@ -207,8 +208,19 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
   const int t = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % (unsigned)nT);
   const size_t row0 = ((gridDim.y > 1) ? (size_t)blockIdx.y : (size_t)(blockIdx.x / (unsigned)nT)) * 128;
   const half* Wt = Wg + (size_t)t * (size_t)C * 128;
-  float acc[4][8][4] = {};
-  tgMain<C>(X, Wt, row0, rows, smem, acc);
+  using AccT = std::conditional_t<HACC, uint32_t, float>;
+  AccT acc[4][8][HACC ? 2 : 4] = {};
+  if constexpr (HACC) {
+#if LF_TG_H16_SM12
+    tgMainH16<C>(X, Wt, row0, rows, smem, acc);
+    tgReportH16Ovf(acc, lane, pvOvf);
+#else
+    (void)pvOvf;
+#endif
+  } else {
+    (void)pvOvf;
+    tgMain<C>(X, Wt, row0, rows, smem, acc);
+  }
   __syncthreads();
   constexpr int LDO = 40;  // 4 warps * 16 rows * 40 * 2 B = 5,120 B << 48 KB
   OT* Os = reinterpret_cast<OT*>(smem) + (size_t)warp * 16 * LDO;
@@ -219,12 +231,24 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
   for (int mi = 0; mi < 4; ++mi) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float* pa = acc[mi][j];
-      const float* pb = acc[mi][j + 4];
-      const float v0 = pa[0] * sigmH(pa[0]) * pb[0];
-      const float v1 = pa[1] * sigmH(pa[1]) * pb[1];
-      const float v2 = pa[2] * sigmH(pa[2]) * pb[2];
-      const float v3 = pa[3] * sigmH(pa[3]) * pb[3];
+      float a0, a1, a2, a3, b0, b1, b2, b3;
+      if constexpr (HACC) {
+        const float2 fa0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j][0]));
+        const float2 fa1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j][1]));
+        const float2 fb0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j + 4][0]));
+        const float2 fb1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j + 4][1]));
+        a0 = fa0.x; a1 = fa0.y; a2 = fa1.x; a3 = fa1.y;
+        b0 = fb0.x; b1 = fb0.y; b2 = fb1.x; b3 = fb1.y;
+      } else {
+        const float* pa = acc[mi][j];
+        const float* pb = acc[mi][j + 4];
+        a0 = pa[0]; a1 = pa[1]; a2 = pa[2]; a3 = pa[3];
+        b0 = pb[0]; b1 = pb[1]; b2 = pb[2]; b3 = pb[3];
+      }
+      const float v0 = a0 * sigmH(a0) * b0;
+      const float v1 = a1 * sigmH(a1) * b1;
+      const float v2 = a2 * sigmH(a2) * b2;
+      const float v3 = a3 * sigmH(a3) * b3;
       const int col = j * 8 + tig * 2;
       if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
         *reinterpret_cast<__nv_bfloat162*>(Os + g * LDO + col)       = __floats2bfloat162_rn(v0, v1);
@@ -276,12 +300,13 @@ packBlockedGemmK(const half* __restrict__ Wp, const half* __restrict__ Wgate, co
 // Respects live::planes (liveAb1 = K >> 6 <= fullAb1 = C >> 6): computes only live channels [0 .. K)
 // into dst[ch * planeCs + qBase + loc], and (for ti >= liveAb1) maps t = fullAb1 + (ti - liveAb1) to
 // read t2 tiles and write 16B coalesced t2 rows at t2[t2Row(q) * C + col].
-template <int C, class TA, bool TR>
+template <int C, class TA, bool TR, bool HACC = false>
 __global__ void __launch_bounds__(128)
 triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, const half* __restrict__ Wg,
                     TA* __restrict__ dst, half* __restrict__ t2,
                     int n, int np, int fullAb1, int liveAb1, int nT, size_t planeCs,
-                    size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0, size_t rmSize) {
+                    size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0, size_t rmSize,
+                    unsigned* pvOvf = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
@@ -312,8 +337,19 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
       }
       msk[mi][h] = v;
     }
-  float acc[4][8][4] = {};
-  tgMain<C>(X, Wt, row0, cnt, smem, acc);
+  using AccT = std::conditional_t<HACC, uint32_t, float>;
+  AccT acc[4][8][HACC ? 2 : 4] = {};
+  if constexpr (HACC) {
+#if LF_TG_H16_SM12
+    tgMainH16<C>(X, Wt, row0, cnt, smem, acc);
+    tgReportH16Ovf(acc, lane, pvOvf);
+#else
+    (void)pvOvf;
+#endif
+  } else {
+    (void)pvOvf;
+    tgMain<C>(X, Wt, row0, cnt, smem, acc);
+  }
   __syncthreads();
   if (ti < liveAb1) {
     // One operand: 32 channels/warp x 64 rows/warp staged channel-major -> 16B coalesced stores.
@@ -328,12 +364,24 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int ch0 = j * 8 + tig * 2;
-        const float* p = acc[mi][j];
-        const float* q = acc[mi][j + 4];
-        To[ch0 * LDT + r0]           = TA(p[0] * sigmH(q[0]) * m0);
-        To[(ch0 + 1) * LDT + r0]     = TA(p[1] * sigmH(q[1]) * m0);
-        To[ch0 * LDT + r0 + 8]       = TA(p[2] * sigmH(q[2]) * m1);
-        To[(ch0 + 1) * LDT + r0 + 8] = TA(p[3] * sigmH(q[3]) * m1);
+        float p0, p1, p2, p3, q0, q1, q2, q3;
+        if constexpr (HACC) {
+          const float2 fp0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j][0]));
+          const float2 fp1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j][1]));
+          const float2 fq0 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j + 4][0]));
+          const float2 fq1 = __half22float2(*reinterpret_cast<const half2*>(&acc[mi][j + 4][1]));
+          p0 = fp0.x; p1 = fp0.y; p2 = fp1.x; p3 = fp1.y;
+          q0 = fq0.x; q1 = fq0.y; q2 = fq1.x; q3 = fq1.y;
+        } else {
+          const float* p = acc[mi][j];
+          const float* q = acc[mi][j + 4];
+          p0 = p[0]; p1 = p[1]; p2 = p[2]; p3 = p[3];
+          q0 = q[0]; q1 = q[1]; q2 = q[2]; q3 = q[3];
+        }
+        To[ch0 * LDT + r0]           = TA(p0 * sigmH(q0) * m0);
+        To[(ch0 + 1) * LDT + r0]     = TA(p1 * sigmH(q1) * m0);
+        To[ch0 * LDT + r0 + 8]       = TA(p2 * sigmH(q2) * m1);
+        To[(ch0 + 1) * LDT + r0 + 8] = TA(p3 * sigmH(q3) * m1);
       }
     }
     __syncwarp();
@@ -369,8 +417,13 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int col = j * 8 + tig * 2;
-        *reinterpret_cast<half2*>(Os + g * LDO + col)       = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
-        *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+        if constexpr (HACC) {
+          *reinterpret_cast<uint32_t*>(Os + g * LDO + col)       = acc[mi][j][0];
+          *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + col) = acc[mi][j][1];
+        } else {
+          *reinterpret_cast<half2*>(Os + g * LDO + col)       = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
+          *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
+        }
       }
       __syncwarp();
       if (cBase + c8 < C) {
@@ -469,6 +522,23 @@ inline void launchTransUpChunk(const float* xRow, const float* sc, const float* 
   const int nT = I >> 6;
   const size_t rowTiles = (r + 127) / 128;
   const dim3 grid = (rowTiles <= 65535) ? dim3((unsigned)nT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nT), 1u);
+#if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_PAIR_FP16
+  if (unsigned* ovf = tgH16Acquire<transUpGemm80K<C, half, true>>()) {
+    static LF_TLS bool attrH = false;
+    if (!attrH) { smemAttr((transUpGemm80K<C, half, true>), (int)smem); attrH = true; }
+    transUpGemm80K<C, half, true><<<grid, 128, smem, STREAM>>>(xLn, Wg, gated, r, I, ovf);
+    return;
+  }
+#else
+  if (unsigned* ovf = tgH16Acquire<transUpGemm80K<C, __nv_bfloat16, true>>()) {
+    static LF_TLS bool attrH = false;
+    if (!attrH) { smemAttr((transUpGemm80K<C, __nv_bfloat16, true>), (int)smem); attrH = true; }
+    transUpGemm80K<C, __nv_bfloat16, true><<<grid, 128, smem, STREAM>>>(xLn, Wg, gated, r, I, ovf);
+    return;
+  }
+#endif
+#endif
   static LF_TLS bool attr = false;
 #if LF_PAIR_FP16
   if (!attr) { smemAttr((transUpGemm80K<C, half>), (int)smem); attr = true; }
@@ -513,6 +583,15 @@ inline void launchBlocked(const float* pair, const float* mask, const float* sc,
   launchLnPlane<C, TR>(pair, xLn, n, np, sc, of, qBase, cnt, rmI0, rmJ, rmJ0);
   const size_t rowTiles = (cnt + 127) / 128;
   const dim3 grid = (rowTiles <= 65535) ? dim3((unsigned)nT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nT), 1u);
+#if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
+  if (unsigned* ovf = tgH16Acquire<triInBlockedGemm80K<C, TA, TR, true>>()) {
+    static LF_TLS bool attrH = false;
+    if (!attrH) { smemAttr((triInBlockedGemm80K<C, TA, TR, true>), (int)smem); attrH = true; }
+    triInBlockedGemm80K<C, TA, TR, true><<<grid, 128, smem, STREAM>>>(
+        xLn, mask, Wt, dst, t2, n, np, fullAb1, liveAb1, nT, planeCs, qBase, cnt, rmI0, rmJ, rmJ0, rmSize, ovf);
+    return;
+  }
+#endif
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triInBlockedGemm80K<C, TA, TR>), (int)smem); attr = true; }
   triInBlockedGemm80K<C, TA, TR><<<grid, 128, smem, STREAM>>>(
