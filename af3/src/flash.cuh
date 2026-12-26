@@ -3461,6 +3461,56 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
   else flashGrid2RNoGateRun<48, true, (bool)LF_ACC16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
 }
 #endif
+#include "fg2r64l2.h"
+#if LF_FG2R64_L2_SM12 && defined(LF_AF3_MAIN_TU)
+namespace fg2r64l2 {
+inline LF_TLS bool IN_CONF_HEAD = false;
+struct Conf16Scope {
+  bool was;
+  Conf16Scope() : was(IN_CONF_HEAD) { IN_CONF_HEAD = true; }
+  ~Conf16Scope() { IN_CONF_HEAD = was; }
+};
+}  // namespace fg2r64l2
+template <class OT>
+inline bool flashGrid2R64L2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+                                   int n, int heads, size_t rows, float scale, const float* qBias,
+                                   size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
+  else {
+    const int cc = ccOf();
+    if ((cc != 120 && cc != 121) || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || !bias || !qkvg || !out)
+      return false;
+    if (fg2r64l2::IN_CONF_HEAD || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+    const bool useE8 = fp8Attn();
+    const bool useA16 = !useE8 && LF_FA2_A16;
+    if (!useE8 && !useA16) return false;
+    const int bq = useE8 ? fg2r64l2::E8_BQ : fg2r64l2::A16_BQ;
+    const size_t blks = (size_t)((n + bq - 1) / bq) * ((rows + fg2r64l2::RR - 1) / fg2r64l2::RR) * (size_t)heads;
+    if (blks < 128) return false;
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
+    if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+    if (!fitsSmem(useE8 ? fg2r64l2::E8_SMEM : fg2r64l2::A16_SMEM)) return false;
+    static LF_TLS int state = -1;
+    static LF_TLS unsigned* ovf = nullptr;
+    if (state < 0) {
+      if (capturingNow()) return false;
+      state = fg2r64l2::ready() ? 1 : 0;
+    }
+    if (!state) return false;
+    if (!ovf) {
+      if (capturingNow()) return false;
+      ovf = fl90::pvOvfDev();
+      if (!ovf) return false;
+    }
+    fl90::PV_HACC_USED = true;
+    if constexpr (std::is_same_v<OT, half>)
+      fg2r64l2::launchHalf(useE8, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    else
+      fg2r64l2::launchBf16(useE8, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+    return true;
+  }
+}
+#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -3594,6 +3644,14 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
         if (!flashRegStaged() && !mask && !FLASH_QHI && tc5attn2::flashTc64DirectRun<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D)) break;
 #endif
+#if LF_FG2R64_L2_SM12 && defined(LF_AF3_MAIN_TU)
+        if (!flashRegStaged() && !mask && !FLASH_QHI) {
+          const size_t W = (size_t)heads * 64;
+          if (flashGrid2R64L2Sm12Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                           (size_t)n * 4 * W, 4 * W, (size_t)n * W, W, n >= 3500 ? 4 : FA2_SW_SMALL))
+            break;
+        }
+#endif
         if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
           flashGrid2RRun<64, 4, 48, 1, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
@@ -3701,6 +3759,11 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   }
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
   if (D == 64 && tc5attn2::flashTc64DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
+#endif
+#if LF_FG2R64_L2_SM12 && defined(LF_AF3_MAIN_TU)
+  if (D == 64 && flashGrid2R64L2Sm12Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                           rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
+    return true;
 #endif
   // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->
   // 375.9 ms at 256 tokens, 1452 -> 1427 at 512, 7227 -> 6944 at 1,024; <4, 48, 2, 1> 1440 and 7054, <4, 32, 1, 1> 1447 and
