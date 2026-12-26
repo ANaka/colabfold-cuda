@@ -9,7 +9,7 @@
 
 namespace gridbias90 {
 static inline bool enabled() {
-#if LF_RF3_FUSE && defined(LF_AF3_MAIN_TU)
+#if LF_RF3_FUSE && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && (!defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE)))
   static const bool on = hopperKernels();
   return on;
 #else

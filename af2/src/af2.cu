@@ -12,6 +12,10 @@
 // ...and its output: stdout, stderr and printf through the thread's job log when --multi's serveJobs has set one
 // (lfio::log, af3/src/common.cuh), the process's otherwise - every system header that names them first
 #define LF_FLASH90_LINKED 1    // (af3's flash90*.cu units are linked in - build.sh - and flash90.cuh launches theirs)
+#ifndef LF_AF2_PAIR_FUSE
+#define LF_AF2_PAIR_FUSE 1     // (build.sh af2 --define=LF_AF2_PAIR_FUSE=0: unfused toutg90K + gin90K + goutg90K)
+#endif
+#define LF_PAIR90_TU_SPLIT 1   // (af3's tout90_tu.cu and gout90_tu.cu are linked in - build.sh)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

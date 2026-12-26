@@ -28,7 +28,7 @@ struct Params {
   int L, Lp, tilesRow, tiles;
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <int R, int NST>
 __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Params p) {
 #if LF_GIN90
@@ -189,7 +189,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = sc; p.beta = of; p.ob = ob; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   tu_launchTout(R, NST, p, sms, STREAM);
 #else
   static LF_TLS bool attr = false;
@@ -268,7 +268,7 @@ struct ParamsG {
   int tailRows;
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <int R, int NST, bool FOLD = false>
 __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ ParamsG p) {
 #if LF_GIN90
@@ -754,7 +754,7 @@ struct ParamsTG {
   float* scalePtr = nullptr;
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 #if LF_GIN90
 template <int OFF, int SD = 1>
 __device__ __forceinline__ void mmaRS8(float (&d)[4], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -2239,7 +2239,8 @@ void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const
 
 #if !defined(LF_TOUT90_TU)
 inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
-                        const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr) {
+                        const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr,
+                        const float* ob = nullptr, const float* gb = nullptr) {
   static const bool hopper = hopperKernels();
   if (!hopper || !FUSE_GIN.want || L < h90TriMin() || Lp % 8 || FUSE_GIN.heads != 4) return false;
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
@@ -2268,8 +2269,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
 #else
   constexpr int lm = 0;
 #endif
+  if (lm < 2 && (ob || gb)) return false;
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
-  if (lm >= 2) { fo = foldLn(Wout, gc, bc, nullptr); fg = foldLn(Wg, gi, bi, nullptr); }
+  if (lm >= 2) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   static const int tgE8Env = 1;
   static const int tgQkvE8Env = 1;
   static const bool tgHaccHost = haccAllowed();
@@ -2417,7 +2419,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   static const int tgK136Env = -1;
   const bool tgK136 = lfmath::allowApprox() && lm == 3 && (tgK136Env != 0);
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   if (prodE8 && !(FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && goE8 && qkvE8 && !useEdge)) {
     fprintf(stderr, "tout90::runGatedGin: prodE8 armed without QKV_E8/no-edge path\n"); lfExit(1);
   }
@@ -2494,7 +2496,7 @@ struct ParamsTT16 {
   uint32_t bfMask = 0xffffffffu;
 };
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool EDGE, bool FOLD = false, bool HACC = false>
 __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p) {
 #if LF_GIN90
@@ -3261,7 +3263,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.bfMask = (lfmath::allowApprox() && triBfMask > 0) ? 0xfffcfffcu : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   tu_launchToutTin16(useEdge, fold, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
 #else
   if (useEdge) {
@@ -3521,7 +3523,7 @@ inline const uint8_t* tinE8Weight(const half* w) {
 }
 #endif
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool EDGE, bool HACC = false, bool GO_E8 = false, bool PROD_E8 = false, int R_ = 2>
 __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p) {
 #if LF_GIN90
@@ -4241,7 +4243,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   p.tiles = p.bodyTiles + p.edgeTiles;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT8::R - 1) / LayTT8::R, sms);
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   const bool usePdl = ((trunkPdlMask() & 2) != 0) && pdlUse();
   if (FUSE_TIN8.win8 && goE8 && !useEdge) {
     ParamsTT8H h{};
@@ -4293,7 +4295,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 8) return false;
   if (FUSE_TIN16.want && !ob && !gb && runGatedTin16(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp)) return true;
   if (FUSE_TIN8.want && !ob && !gb && runGatedTin8(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr)) return true;
-  if (FUSE_GIN.want && !ob && !gb && runGatedGin(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr)) return true;
+  if (FUSE_GIN.want && runGatedGin(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr, ob, gb)) return true;
   if (prodE8) { fprintf(stderr, "tout90::runGated: prodE8 fell through to BF16 toutg90K\n"); lfExit(1); }
   using LY = LayG<R, NST>;
   const uint64_t plane = (uint64_t)Lp * Lp;
@@ -4323,7 +4325,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
     p.tilesRow = L / 64; p.tailRows = rows; p.tiles = L * p.tilesRow + (L + rows - 1) / rows;
   }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-#if defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   tu_launchToutG(R, NST, fold, p, sms, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse());
 #else
   static LF_TLS bool attr = false;

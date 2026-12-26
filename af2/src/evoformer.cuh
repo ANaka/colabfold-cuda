@@ -2448,6 +2448,20 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
 // node, so no gather, no scatter and no LN'd copy of the pair. One pass where the q/k/v/gate are a 32nd of
 // the card (the bias written by the same kernel); else the bias first (LN + projection, chunked), then the
 // rows a chunk at a time.
+inline int af2GridBiasStride(int n) {
+  static const bool hop = hopperKernels();
+  const int a = (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;
+  return (n + a - 1) / a * a;
+}
+inline void zeroTgBiasPadding(half* bias, int H, int L, int stride) {
+  size_t biasN = (size_t)H * L * stride;
+  static LF_TLS half* zPtr = nullptr; static LF_TLS size_t zN = 0;
+  static LF_TLS int zL = 0, zS = 0; static LF_TLS uint64_t zRel = 0;
+  if (stride != L && (bias != zPtr || biasN > zN || L != zL || stride != zS || SCRATCH_RELEASES != zRel)) {
+    CK(cudaMemset2DAsync(bias + L, (size_t)stride * sizeof(half), 0, (size_t)(stride - L) * sizeof(half), (size_t)H * L, STREAM));
+    zPtr = bias; zN = biasN; zL = L; zS = stride; zRel = SCRATCH_RELEASES;
+  }
+}
 inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
   size_t biasN = (size_t)H * L * stride;
   static LF_TLS half* zeroedBias = nullptr; static LF_TLS size_t zeroedBiasN = 0;
@@ -2464,14 +2478,25 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
                                   bool starting, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
   AttnW w = attnWeights(A + "/attention", blk, C);
-  int H = w.H, Wp = H * w.Dp, stride = (L + 7) / 8 * 8;
   const bool tr = !starting;
+#if LF_AF2_PAIR_FUSE
+  const bool fusedRowGin = (C == 128) && !tr && tout90::FUSE_GIN.done;
+  const bool fusedColGin = (C == 128) &&  tr && gout90::FUSE_GIN.done;
+#else
+  constexpr bool fusedRowGin = false, fusedColGin = false;
+#endif
+  int H = w.H, Wp = H * w.Dp;
+  int stride = fusedRowGin ? tout90::FUSE_GIN.stride
+             : fusedColGin ? gout90::FUSE_GIN.stride
+             : (LF_AF2_PAIR_FUSE && C == 128 && PAIR16 && hopperKernels() ? af2GridBiasStride(L) : (L + 7) / 8 * 8);
   const float *lnS = P(A + "/query_norm/scale", blk), *lnO = P(A + "/query_norm/offset", blk);
   const float* ob = P(A + "/attention/output_b", blk);
   const half* Wb = paddedFeat2dWeight(P(A + "/feat_2d_weights", blk), C, H);
   size_t biasN = (size_t)H * L * stride;
-  half* bias = scratch<half>("fbias.bias", biasN);
-  zeroTriangleBiasPadding(bias, H, L, stride);
+  half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
+             : fusedColGin ? gout90::FUSE_GIN.bias
+             : scratch<half>("fbias.bias", biasN);
+  if (!fusedRowGin && !fusedColGin) zeroTriangleBiasPadding(bias, H, L, stride);
   const float* mask = pairOnes ? nullptr : pairMask;
   float scale = 1.f / sqrtf((float)w.D);
   // FP8 attention where the card has it (af3's flash8Run): k and v written e4m3 by the projection
@@ -2487,9 +2512,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s
   size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
-  if (roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
-              {"fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf"})) {
-    half* qkvg = scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
+  if (fusedRowGin || fusedColGin ||
+      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
+              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf"})) {
+    half* qkvg = fusedRowGin ? tout90::FUSE_GIN.out
+               : fusedColGin ? gout90::FUSE_GIN.out
+               : scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form from L >= 512; below 512, fp8VtK is L2-resident and -2.8% to -8.2% faster, same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 && L >= 512 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
@@ -2500,12 +2528,47 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wp == 128 && H == 4 && !mask && dst == pair && L >= h90Min() &&
                           L >= 64;
     if (fl90::GATE_OUT.want) fl90::GATE_OUT.qs = scale * LOG2E;
-    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
+    if (fusedRowGin) {
+      if (!fl90::GATE_OUT.want) { fprintf(stderr, "af2 triangle attention: toutGin90 handoff mismatch\n"); lfExit(1); }
+      fl90::GATE_OUT.in = true;
+      fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
+      fl90::GATE_OUT.q8 = tout90::FUSE_GIN.q8;
+      fl90::GATE_OUT.q16Pre = tout90::FUSE_GIN.q16Pre;
+      fl90::GATE_OUT.qs = tout90::FUSE_GIN.qs;
+      fl90::GATE_OUT.vScale = tout90::FUSE_GIN.vScale;
+      fl90::GATE_OUT.Wq = tout90::FUSE_GIN.Wq;
+      fl90::GATE_OUT.gamma = tout90::FUSE_GIN.g_gin;
+      fl90::GATE_OUT.beta = tout90::FUSE_GIN.b_gin;
+      fl90::GATE_OUT.qb = w.qkvgBias;
+      tout90::FUSE_GIN = {};
+    } else if (fusedColGin) {
+      if (!fl90::GATE_OUT.want) { fprintf(stderr, "af2 triangle attention: goutgGin90 handoff mismatch\n"); lfExit(1); }
+      fl90::GATE_OUT.in = true;
+      fl90::GATE_OUT.k8 = gout90::FUSE_GIN.k8;
+      fl90::GATE_OUT.q8 = gout90::FUSE_GIN.q8;
+      fl90::GATE_OUT.q16Pre = gout90::FUSE_GIN.q16Pre;
+      fl90::GATE_OUT.qs = gout90::FUSE_GIN.qs;
+      fl90::GATE_OUT.vScale = gout90::FUSE_GIN.vScale;
+      fl90::GATE_OUT.Wq = gout90::FUSE_GIN.WqCol;
+      fl90::GATE_OUT.gamma = gout90::FUSE_GIN.gmQ;
+      fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;
+      fl90::GATE_OUT.qb = w.qkvgBias;
+      gout90::FUSE_GIN = {};
+    } else if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
+    if (gout90::FUSE_GIN.want) {
+      if (!tr && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && gridbias90::enabled()) {
+        gout90::FUSE_GIN.out = qkvg;
+        gout90::FUSE_GIN.bias = bias;
+        gout90::FUSE_GIN.stride = stride;
+      } else {
+        gout90::FUSE_GIN.want = false;
+      }
+    }
     // (the row direction's GEMM accumulates into an f32 pair; a bf16 pair takes gridOutK in both directions -
     // an f16 product and an add pass were 6-10 ms slower a 494-residue fold)
     // (an f32 pair on sm_12x too: there cuBLASLt runs that GEMM's bias-and-accumulate epilogue as a second kernel over the
@@ -2673,8 +2736,58 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     });
   };
   if (attentionFirst) { update(af2drop::Starting); update(af2drop::Ending); }
-  update(af2drop::Outgoing); update(af2drop::Incoming);
-  if (!attentionFirst) { update(af2drop::Starting); update(af2drop::Ending); }
+  update(af2drop::Outgoing);
+#if LF_AF2_PAIR_FUSE
+  const bool pairFuseOk = FAST && PAIR16 && C == 128 && ones && !attentionFirst && !keep && hopperKernels() &&
+                          !shortPair((size_t)L * L, 128) && gridFusedFits(128) && !fp8Attn();
+  if (pairFuseOk && L >= 256) {
+    const std::string A0 = S + "triangle_attention_starting_node";
+    AttnW w0 = attnWeights(A0 + "/attention", blk, 128);
+    const bool k8 = fp8TriHopper(), q8 = k8;
+    if (w0.H == 4 && w0.Dp == 32 && (!k8 || L >= 80)) {
+      const size_t pairs = (size_t)L * L;
+      const int stride = af2GridBiasStride(L);
+      const size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
+      if (roomFor(((pairs + 128) * 4 * 128 + pairs * 128 + (size_t)w0.H * L * stride) * 2 + 5 * triPlane * 128 * 2,
+                  {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf"})) {
+        half* tgBias = scratch<half>("tg.bias", (size_t)w0.H * L * stride);
+        zeroTgBiasPadding(tgBias, w0.H, L, stride);
+        half* tgQkvg = scratch<half>("tg.qkvg", (pairs + 128) * 4 * 128);
+        const half* Wb0 = paddedFeat2dWeight(P(A0 + "/feat_2d_weights", blk), 128, w0.H);
+        const float scale0 = 1.f / sqrtf((float)w0.D);
+        const float qs0 = (q8 || (!k8 && fl90::q16PreWant(L, w0.H, 32, false))) ? (scale0 * LOG2E) : 0.f;
+        tout90::FUSE_GIN = { true, false, k8, q8, false, P(A0 + "/query_norm/scale", blk), P(A0 + "/query_norm/offset", blk),
+                             w0.qkvg, Wb0, tgQkvg, tgBias, w0.H, stride, qs0 };
+      }
+    }
+  }
+#endif
+  update(af2drop::Incoming);
+  if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
+  if (!attentionFirst) {
+#if LF_AF2_PAIR_FUSE
+    if (pairFuseOk && gridbias90::enabled() && L >= LF_STREAM_PACK_MIN) {
+      const std::string A1 = S + "triangle_attention_ending_node";
+      AttnW w1 = attnWeights(A1 + "/attention", blk, 128);
+      if (w1.H == 4 && w1.Dp == 32) {
+        gout90::FUSE_GIN = {};
+        gout90::FUSE_GIN.want = true;
+        gout90::FUSE_GIN.biasChain = true;
+        gout90::FUSE_GIN.swapBias = true;
+        gout90::FUSE_GIN.gmQ = P(A1 + "/query_norm/scale", blk);
+        gout90::FUSE_GIN.btQ = P(A1 + "/query_norm/offset", blk);
+        gout90::FUSE_GIN.WqCol = w1.qkvg;
+        gout90::FUSE_GIN.WbCol = paddedFeat2dWeight(P(A1 + "/feat_2d_weights", blk), 128, w1.H);
+        gout90::FUSE_GIN.qs = (1.f / sqrtf((float)w1.D)) * LOG2E;
+      }
+    }
+#endif
+    update(af2drop::Starting);
+    tout90::FUSE_GIN = {};
+    gout90::FUSE_GIN.want = false;
+    update(af2drop::Ending);
+    gout90::FUSE_GIN = {};
+  }
 }
 
 // one Evoformer iteration of a stack: S is "evoformer/evoformer_iteration/" or ".../extra_msa_stack/"

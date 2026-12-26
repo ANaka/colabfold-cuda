@@ -9,6 +9,7 @@ namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
 inline LF_TLS bool PV_HACC_HOLD = false;
 inline LF_TLS bool PV_HACC_USED = false;
+inline LF_TLS bool PV8_APPROX = false;
 inline unsigned* pvOvfDev() {
   static LF_TLS unsigned* d = nullptr;
   if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
@@ -51,7 +52,7 @@ struct PvHaccPlan {
 };
 static inline bool pv8ApproxOn() {
 #if defined(LF_FLASH90_TU)
-  return approxOn();
+  return PV8_APPROX;
 #else
   return lfmath::allowApprox();
 #endif
@@ -108,7 +109,7 @@ static inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
   static const int keepKvMaxN8 = 448;
   if (keepKvHaccEnv != 0 && (!k8 || q8)) {
     static const bool fl192s400 = true;
-    if (k8 && q8 && pv8ApproxOn() && fl8_4x4_400On() && fl192s400 && pv8Level() >= 6 && n >= 385 && n <= 448) {
+    if (k8 && q8 && approxExpAllowed() && fl8_4x4_400On() && fl192s400 && pv8Level() >= 6 && n >= 385 && n <= 448) {
       const int vk = pvHaccVScaleK(n);
       if (vk > 0) {
         pl.mode = 2;
@@ -2714,6 +2715,11 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
   constexpr bool bf16 = std::is_same_v<OT, __nv_bfloat16>;
   const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
+#if !defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE
+  PV8_APPROX = lfmath::allowApprox();
+#else
+  PV8_APPROX = ap;
+#endif
   if constexpr (D == 32) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf && n >= 193 && n <= 256) PV_HACC_USED = true;
@@ -2734,14 +2740,25 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
 template <class OT>
 void runStrided(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops,
                 size_t irs, size_t ips) {
+  const bool ap = approxExpAllowed();
+#if !defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE
+  PV8_APPROX = lfmath::allowApprox();
+#else
+  PV8_APPROX = ap;
+#endif
   tu_run32(std::is_same_v<OT, __nv_bfloat16>, qkvg, bias, stride, out, n, heads, rows, scale, nullptr, ors, ops, STREAM,
-           ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse(), approxExpAllowed(), irs, ips);
+           ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse(), ap, irs, ips);
 }
 template <int D>
 void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                size_t ors, size_t ops, float outSc) {
   const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
   const bool ap = approxExpAllowed();
+#if !defined(LF_AF2_PAIR_FUSE) || LF_AF2_PAIR_FUSE
+  PV8_APPROX = lfmath::allowApprox();
+#else
+  PV8_APPROX = ap;
+#endif
   if constexpr (D == 32) tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap);
   else {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
