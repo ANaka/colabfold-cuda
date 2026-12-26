@@ -11,6 +11,7 @@
 #include "dropout.cuh"
 #include "msatr90.cuh"     // (Hopper: the MSA transition fused, from the emitted LayerNorm)
 #include "msatr90_fp8.cuh" // (Hopper: FP8 MSA transition fused, from the emitted e4m3 LayerNorm)
+#include "colattn90.h"     // (Hopper: zero-bias resident-KV MSA column attention, LF_AF2_COLATTN90)
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -424,6 +425,16 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
   if (vScale != 1.f) { fprintf(stderr, "af2 msa row attention: scaled V and no kernel for it\n"); lfExit(1); }
   // (NEON's: a Hopper card's flash90 for the columns too, in the MSA's strided layout, and for rows of an f16 output)
   static const bool msaFl90 = hopperKernels();
+  if constexpr (NB) {
+    if (LF_AF2_COLATTN90 && msaFl90 && n >= 64 && n <= 512 && rows >= 8 && heads <= 16) {
+      const size_t W = (size_t)heads * 32;
+      const size_t irs = rowStride ? rowStride : (size_t)n * 4 * W, ips = posStride ? posStride : 4 * W;
+      const size_t ors = outRowStride ? outRowStride : (size_t)n * W, ops = outPosStride ? outPosStride : W;
+      const bool usePdl3 = ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse();
+      if (colattn90::run(qkvg, o, n, heads, rows, scale, ors, ops, irs, ips, std::is_same_v<B16, __nv_bfloat16>, STREAM, usePdl3))
+        return;
+    }
+  }
   if (msaFl90 && n >= 64 && rows >= 8 && heads <= 16 && stride % 8 == 0) {
     const half* b = NB ? zeroBias(heads, n, stride) : bias;
     const size_t W = (size_t)heads * 32;
