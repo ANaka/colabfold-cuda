@@ -6,10 +6,10 @@ from pathlib import Path
 import read
 
 
-def reference(filler):
+def reference(filler, turns=11):
     rows = bytearray()
     for r in range(1, 7):
-        for phase, count, width, block in [('F', filler, 932, 32), ('H', 2068, 188, 16+2*r),
+        for phase, count, width, block in [('F', filler, 932, 32), ('H', 188*turns, 188, 16+2*r),
                                            ('L', 35156, 748, 17+2*r)]:
             rows.extend(b''.join(f'{r} {phase} {i%width+1} {block}\n'.encode() for i in range(count)))
     return bytes(rows)

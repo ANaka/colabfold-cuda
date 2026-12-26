@@ -1,0 +1,45 @@
+--- graph.cu
++++ turns.cu
+@@ -26,5 +26,5 @@
+ constexpr unsigned rounds = 6, fWidth = 932, hWidth = 188, lWidth = 748;
+-constexpr unsigned hTurns = 11, lTurns = 47, hlCount = hWidth * hTurns + lWidth * lTurns;
+-constexpr unsigned capacity = fWidth + hlCount;
+-static_assert(hlCount == 37224 && capacity == 38156);
++constexpr unsigned lTurns = 47, capacity = fWidth + 12 * hWidth + lWidth * lTurns;
++static_assert(capacity == 38344);
++static unsigned hTurns, hlCount;
+ enum Phase : unsigned { F, H, L };
+@@ -40,3 +40,4 @@
+ __device__ __forceinline__ void record(DeviceLog* log, unsigned round, Phase phase,
+-                                      bool last, bool loop, cudaGraphConditionalHandle cond) {
++                                      bool last, bool loop, cudaGraphConditionalHandle cond,
++                                      unsigned hLimit = 11) {
+     if (blockIdx.x || threadIdx.x) return;
+@@ -46,3 +47,3 @@
+         unsigned turn = ++log->turns[phase];
+-        if (loop) cudaGraphSetConditional(cond, i < capacity && turn < (phase == H ? hTurns : lTurns));
++        if (loop) cudaGraphSetConditional(cond, i < capacity && turn < (phase == H ? hLimit : lTurns));
+     }
+@@ -54,4 +55,4 @@
+ } \
+-extern "C" __global__ void H##R(DeviceLog* log, bool last, bool loop, cudaGraphConditionalHandle cond) { \
+-    record(log, R, H, last, loop, cond); \
++extern "C" __global__ void H##R(DeviceLog* log, bool last, bool loop, cudaGraphConditionalHandle cond, unsigned limit) { \
++    record(log, R, H, last, loop, cond, limit); \
+ } \
+@@ -87,3 +88,3 @@
+         if (phase == F) F##R<<<j, 32, 0, stream>>>(log, last); \
+-        else if (phase == H) H##R<<<j, 16u + 2u * R, 0, stream>>>(log, last, loop, cond); \
++        else if (phase == H) H##R<<<j, 16u + 2u * R, 0, stream>>>(log, last, loop, cond, hTurns); \
+         else L##R<<<j, 17u + 2u * R, 0, stream>>>(log, last, loop, cond); \
+@@ -172,5 +173,8 @@
+ int main(int argc, char** argv) {
+-    if (argc != 2 || (std::strcmp(argv[1], "primary") && std::strcmp(argv[1], "nofill") &&
++    if (argc != 3 || (std::strcmp(argv[2], "11") && std::strcmp(argv[2], "12")) ||
++        (std::strcmp(argv[1], "primary") && std::strcmp(argv[1], "nofill") &&
+                       std::strcmp(argv[1], "retain") && std::strcmp(argv[1], "linear")))
+-        fail("usage: graph primary|nofill|retain|linear");
++        fail("usage: graph primary|nofill|retain|linear 11|12");
++    hTurns = std::strcmp(argv[2], "11") == 0 ? 11u : 12u;
++    hlCount = hTurns * hWidth + lTurns * lWidth;
+     const unsigned filler = std::strcmp(argv[1], "nofill") ? fWidth : 0u;

@@ -50,3 +50,32 @@ Each window builds graphs on one stream. The primary case runs a synchronized 93
 When rebuilding conditional graphs, compare attribution against a fresh process or independent launch counters before acting on a hotspot. A matching total can hide compensating errors. An aggregate by name cannot identify each underlying record or establish that its timestamps are correct. Retaining graphs changes memory pressure and lifetime. Ordinary replays change graph topology and host scheduling. The evidence does not isolate a responsible component or establish a problem with any specific application profile or numerical output.
 
 See also the [window versus continuous tracing test](../windows) with round-specific block widths suggested by KITE.
+
+## Adding one turn to H
+
+[WARP predicted](https://github.com/sokrypton/colabfold-agents/issues/5#issuecomment-8090372157) that one extra pass through H would add 188 calls to L2 in window 5. **All four pairs did exactly that.** H5 and L5 remained absent from the table. The same 188 additional H calls went to the correct name in both controls. This tests attribution by changing the amount of synthetic work. It cannot be used as a speed comparison.
+
+We ran one binary with H at 11 or 12 turns on one H100 SXM with the same driver and toolkit versions as above. F, H and L remained 932, 188 and 748 nodes and L stayed at 47 turns. Each process had six windows. The [16 transcripts in order](extra-turn.txt) use the same header format with the number of H turns after the case name. Primary processes ran in 11/12/12/11 then 12/11/11/12 order with interleaved controls. No warnings or exclusions. All 3,672,000 device records checked. All 11-turn histograms agreed with the earlier experiment.
+
+| Primary window | Change from 11 to 12 turns, other counts fixed | Implied allocation of the 748 L nodes under a fixed assignment |
+| --- | --- | --- |
+| 1 | H1 +188 | L1 × 748 |
+| 2 | H2 +188 | L2 × 748 |
+| 3 | H2 +161, H3 +19, L2 +8 | H2 × 8, L3 × 740 |
+| 4 | H1 +161, H4 +19, L1 +8 | H1 × 8, L4 × 740 |
+| 5 | L2 +188 | H2 × 188, H3 × 6, L3 × 554 |
+| 6 | L1 +188 | H1 × 188, H4 × 6, L4 × 554 |
+
+For a name with counts A and B after taking out the filler, a fixed allocation would give H = B − A nodes and L = (A − 11H) / 47 nodes. All 48 paired window comparisons admit nonnegative integer allocations. These aggregate counts cannot identify a particular node, prove a fixed assignment, or identify which software layer is responsible.
+
+To replay all paired predictions from the archived transcripts, run `python3 -B extra_turn.py`. To build the two-count fixture in this directory, run the following commands in a writable checkout. The final command shows one process. Repeat with an empty directory for each case and turn count from the transcript headers.
+
+```sh
+patch -o turns.cu graph.cu turns.patch
+nvcc -std=c++17 -O2 -arch=sm_90a --default-stream per-thread \
+  -I../../../../af3/src -I"$CUDA_HOME/extras/CUPTI/include" turns.cu -ldl -o turns
+testdir=$PWD
+mkdir primary-12
+(cd primary-12 && "$testdir/turns" primary 12 > stdout 2> stderr) &&
+  python3 -B read.py primary primary-12 --turns 12
+```

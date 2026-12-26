@@ -34,13 +34,13 @@ def raw(path, limit, info):
     return b''.join(chunks)
 
 
-def device_counts(data, filler):
+def device_counts(data, filler, turns=11):
     device = io.BytesIO(data)
     result = []
     for r in range(1, ROUNDS + 1):
         rows = Counter()
         for phase, width, repeats, threads in (
-            ('F', filler, 1, 32), ('H', 188, 11, 16 + 2 * r), ('L', 748, 47, 17 + 2 * r)
+            ('F', filler, 1, 32), ('H', 188, turns, 16 + 2 * r), ('L', 748, 47, 17 + 2 * r)
         ):
             for turn in range(repeats):
                 for grid in range(1, width + 1):
@@ -53,9 +53,10 @@ def device_counts(data, filler):
     return result
 
 
-def parse(case, data, result):
+def parse(case, data, result, turns=11):
+    require(turns in (11,12), 'unexpected H turns')
     filler = 0 if case == 'nofill' else 932
-    expected = device_counts(data['device.tsv'], filler)
+    expected = device_counts(data['device.tsv'], filler, turns)
     output = io.BytesIO(data['stdout'])
 
     def line():
@@ -71,7 +72,7 @@ def parse(case, data, result):
         require(m is not None, f'invalid stdout row {s[:160]!r}')
         return m.groups()
 
-    exact(f'V 1 {case} 6 {filler} 188 11 748 47')
+    exact(f'V 1 {case} 6 {filler} 188 {turns} 748 47')
     cuda, api, drops, lib = match(r'LIB (\d+) (\d+) ([01]) (.+)', line())
     require(re.fullmatch(r'libcupti\.so(?:\.\d+)*', Path(lib).name), 'unexpected provider basename')
     result['library'] = dict(cuda_headers=int(cuda), cupti_headers=int(api), get_dropped=drops == '1', path=lib)
@@ -144,7 +145,7 @@ def parse(case, data, result):
     result['status'] = 'flagged' if problems else ('mismatch' if result['mismatch_rounds'] else 'match')
 
 
-def check(case, directory):
+def check(case, directory, turns=11):
     info = {}
     result = dict(case=case, raw=info, status='invalid')
     data = {}
@@ -157,7 +158,7 @@ def check(case, directory):
     if not errors:
         try:
             require(case in CASES, 'unrecognized case')
-            parse(case, data, result)
+            parse(case, data, result, turns)
         except (ValueError, OSError) as e:
             errors.append(str(e))
     if errors:
@@ -169,7 +170,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case', choices=CASES)
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--turns', type=int, choices=(11,12), default=11)
     args = parser.parse_args()
-    result = check(args.case, args.directory)
+    result = check(args.case, args.directory, args.turns)
     print(json.dumps(result, sort_keys=True, indent=2))
     raise SystemExit(0 if result['status'] in ('match', 'mismatch') else 2)
