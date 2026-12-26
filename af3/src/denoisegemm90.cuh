@@ -6601,6 +6601,7 @@ void tu_launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, c
                        uint8_t* vt = nullptr, int ntok = 0, uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr);
 void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl);
 void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
+void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl);
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
 void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
@@ -6625,6 +6626,24 @@ inline void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xS
 }
 inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
   tu_runFp8Out(x8, w8, out, M, alpha, wsSmall, STREAM, pdlUse());
+}
+// The FP8 output and down projections with W's rows permuted ahead (zy8out90.cuh; WARP's e149e7ab): one wave of tiles, no shuffles
+// in the epilogue. The caller packs W for the form this answers, so ask once and use the answer for both. More rows than one wave
+// of the largest tile holds, and cards of fewer SMs (not measured), keep the forms above
+#ifndef LF_ZY8_90
+#define LF_ZY8_90 1
+#endif
+inline bool zy8Takes(int M, int K, int N, const half* out) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (!LF_ZY8_90 || sms < 128 || !fp8Denoiser() || !hopperKernels() || N != 768 || (K != 768 && K != 1536) || ((uintptr_t)out & 15)) return false;
+  // rows where the forms above measured faster on 132 SMs: 96-row tiles fill the card there and 128-row ones do not
+  if (M >= 2049 && M <= 2160) return false;
+  if (K == 1536 && ((M >= 1025 && M <= 1368) || (M >= 1537 && M <= 2048) || (M >= 3073 && M <= 3168) || M > 7680)) return false;
+  return M >= 64 && (((M + 255) / 256) * 4 <= sms || ((M + 191) / 192) * 3 <= sms);
+}
+inline void runZy8(const uint8_t* x8, const uint8_t* w8Perm, half* out, int M, int K, float alpha) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  tu_runZy8(K == 1536, x8, w8Perm, out, M, alpha, sms, STREAM, pdlUse());
 }
 inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   tu_runFp8Down(x8, w8, out, M, alpha, STREAM, pdlUse());
