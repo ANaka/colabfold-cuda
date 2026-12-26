@@ -6,9 +6,11 @@
 #include <cupti.h>
 #include <cxxabi.h>
 #include <dlfcn.h>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace prof {
@@ -36,13 +38,19 @@ inline std::string shortName(const char* mangled) {
 }
 inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_t, size_t validSize) {
   std::lock_guard<std::mutex> lock(records);
+  // Demangle once per distinct symbol in this buffer. Own the keys since CUPTI
+  // supplies the strings. Overloads can share a short name and hence a counter.
+  std::map<std::string, decltype(byName)::mapped_type*, std::less<>> counters;
   CUpti_Activity* record = nullptr;
   CUptiResult status;
   while ((status = getNextRecord(buffer, validSize, &record)) == CUPTI_SUCCESS) {
     if (record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL || record->kind == CUPTI_ACTIVITY_KIND_KERNEL) {
       auto* k = (CUpti_ActivityKernel5*)record;
       if (!on) continue;
-      auto& e = byName[shortName(k->name)];
+      const std::string_view symbol(k->name);
+      auto it = counters.find(symbol);
+      if (it == counters.end()) it = counters.emplace(symbol, &byName[shortName(k->name)]).first;
+      auto& e = *it->second;
       ++e.second;
       // CUPTI uses (0, 0) for an unavailable timestamp. Count the call without extending the span.
       const uint64_t start = k->start, end = k->end;
