@@ -393,6 +393,10 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `LF_GATE_OUT_SM89`, `LF_GRIDIN8H_SM89` | rdk (#336, #337), on R's #249 and #250 | sm_89, off | R's gate-in-the-output fusion and FP16-sum 8-bit grid input on Ada: off until FoldBench has passed them there. |
 | `af3/gate.py`, `boltz2_affinity_*_check.py`, `batch_parity.py` | AZML (#333, #334, #335) | tests | A missing bond length, a server that never started, a NaN and a missing field now fail. |
 | cpp #226 to #237 | AZML | featuriser | HelixFold3 with a ligand and an alignment read the query row twice, where its reference reads it once: fixed (#233; its alignment features change, no other model's do). Also CIF text fields, unequal alignment widths, wrapped sequences with a `proteinContext`, components with no heavy atoms, `--frames` shared by two batch lines. 1,750 feature sets of 14 models otherwise identical. |
+| `attn.vt8` from 512 residues | AZML (#339) | AlphaFold 2, RTX 50 | V is written straight into the 8-bit attention's form only from 512 residues. RTX 5090, by the pull request: -2.8 to -8.2% at 256 to 480 residues, level above. Same bytes. |
+| `LF_TG_H16_SM12` | AZML (#340) | RTX 50, 320 to 512 channels, `--approx`, off | FP16-summed main loop of the wide pair's GEMMs. By the pull request, Mol-1 whole folds on an RTX 5090: -4.1% at 400 tokens, -3.6% at 1,000. Off until FoldBench has scored Mol-1 and OpenDDE with it. |
+| `cf-ef2 --profile` | this branch | ESMFold2 | Prints the sampler's kernels too, in a table of their own. |
+| featuriser | CubeJerry (colabfold-cpp #225), AZML (#238 to #241) | host | RFdiffusion's featuriser streams its tables; guards against empty and missing tables. Same bytes on 80 RFdiffusion runs and 1,050 others. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
