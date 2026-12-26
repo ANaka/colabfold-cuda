@@ -2890,6 +2890,7 @@ __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restric
   const __nv_fp8_e4m3 q(v);
   out[e] = *reinterpret_cast<const uint8_t*>(&q);
 }
+#include "grid80.cuh"
 struct GridJoinState {
   bool want = false, done8 = false, done16 = false;
   uint8_t* g8 = nullptr;
@@ -3208,20 +3209,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_GRID_I8
 #define LF_GRID_I8 1
 #endif
-  bool i8In = false;
-  if constexpr (std::is_same_v<T, half>)
-    i8In = LF_GRID_I8 && !rawBias && !gFused && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
+  bool g80I8 = false, i8In = false;
+  if constexpr (std::is_same_v<T, half>) {
+    g80I8 = !rawBias && !gFused && !mg::splitting(pair) && !GRID_JOIN.want &&
+            grid80::prepareI8(pre, C, Wd, heads, pairs, tr);
+    i8In = !g80I8 && LF_GRID_I8 && !rawBias && !gFused && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) &&
            !GRID_JOIN.want && int8Asked() &&
            gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
+  }
+  const bool anyI8 = g80I8 || i8In;
   const unsigned char* wq8 = nullptr;
-  T* norm = streamNorm || gFused || i8In ? nullptr : scratch<T>("grid.norm", pairs * C);
+  T* norm = streamNorm || gFused || anyI8 ? nullptr : scratch<T>("grid.norm", pairs * C);
   int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
   float* raw = i8In ? scratch<float>("grid.rawbias", pairs * heads) : nullptr;      // (the forms below that write no bias of their own ask for it)
   bool headMajor = false, normTransposed = false, biasFused = false;
-  if (gFused) {
+  if (gFused || g80I8) {
   } else if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
     gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
@@ -3269,8 +3274,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
         raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
   };
-  if (!gFused && !i8In && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
-  std::string qkvg = qkvgWeight(pre, C, Wd, true);
+  if (!gFused && !anyI8 && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
+  bool g80F16 = false;
+  if constexpr (std::is_same_v<T, half>)
+    g80F16 = !gFused && !anyI8 && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
+  std::string qkvg = (g80I8 || g80F16) ? std::string() : qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
   size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
@@ -3278,13 +3286,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // at 8,300 tokens, the template stack's attention 1,072 launches a pass, and capping at 256 split n = 261 (5CAJ, Wd 256)
   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
-  const bool wide8 = std::is_same_v<T, half> && !gFused && !i8In && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
+  const bool wide8 = std::is_same_v<T, half> && !gFused && !anyI8 && D == 32 && PAIR16 && !outBias && MASK_ALL_ONES && !GRID_JOIN.want &&
                      !FLASH_QHI && wideE8Attn(n, C);
   // (wide8: k and v in e4m3 and v again transposed, and the output projection's own rows)
   const size_t minDirectRows = (std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES)
     ? flashGrid2RDirectMinRows(n, heads, D) : SIZE_MAX;
   const bool directOut = (size_t)n >= minDirectRows;
-  const bool needAct = (streamNorm && !gFused && !i8In) || (tr && !streamNorm && !normTransposed && !gFused && !i8In);
+  const bool needAct = (streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8);
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
   const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
@@ -3308,7 +3316,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
   // (when streamNorm is set, stay chunked so grid.qkvg/o fit beside the pair)
-  if (i8In && !streamNorm) maxR = n;
+  if (anyI8 && !streamNorm) maxR = n;
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16);
   if (GRID_JOIN.want && GRID_JOIN.rows) R = GRID_JOIN.rows;
@@ -3325,8 +3333,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
-    const T* act = streamNorm || gFused || i8In ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !gFused && !i8In) {
+    const T* act = streamNorm || gFused || anyI8 ? nullptr : norm + r0 * n * C;
+    if (streamNorm && !gFused && !anyI8) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
@@ -3348,7 +3356,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
-    if (tr && !streamNorm && !normTransposed && !gFused && !i8In) {
+    if (tr && !streamNorm && !normTransposed && !gFused && !anyI8) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -3416,7 +3424,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (g256K8 || fl90::GATE_OUT.vScale != 1.f) fl90::GATE_OUT = fl90::GateOut{};
     };
     if (!made) {
-      if (i8In) {
+      if (g80I8) {
+        if constexpr (std::is_same_v<T, half>) {
+          const bool first = r0 == 0;
+          grid80::runI8(pair, pre, gateBias, qkvgOut, first ? bias : nullptr, n, C, stride, heads, Wd,
+                        tr, tr && swapBias, first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs);
+        }
+      } else if (i8In) {
         if constexpr (std::is_same_v<T, half>)
           gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
             const bool first = r0 == 0;      // (the first chunk's launch reads every pair for the bias)
@@ -3424,8 +3438,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                         r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs, 4 * Wd);
             if (first) layBias();
             return 0; });
-      } else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
-      if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
+        if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
+      } else if (g80F16) {
+        if constexpr (std::is_same_v<T, half>)
+          grid80::runF16(act, pre, gateBias, qkvgOut, prs, C, Wd);
+      } else {
+        linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
+        if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
+      }
     }
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
