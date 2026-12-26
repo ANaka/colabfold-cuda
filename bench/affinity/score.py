@@ -41,10 +41,15 @@ def ranks(values):
     return result
 
 
+def finite_number(x):
+    # JSON booleans compare equal to 0 and 1 in Python.
+    return type(x) in (int, float) and math.isfinite(x)
+
+
 def score(root, t, rows):
     names = [t + "_" + r["cid"] for r in rows]
     y = [int(r["active"]) for r in rows]
-    if sum(y) != 125:
+    if sum(y) != 125 or any(label not in (0, 1) for label in y):
         raise ValueError(t)
     result = {}
     scores = {}
@@ -56,11 +61,19 @@ def score(root, t, rows):
             d = json.loads(p.read_text())
             if d["arm"] != arm or set(d["scores"]) != set(names[i * 50 : i * 50 + 50]):
                 raise ValueError(p)
+            wall = d["wall"]
+            if not finite_number(wall) or wall <= 0:
+                raise ValueError(f"{p}: invalid wall time")
+            for name, entry in d["scores"].items():
+                if (
+                    "error" in entry or entry.get("rc", 0) != 0
+                    or not finite_number(entry.get("prob")) or not 0 <= entry["prob"] <= 1
+                    or not finite_number(entry.get("value"))
+                ):
+                    raise ValueError(f"{p}: invalid prediction for {name}")
             data.update(d["scores"])
-            seconds += d["wall"]
+            seconds += wall
         prob = [data[n]["prob"] for n in names]
-        if not all(0 <= v <= 1 and math.isfinite(data[n]["value"]) for v, n in zip(prob, names)):
-            raise ValueError(t)
         scores[arm] = data
         auc, ef, hits = metrics(prob, y)
         result.update(
@@ -79,6 +92,10 @@ def score(root, t, rows):
     result["max_value_diff"] = max(
         abs(scores["float32"][n]["value"] - scores["fast"][n]["value"]) for n in names
     )
+    # Even finite block times and affinity values can overflow in sums and differences.
+    for metric, value in result.items():
+        if not math.isfinite(value):
+            raise ValueError(f"{t}: non-finite {metric}")
     return result
 
 

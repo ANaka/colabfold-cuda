@@ -60,6 +60,8 @@ def result(p, rc, log):
         if rc:
             raise RuntimeError(f"process exit {rc}")
         data = json.loads(p.read_text())
+        if any(isinstance(data[k], bool) for k in FIELDS):
+            raise ValueError("invalid prediction")
         a, b = [float(data[k]) for k in FIELDS]
         if not (math.isfinite(a) and 0 <= b <= 1):
             raise ValueError("invalid prediction")
@@ -153,8 +155,9 @@ def measure(arm, tmp, rows, args, out, chunk):
                         rc, duration = run(cmd, log, 300)
                         if proc.poll() is not None or rc:
                             raise RuntimeError(f"server error {rc}: {log.read_text()[-600:]}")
-                        if f"3 samples ({arm})" not in log.read_text():
-                            raise RuntimeError(f"Unexpected pocket precision: {n}")
+                        expected = f"5 recycles, 200 steps, 3 samples ({arm})"
+                        if f"second pass, {expected}" not in log.read_text():
+                            raise RuntimeError(f"Unexpected pocket precision: {n} (expected {expected})")
                         scores[n] = result(
                             structure.with_name(structure.stem + "_affinity.json"), rc, prefix.name + ".log"
                         )
