@@ -545,6 +545,15 @@ inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
   }
   return it->second;
 }
+// On Hopper from 513 residues (qt >= 9), pad extra-MSA D=8 heads to 16 to route into WGMMA
+// streamRows16_D16_4x4K while keeping fused lnQkvg64<512> and strided projAdd64<true>.
+#ifndef LF_AF2_EXTRA_D16
+#define LF_AF2_EXTRA_D16 1
+#endif
+#ifndef LF_AF2_EXTRA_D16_MINL
+#define LF_AF2_EXTRA_D16_MINL 513
+#endif
+
 inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                             const float* msaMask, const unsigned char* keep) {
   auto add = [&](auto project) {
@@ -666,18 +675,28 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
     }
     bool ones = msa == t.msa ? t.msaOnes : t.extraOnes;
     // the extra stack's shape (64 channels, eight unpadded heads of eight): the LN and the q/k/v/gate projection in
-    // one pass, and the output projection added into the MSA in one (globalattn.cuh) - where room allows all its rows
+    // one pass, and the output projection added into the MSA in one (globalattn.cuh) - where room allows all its rows.
     if (C == ga::C && H == ga::H && D == ga::D) {
       const float* keyMask = ones ? nullptr : msaMask;
-      AttnW w = attnWeights(R + "/attention", blk, C, flashNarrow(keyMask));
+      const size_t need16 = (rows + 128) * 4 * (size_t)(ga::H * 16) * 2 + rows * (size_t)(ga::H * 16) * 2;
+      const bool hopD16 = LF_AF2_EXTRA_D16 && hopperKernels() && !keyMask && L >= LF_AF2_EXTRA_D16_MINL && rowsN >= 32
+                          && need16 <= cardBytes() / 6
+                          && (!AF2_TIGHT || roomFor(need16, { "fatt.qkvg", "fatt.o", "fatt.tmp" }));
+      AttnW w = attnWeights(R + "/attention", blk, C, hopD16 ? false : flashNarrow(keyMask));
       const int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
       const size_t need = (rows + 128) * 4 * Wp * 2 + rows * Wp * 2;
-      if (Wp == ga::H * ga::D && (!AF2_TIGHT || roomFor(need, { "fatt.qkvg", "fatt.o", "fatt.tmp" }))) {
+      if ((hopD16 && Wp == ga::H * 16) || (Wp == ga::H * ga::D && (!AF2_TIGHT || roomFor(need, { "fatt.qkvg", "fatt.o", "fatt.tmp" })))) {
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-        lnQkvg64(msa, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk), w.qkvg, w.qkvgBias, qkvg, 0, rows);
+        if (Wp == ga::H * 16)
+          lnQkvg64<512>(msa, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk), w.qkvg, w.qkvgBias, qkvg, 0, rows);
+        else
+          lnQkvg64<256>(msa, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk), w.qkvg, w.qkvgBias, qkvg, 0, rows);
         half* o = scratch<half>("fatt.o", rows * Wp);
         flashGrid<half>(qkvg, bias, stride, keyMask, o, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
-        add([&](float* dst) { projAdd64(o, w.out, P(R + "/attention/output_b", blk), dst, rows); });
+        add([&](float* dst) {
+          if (Wp == ga::H * 16) projAdd64<true>(o, w.out, P(R + "/attention/output_b", blk), dst, rows);
+          else projAdd64<false>(o, w.out, P(R + "/attention/output_b", blk), dst, rows);
+        });
         return;
       }
     }
