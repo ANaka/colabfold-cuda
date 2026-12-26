@@ -1510,6 +1510,7 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
 }
 
 #include "trouti8.cuh"        // (--fp8 on an Ampere card, 256 to 512 channels: the INT8 tensor cores)
+#include "triout80.cuh"       // (wide-pair Ampere sm_80..88 triOut: zero-spill register-fused I8 & F16)
 // the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in 40aeaf6)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
@@ -1533,9 +1534,22 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   const bool useLive = std::is_same_v<TP, __nv_bfloat16> && C >= 256 && K < C && K > 0 && (K % 64 == 0);
   // (and at 512 channels - IntelliFold-2 - two blocks an SM: 1.21x of the f16 form at 256 tokens, 1.33x at 512, 1.40x at 1,024)
   // (and at 384 - OpenDDE - and Mol-1's 320 and 448)
+#if LF_TRIOUT80_I8
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
+        triout80::runI8<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+#endif
   if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16>)
     if (tc && !rm.T && (!rm.J || !rm.stride || rm.stride == rm.size) && !wtIn && !ob && (K == C || useLive) &&
         to8::run<T2, C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+#if LF_TRIOUT80_F16 && !LF_REG_STAGES
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+                WARPS == 4 && (NCO == 16 || NCO == 32) &&
+                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
+        triout80::runF16<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+#endif
   constexpr int R = 16 * WARPS;
 #if LF_TRIOUT_VST12 && !LF_REG_STAGES
   if constexpr ((C == 128 || C == 256 || C == 320 || C == 384 || C == 448) &&
