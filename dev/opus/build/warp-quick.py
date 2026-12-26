@@ -1066,7 +1066,10 @@ def route_gt_calls(wd, main, externals, resident, output, flash=False):
         if not flash:
             return name(i) == b".text." + GT_LAUNCHER.encode()
         nm = name(i).decode("ascii", "replace")
-        return nm.startswith(".text.") and bool(FLASH_LAUNCHER.match(nm[6:]))
+        # C295 can query occupancy and set the per-kernel SMEM limit in a separate helper.
+        return nm.startswith(".text.") and (
+            FLASH_LAUNCHER.match(nm[6:]) or re.fullmatch(r"_ZN4fl9011q6FoldCl2OkILi2ELi[45]EEEbj", nm[6:])
+        )
 
     sections = [v for i,v in enumerate(table) if v[1] == 4 and 0 < v[7] < count and launcher(v[7])
                 and name(i) == b".rela"+name(v[7])]
@@ -5122,9 +5125,11 @@ def relink(args):
                 q6 = re.fullmatch(r"flash90K_q6Fold<2,([45])>", v["label"])
                 if q6:
                     caller = f"_ZN4fl9015launchQ6FoldCl2ILi2ELi{q6[1]}EEEbRKNS_6ParamsEj"
-                    require(set(v["host_references"]) == {caller}, "Unexpected q6Fold caller")
-                require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
-                        "Unexpected flash90K caller")
+                    setup = f"_ZN4fl9011q6FoldCl2OkILi2ELi{q6[1]}EEEbj"
+                    require({caller} <= set(v["host_references"]) <= {caller, setup}, "Unexpected q6Fold caller")
+                else:
+                    require(all(FLASH_LAUNCHER.match(h) for h in v["host_references"]),
+                            "Unexpected flash90K caller")
                 require(any(h != "_ZN4fl9015fl90Hacc16Cl2OkEi" for h in v["host_references"]),
                         "Found only the CL2 occupancy check, missing flash90K launch")
                 v["in_main"] = v["old"] in gates
