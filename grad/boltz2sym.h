@@ -200,19 +200,31 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
     }
     const auto& namings = pit->second;
     if (namings.empty() || namings[0].empty()) continue;
-    const size_t width = namings[0].size();
-    std::vector<const std::vector<std::string>*> valid;
-    for (const auto& nm : namings) if (nm.size() == width) valid.push_back(&nm);
-    if (valid.empty()) continue;
+    // Reject malformed rows before they can remove columns from valid alternatives.
+    const auto& ref = namings[0];
+    const size_t width = ref.size();
+    std::vector<std::string> names = ref, sorted;
+    std::sort(names.begin(), names.end());
+    if (std::adjacent_find(names.begin(), names.end()) != names.end()) continue;
+    std::vector<const std::vector<std::string>*> valid{&ref};
+    for (size_t r = 1; r < namings.size(); ++r) {
+      if (namings[r].size() != width) continue;
+      sorted = namings[r];
+      std::sort(sorted.begin(), sorted.end());
+      if (sorted == names) valid.push_back(&namings[r]);
+    }
     std::vector<size_t> cols;
+    std::set<std::string> retained;
     for (size_t q = 0; q < width; ++q) {
       bool all = true;
       for (const auto* nm : valid) all = all && byName.count((*nm)[q]);
-      if (all) cols.push_back(q);
+      if (all) { cols.push_back(q); retained.insert(ref[q]); }
     }
     std::vector<Alt> alts;
     for (const auto* nm : valid) {
-      Alt a; for (size_t q : cols) a.push_back({byName[(*valid[0])[q]], byName[(*nm)[q]]});
+      // A full permutation is still one on the crop only if every source is also a destination.
+      if (!std::all_of(cols.begin(), cols.end(), [&](size_t q) { return retained.count((*nm)[q]); })) continue;
+      Alt a; for (size_t q : cols) a.push_back({byName.at(ref[q]), byName.at((*nm)[q])});
       alts.push_back(a);
     }
     if (!cols.empty()) groups.push_back(alts);
