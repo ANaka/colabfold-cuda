@@ -14,7 +14,8 @@ Summed durations count overlap. --seq reports only time uncovered by earlier row
 even those before the displayed sequence. --seq selects the middle match in the
 trace or the specified window. Use one GPU and process. The reader checks
 deviceId and globalPid when present, across the whole trace or the explicit
-window before estimating gaps. All streams are pooled in start order (longest
+window before estimating gaps. Every selected kernel must have a name in
+StringIds. All streams are pooled in start order (longest
 first on ties). This excludes idle gaps and cannot establish a critical path
 or predict the savings from removing a kernel.
 
@@ -52,7 +53,7 @@ parser.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
 args = parser.parse_args()
 if args.top < 1:
     parser.error("expected a positive kernel count")
-query = " from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on k.shortName=s.id "
+query = " from CUPTI_ACTIVITY_KIND_KERNEL k left join StringIds s on k.shortName=s.id "
 limits = ()
 times = "k.start, k.end"
 if args.window_ns:
@@ -75,6 +76,8 @@ if not rows:
 for i, key in enumerate(sources, start=6):
     if rows[0][i] is None or any(row[i] != rows[0][i] for row in rows):
         sys.exit(f"expected one non-null {key} in selected kernel intervals")
+if any(row[2] is None for row in rows):
+    sys.exit("kernel shortName missing from StringIds in selected intervals")
 if any(stop < start for start, stop, *_ in rows):
     sys.exit("kernel end precedes start")
 if args.seq:

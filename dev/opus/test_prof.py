@@ -17,7 +17,8 @@ class ProfileTest(unittest.TestCase):
             db.execute("create table StringIds(id, value)")
             db.execute("create table CUPTI_ACTIVITY_KIND_KERNEL(start, end, shortName, gridX, gridY, gridZ)")
             for i, (a, b, name) in enumerate(intervals):
-                db.execute("insert into StringIds values (?,?)", (i, name))
+                if name is not None:
+                    db.execute("insert into StringIds values (?,?)", (i, name))
                 db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (?,?,?,1,1,1)",
                            (a * 1000000, b * 1000000, i))
             for key, values in (("deviceId", devices), ("globalPid", processes)):
@@ -101,6 +102,20 @@ class ProfileTest(unittest.TestCase):
                 self.assertIn("expected one non-null", err.exception.output)
                 out = self.profile(rows, *view, "--window-ns", "10000000", "18000000", **ids)
                 self.assertIn("B='B' x 2", out)
+
+    def test_missing_string_id(self):
+        # An inner join would hide the foreign kernel before the identity check.
+        rows = [(0, 1, None), (1, 3, "A"), (2, 4, "B")]
+        pid = 7 + (1 << 32)
+        for ids, message in [({"devices": [0, 1, 1]}, "deviceId"),
+                             ({"processes": [7, pid, pid]}, "globalPid"),
+                             ({"processes": [pid] * 3}, "shortName")]:
+            with self.subTest(message=message):
+                with self.assertRaises(subprocess.CalledProcessError) as err:
+                    self.profile(rows, **ids)
+                self.assertIn(message, err.exception.output)
+                out = self.profile(rows, "--joint", "A", "B", "--window-ns", "1000000", "4000000", **ids)
+                self.assertIn("overlap=1000000 union=3000000", out)
 
     def test_sources_in_window(self):
         rows = [(1, 3, "other"), (2, 8, "A"), (3, 9, "B"), (8, 12, "other")]
