@@ -989,7 +989,9 @@ inline bool blocks8(float* pair, const float* mask, int L, int C, const std::str
 // transition (triOutTrans16) on an all-ones-mask BF16 pair, keeping f32 sums (bit-exact with triangle256).
 inline bool blocks16Hopper(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
 #if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
-  if (!(PAIR16 && bf16Mma() && !fp8Tensor() && C == tri90::CZ && tri90::use(L) &&
+  // fp8Tensor() excludes Hopper. When blocks8 declines the first --fp8 pass, leave it
+  // to trunkBlock's triangle8 to collect the product scales for subsequent passes.
+  if (!(PAIR16 && bf16Mma() && !fp8TriHopper() && C == tri90::CZ && tri90::use(L) &&
         tri90::smCount() >= 114 && L >= LF_EF2_OUTIN16_MINL && mask == tri90::ONES_MASK)) return false;
   auto B = [&](int b) { return prefix + "/" + std::to_string(b) + "/"; };
   const int Lp = tri16Ld(L, (L + 15) / 16 * 16);
