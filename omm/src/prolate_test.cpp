@@ -45,6 +45,24 @@ int main() {
   try { omm::Prolate x(5.0, 48, -1); } catch (const std::invalid_argument&) { caughtDeg = true; }
   if (!caughtDeg) { fprintf(stderr, "FAIL: degree=-1 did not throw\n"); return 1; }
 
+  // 4. Tiny nonzero |c| previously overflowed y[0]^2 (e.g. 1e-80) or underflowed c^2 to 0/0 (1e-200) -> NaN.
+  for (double tiny : {1e-80, -1e-80, 1e-200, 1e-16}) {
+    omm::Prolate pt(tiny);
+    if (!std::isfinite(pt.mass) || std::fabs(pt.mass - std::sqrt(2.0)) > 1e-12 ||
+        !std::isfinite(pt.chi(0.25)) || std::fabs(pt.chi(0.25) - 0.5) > 1e-12 ||
+        !std::isfinite(pt.x2()) || std::fabs(pt.x2() - 1.0 / 3.0) > 1e-12) {
+      fprintf(stderr, "FAIL: Prolate(%g) produced non-finite or wrong output (mass=%g)\n", tiny, pt.mass);
+      return 1;
+    }
+  }
+
+  // 5. Huge finite |c| whose c^2 overflows double must throw invalid_argument instead of silently producing NaNs.
+  for (double huge : {1e200, -1e200}) {
+    bool caughtHuge = false;
+    try { omm::Prolate ph(huge); } catch (const std::invalid_argument&) { caughtHuge = true; }
+    if (!caughtHuge) { fprintf(stderr, "FAIL: Prolate(%g) did not throw\n", huge); return 1; }
+  }
+
   printf("PASS prolate_test\n");
   return 0;
 }
