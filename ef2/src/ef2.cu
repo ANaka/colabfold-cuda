@@ -25,8 +25,14 @@
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "small_walk.cuh"
-#include "atoms.cuh"
 #include "trunk.cuh"
+#ifndef LF_EF2_ATOM_FUSED
+#define LF_EF2_ATOM_FUSED 1  // (Hopper: an atom block in three kernels where it was nine; --define=LF_EF2_ATOM_FUSED=0 for the nine)
+#endif
+#if LF_EF2_ATOM_FUSED
+#include "atomffn90.cuh"
+#endif
+#include "atoms.cuh"
 #include "msa.cuh"
 #include "sampler.cuh"
 #include "confidence.cuh"
