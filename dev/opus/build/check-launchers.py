@@ -26,25 +26,35 @@ def extract(q, files, route):
     return q["stage_dispatch"](files, route)[0]
 
 
-def compile_object(q, toolchain, host):
+def compile_object(q, toolchain, host, bank=None):
     """Compile one generated translation unit with the quick builder's flags."""
     with tempfile.TemporaryDirectory(prefix="warp-check-") as tmp:
         cu = Path(tmp, "launcher.cu")
         obj = Path(tmp, "launcher.o")
         cu.write_text(q["launcher_diagnostics"](host), encoding="utf-8")
         try:
-            q["capture"]([toolchain.nvcc, *toolchain.flags, "-c", str(cu), "-o", str(obj)])
+            if bank is None:
+                q["capture"]([toolchain.nvcc, *toolchain.flags, "-c", str(cu), "-o", str(obj)])
+            else:
+                bank.compile(toolchain, cu, obj, Path(tmp, "host.log"))
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(exc.output.strip() or f"nvcc exited {exc.returncode}") from exc
+        except RuntimeError as exc:
+            report = Path(tmp, "host.log")
+            if report.is_file():
+                raise RuntimeError(report.read_text(errors="replace").strip() or str(exc)) from exc
+            raise
         if not obj.is_file() or not obj.stat().st_size:
             raise RuntimeError("nvcc produced no launcher object")
 
 
-def compile_launcher(src, base, route, cache):
+def compile_launcher(src, base, route, cache, object_cache=None):
     cmd = [
         sys.executable, "-B", str(QUICK), "--src", str(src), "--relink", str(base),
         "--cache", str(cache), "--dispatcher", route, "--list",
     ]
+    if object_cache:
+        cmd.extend(["--object-cache", str(object_cache)])
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if proc.returncode:
         raise RuntimeError(proc.stdout.strip() or f"launcher compiler exited {proc.returncode}")
@@ -56,11 +66,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", type=Path, default=HERE.parents[2], help="Checkout root")
     parser.add_argument("--dispatcher", action="append", choices=routes, help="Limit checks. Repeat to combine.")
+    parser.add_argument("--object-cache", type=Path, help="Reuse warp-quick launcher objects in a private directory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compile", action="store_true", help="Compile generated launchers without a split or GPU")
     mode.add_argument("--relink", type=Path, help="Also compile launcher listings against this matching split")
     args = parser.parse_args()
+    if args.object_cache and not (args.compile or args.relink):
+        parser.error("--object-cache requires --compile or --relink")
     chosen = list(dict.fromkeys(args.dispatcher or routes))
+    bank = None
     try:
         src = args.src.resolve(strict=True)
         files = q["snapshot"](src)
@@ -70,23 +84,38 @@ def main():
             base = args.relink.resolve(strict=True)
             if files != q["snapshot"](base):
                 parser.error("Split and source files differ. Use a matching split or omit --relink.")
+        if args.object_cache:
+            args.object_cache = args.object_cache.expanduser().absolute()
+            dest = args.object_cache.resolve()
+            trees = (src, base) if args.relink else (src,)
+            for tree in trees:
+                if dest == tree or tree in dest.parents or dest in tree.parents:
+                    parser.error("Choose a separate private object cache outside the source and split")
+            if args.compile:
+                bank = q["ObjectBank"](args.object_cache)
     except subprocess.CalledProcessError as exc:
         parser.error(exc.output.strip() or str(exc))
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
 
     failed = []
-    for route in chosen:
-        try:
-            host = extract(q, files, route)
-            if args.compile:
-                compile_object(q, toolchain, host)
-            elif args.relink:
-                with tempfile.TemporaryDirectory(prefix="warp-check-") as tmp:
-                    compile_launcher(src, base, route, Path(tmp) / "cache")
-        except (ValueError, KeyError, IndexError, OSError, RuntimeError) as exc:
-            print(f"{route} failed. {exc}", file=sys.stderr)
-            failed.append(route)
+    try:
+        for route in chosen:
+            try:
+                host = extract(q, files, route)
+                if args.compile:
+                    compile_object(q, toolchain, host, bank)
+                elif args.relink:
+                    with tempfile.TemporaryDirectory(prefix="warp-check-") as tmp:
+                        compile_launcher(src, base, route, Path(tmp) / "cache", args.object_cache)
+            except (ValueError, KeyError, IndexError, OSError, RuntimeError) as exc:
+                print(f"{route} failed. {exc}", file=sys.stderr)
+                failed.append(route)
+    finally:
+        if bank is not None:
+            bank.close()
+    if bank is not None:
+        print(f"Reused {bank.hit} of {len(chosen)} launcher objects from cache.")
     action = "extraction and host listing" if args.relink else "extraction"
     if args.compile:
         action = "extraction and object compilation"

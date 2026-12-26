@@ -18,12 +18,19 @@ A successful parse alone cannot establish that the generated CUDA compiles.
 
 Run `python3 -B "$tools/check-launchers.py" --compile` to catch missing declarations
 in the generated host code. This needs `nvcc`, `g++`, `nm` and `cuobjdump` on PATH.
-It uses the quick builder's compiler flags and discards each object after compilation.
+It uses the quick builder's compiler flags and discards each object by default.
 No GPU or prebuilt split is needed. Repeat `--dispatcher` to select several routes.
 
 Object compilation alone cannot check split compatibility or resolve external symbols.
 Use `--relink /path/to/split` for the full launcher listing checks against a matching
 split. A final link is still needed to verify symbol resolution.
+
+For repeated checks, pass the same optional `--object-cache /path/to/objects` to
+`--compile`, `--relink` and later `warp-quick.py --relink` calls. A hit skips
+host compilation. The checker still extracts each selected launcher and `--relink`
+checks each listing against the matching split. Keep the cache outside the source
+and split directories. See the [cache notes](#rebuild-a-kernel) below. Omit the
+option for a fresh compiler check.
 
 To test launch geometry in the six flash dispatchers, run `python3 -B dev/opus/build/check-flash-bounds.py`.
 This needs a C++17 compiler but no GPU or CUDA toolkit. It uses CPU stand-ins to check that only
