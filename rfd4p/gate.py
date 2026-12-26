@@ -134,10 +134,15 @@ def job_path(job):
     sys.exit(f"no job {job} in {os.path.relpath(JOBS, REPO)}")
 
 
+def design_outputs(out):
+    """Return this case's own numbered structure outputs (out plus out's stem_* siblings)."""
+    stem, ext = os.path.splitext(out)
+    return sorted(([out] if os.path.isfile(out) else []) + glob.glob(f"{stem}_*{ext}"))
+
+
 def cleanup_outputs(out, metrics=None):
     """Remove only this case's own numbered structure/metrics outputs, never sibling prefix-matching cases."""
-    stem, ext = os.path.splitext(out)
-    targets = [out] + glob.glob(f"{stem}_*{ext}")
+    targets = design_outputs(out)
     if metrics:
         mstem, mext = os.path.splitext(metrics)
         targets += [metrics] + glob.glob(f"{mstem}_*{mext}")
@@ -215,16 +220,33 @@ def case_name(job):
 def validate_only(only):
     if only is None:
         return
+    if not only:
+        sys.exit("empty --only target")
     valid = {"designs", "coverage", "checks", "refusals"} | {case_name(j) for j in DESIGNS + COVERAGE}
     unknown = [x for x in only if x not in valid]
     if unknown:
         sys.exit(f"unknown --only target(s): {', '.join(unknown)}")
 
 
+def parse_only(argv):
+    flags = [a for a in argv[1:] if a == "--only" or a.startswith("--only=")]
+    if not flags:
+        return None
+    if len(flags) > 1:
+        sys.exit("duplicate --only flag")
+    if flags[0] == "--only":
+        sys.exit("--only requires a value (--only=name[,name...])")
+    raw = flags[0].split("=", 1)[1]
+    parts = raw.split(",")
+    if not raw or any(not p for p in parts):
+        sys.exit(f"invalid --only target(s): {raw!r}")
+    validate_only(parts)
+    return parts
+
+
 def main():
     write = "--write" in sys.argv
-    only = [x for x in option("only").split(",") if x] if option("only") else None
-    validate_only(only)
+    only = parse_only(sys.argv)
     bundle = option("weights", os.path.expanduser("~/.cache/localfold/af3am-rfd4p"))
     if not option("weights"):    # (the default: fetched as a user's first run fetches it)
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "fetch-weights"), "rfd4p"], check=True)
@@ -285,36 +307,37 @@ def main():
 
     if wanted("checks", "checks"):
         # two chains, in both formats (the writer once put every atom in chain A)
-        seen = {}
+        seen, pair_ok = {}, True
         for ext in ("pdb", "cif"):
             out = os.path.join(TMP, f"pair.{ext}")
-            design(bundle, job_path("gate-pair"), out)
+            _, code = design(bundle, job_path("gate-pair"), out)
+            pair_ok = pair_ok and code == 0
             text = open(out).read() if os.path.exists(out) else ""
             seen[ext] = sorted({ln[21] for ln in text.splitlines() if ln.startswith("ATOM")} if ext == "pdb" else
                                {ln.split()[6] for ln in text.splitlines() if ln.startswith("ATOM ")})
-        ok = seen.get("pdb") == ["A", "B"] and seen.get("cif") == ["A", "B"]
+        ok = pair_ok and seen.get("pdb") == ["A", "B"] and seen.get("cif") == ["A", "B"]
         failed += not ok
         print(f"{'chains':32s} a two-chain job writes {seen.get('pdb')} as PDB and {seen.get('cif')} as mmCIF  "
               f"{'ok' if ok else 'WRONG'}", flush=True)
         # --designs=3: three different proteins, each a chain (one noise stream replayed would pass every geometry check)
         out = os.path.join(TMP, "campaign.pdb")
-        design(bundle, job_path("gate-fold"), out, "--designs=3")
-        made = sorted(glob.glob(os.path.join(TMP, "campaign*.pdb")))
+        _, code = design(bundle, job_path("gate-fold"), out, "--designs=3")
+        made = design_outputs(out)
         chains = all((lambda s: s and 3.4 <= sum(s) / len(s) <= 4.1)(ca_steps(f)) for f in made)
         texts = [open(f).read() for f in made]
-        ok = len(made) == 3 and chains and len(set(texts)) == 3
+        ok = code == 0 and len(made) == 3 and chains and len(set(texts)) == 3
         failed += not ok
         print(f"{'designs=3':32s} wrote {len(made)} structures, "
               f"{'all different and all chains  ok' if ok else 'NOT 3 DIFFERENT CHAINS  WRONG'}", flush=True)
         # an unindexed motif: only its 72 indexed tokens are written, none UNK, and the binary says what it wrote
         out = os.path.join(TMP, "unindexed-count.pdb")
-        text, _ = design(bundle, job_path("gate-unindexed"), out)
+        text, code = design(bundle, job_path("gate-unindexed"), out)
         rows = [ln for ln in atoms(out) if ln.startswith("ATOM")]
         residues = len({ln[22:26] for ln in rows})
         unk = sum(1 for ln in rows if ln[17:20].strip() == "UNK")
         m = re.search(r"generated (\d+) residues, (\d+) atoms", text)
         said = (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
-        ok = residues == 72 and unk == 0 and said == (residues, len(rows))
+        ok = code == 0 and residues == 72 and unk == 0 and said == (residues, len(rows))
         failed += not ok
         print(f"{'unindexed':32s} {residues} residues, {unk} UNK, said {said} wrote {(residues, len(rows))}  "
               f"{'ok' if ok else 'WRONG'}", flush=True)
