@@ -336,9 +336,10 @@ OF90_DEVI void decodeTile2D(int tile, int nI, int nJ, int& ib, int& jb) {
 }
 #endif
 
-// Tiled FP16 transposed OPM front-end: 1 CTA = 1 iBlk (BT=8 adjacent tokens) x RS=64 MSA rows.
-// Writes Lt16[(iBlk*4+cb)*64 + cl*8 + iLo][Sp] and Rt16[tok*32 + e][Sp] directly with 128B full-line stores,
-// zero-filling padded tokens >= n and padded MSA rows >= S. Supports LN_GIVEN and DUAL (lnAttOut).
+// Tiled FP16/FP8 transposed OPM front-end: 1 CTA = 1 iBlk (BT=8 adjacent tokens) x RS=64 MSA rows.
+// Writes Lt[(iBlk*4+cb)*64 + cl*8 + iLo][Sp] and Rt[tok*32 + e][Sp] directly with 128B full-line stores,
+// zero-filling padded tokens >= n and padded MSA rows >= S. Supports LN_GIVEN, DUAL (lnAttOut), and
+// optional projection biases bL/bR (applied to the f32 accumulator before mask and scale).
 template <int CM8, bool LN_GIVEN, bool DUAL = false>
 constexpr size_t SMEM_IN16 =
     (size_t)CM8 * (2 * 32 * 2 + 16)
@@ -355,7 +356,8 @@ inK16Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
            void* __restrict__ LtOut, void* __restrict__ RtOut,
            int S, int Sp, int n,
            half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
-           float scaleL = 1.f, float scaleR = 1.f) {
+           float scaleL = 1.f, float scaleR = 1.f,
+           const float* __restrict__ bL = nullptr, const float* __restrict__ bR = nullptr) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BT = 8, R = 64, O = 32, NC = 64, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16, TSTR = R + 8, TSTR8 = R + 16;
   constexpr int NST = LN_GIVEN ? 2 : 1;
@@ -528,19 +530,24 @@ inK16Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
       const int c = nt * 8 + tig * 2;
       const int side = c >= O ? 1 : 0, cc = c & (O - 1);
       const float ma = side ? maR : maL, mb = side ? mbR : mbL;
+      float v0 = acc[nt][0], v1 = acc[nt][1], v2 = acc[nt][2], v3 = acc[nt][3];
+      if (const float* b = side ? bR : bL) {
+        const float bv0 = __ldg(b + cc), bv1 = __ldg(b + cc + 1);
+        v0 += bv0; v1 += bv1; v2 += bv0; v3 += bv1;
+      }
       if constexpr (E8) {
         uint8_t* base = sT8 + (side * O + cc) * TSTR8;
-        __nv_fp8_e4m3 e0(acc[nt][0] * ma), e1(acc[nt][1] * ma), e2(acc[nt][2] * mb), e3(acc[nt][3] * mb);
+        __nv_fp8_e4m3 e0(v0 * ma), e1(v1 * ma), e2(v2 * mb), e3(v3 * mb);
         base[sa]             = *reinterpret_cast<const uint8_t*>(&e0);
         base[TSTR8 + sa]     = *reinterpret_cast<const uint8_t*>(&e1);
         base[sb_row]         = *reinterpret_cast<const uint8_t*>(&e2);
         base[TSTR8 + sb_row] = *reinterpret_cast<const uint8_t*>(&e3);
       } else {
         half* base = sT + (side * O + cc) * TSTR;
-        base[sa]            = __float2half_rn(acc[nt][0] * ma);
-        base[TSTR + sa]     = __float2half_rn(acc[nt][1] * ma);
-        base[sb_row]        = __float2half_rn(acc[nt][2] * mb);
-        base[TSTR + sb_row] = __float2half_rn(acc[nt][3] * mb);
+        base[sa]            = __float2half_rn(v0 * ma);
+        base[TSTR + sa]     = __float2half_rn(v1 * ma);
+        base[sb_row]        = __float2half_rn(v2 * mb);
+        base[TSTR + sb_row] = __float2half_rn(v3 * mb);
       }
     }
     __syncthreads();
@@ -1439,7 +1446,8 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
               half* Lt16, half* Rt16, int S, int Sp, int n, int Cm,
               half* lnAtt, const float* lnS1, const float* lnO1,
               cudaStream_t stream, bool usePdl,
-              int nPad, float scaleL, float scaleR) {
+              int nPad, float scaleL, float scaleR,
+              const float* bL, const float* bR) {
   static const bool init = [] {
     cudaFuncSetAttribute(inK16Tiled<64, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(inK16Tiled<64, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -1452,19 +1460,19 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
   const dim3 grid((unsigned)(np / 8), (unsigned)(Sp / 64));
   if (lnAtt && !lnIn && Cm == 64) {
     lf_tu::launchPdl(inK16Tiled<64, false, true>, grid, dim3(128), SMEM_IN16<64, false, true>, stream, usePdl,
-                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, lnAtt, lnS1, lnO1, scaleL, scaleR);
+                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, lnAtt, lnS1, lnO1, scaleL, scaleR, bL, bR);
   } else if (lnIn && Cm == 192) {
     lf_tu::launchPdl(inK16Tiled<192, true, false>, grid, dim3(128), SMEM_IN16<192, true, false>, stream, usePdl,
-                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR, bL, bR);
   } else if (lnIn && Cm == 128) {
     lf_tu::launchPdl(inK16Tiled<128, true, false>, grid, dim3(128), SMEM_IN16<128, true, false>, stream, usePdl,
-                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR, bL, bR);
   } else if (lnIn) {
     lf_tu::launchPdl(inK16Tiled<64, true, false>, grid, dim3(128), SMEM_IN16<64, true, false>, stream, usePdl,
-                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR, bL, bR);
   } else {
     lf_tu::launchPdl(inK16Tiled<64, false, false>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
-                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR, bL, bR);
   }
 }
 
@@ -1529,7 +1537,8 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
                const half* wl, const half* wr, const float* mask,
                uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8,
                half* lnAtt, const float* lnS1, const float* lnO1,
-               cudaStream_t stream, bool usePdl, int nPad) {
+               cudaStream_t stream, bool usePdl, int nPad,
+               const float* bL, const float* bR) {
   static const bool init = [] {
     cudaFuncSetAttribute(inK16Tiled<64, false, true, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(inK16Tiled<64, false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -1542,19 +1551,19 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
   const dim3 grid((unsigned)(np / 8), (unsigned)(Sp / 64));
   if (lnAtt && !lnIn && Cm == 64) {
     lf_tu::launchPdl(inK16Tiled<64, false, true, true>, grid, dim3(128), SMEM_IN16<64, false, true>, stream, usePdl,
-                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, lnAtt, lnS1, lnO1, scale8, scale8);
+                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, lnAtt, lnS1, lnO1, scale8, scale8, bL, bR);
   } else if (lnIn && Cm == 192) {
     lf_tu::launchPdl(inK16Tiled<192, true, false, true>, grid, dim3(128), SMEM_IN16<192, true, false>, stream, usePdl,
-                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8);
+                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8, bL, bR);
   } else if (lnIn && Cm == 128) {
     lf_tu::launchPdl(inK16Tiled<128, true, false, true>, grid, dim3(128), SMEM_IN16<128, true, false>, stream, usePdl,
-                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8);
+                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8, bL, bR);
   } else if (lnIn) {
     lf_tu::launchPdl(inK16Tiled<64, true, false, true>, grid, dim3(128), SMEM_IN16<64, true, false>, stream, usePdl,
-                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8);
+                     msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8, bL, bR);
   } else {
     lf_tu::launchPdl(inK16Tiled<64, false, false, true>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
-                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8);
+                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8, bL, bR);
   }
 }
 
