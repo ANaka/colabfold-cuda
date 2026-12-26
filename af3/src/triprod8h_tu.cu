@@ -526,9 +526,9 @@ void launchProd(const F8* a, const F8* b, __nv_bfloat16* p, int np, int ld, size
   if (np <= 0 || C <= 0) return;
   constexpr int BM = 128, BN = 128;
   const int tilesM = (np + BM - 1) / BM;
-  const int tm = ((np + tilesM - 1) / tilesM + 15) / 16 * 16;
+  const int tm = BM;
   const int tilesN = (np + BN - 1) / BN;
-  const int tn = ((np + tilesN - 1) / tilesN + 15) / 16 * 16;
+  const int tn = BN;
   triProd8hK<<<(unsigned)(C * tilesM * tilesN), 256, smemProd(), stream>>>(
       a, b, p, np, ld, csA, ldC, csC, alpha, epi, tm, tn, tilesM, tilesN, pvOvf);
 }

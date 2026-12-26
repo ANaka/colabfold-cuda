@@ -46,7 +46,7 @@ __device__ __forceinline__ bool finiteOut(float v) {
 #if LF_PAIR_FP16
   return fabsf(v) <= 65504.f;
 #else
-  return isfinite(v);
+  return fabsf(v) < 0x1.ffp127f;   // (from here f2p rounds to a BF16 infinity)
 #endif
 }
 __device__ __forceinline__ float siluT(float x) {
@@ -360,7 +360,7 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
 
       auto quantStore8 = [&](int idx8, const float (&v)[8], const float (&sc)[8], const float (&of)[8], bool activeCol) {
         float y[8];
-        bool nf = false;
+        bool nf = !isfinite(qd);
         if (liveRow && activeCol) {
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
@@ -552,10 +552,10 @@ mx8Wide1PassK(const __grid_constant__ CUtensorMap tmW1, const __grid_constant__ 
       storeHRow(rl1, 2, ihi);
     }
     auto pairBar = [&]() {
-      if (wm == 0)      asm volatile("bar.sync 1, 64;\n" ::: "memory");
-      else if (wm == 1) asm volatile("bar.sync 2, 64;\n" ::: "memory");
-      else if (wm == 2) asm volatile("bar.sync 3, 64;\n" ::: "memory");
-      else              asm volatile("bar.sync 4, 64;\n" ::: "memory");
+      if (wm == 0)      asm volatile("barrier.cta.sync 1, 64;\n" ::: "memory");
+      else if (wm == 1) asm volatile("barrier.cta.sync 2, 64;\n" ::: "memory");
+      else if (wm == 2) asm volatile("barrier.cta.sync 3, 64;\n" ::: "memory");
+      else              asm volatile("barrier.cta.sync 4, 64;\n" ::: "memory");
     };
     pairBar();
 
@@ -778,7 +778,7 @@ lnQuantWide12K(const P16* __restrict__ x, uint8_t* __restrict__ X8, uint16_t* __
 
   auto quant8 = [&](int idx8, const float (&v)[8], bool activeCol) {
     float y[8];
-    bool nf = false;
+    bool nf = !isfinite(qd);
     if (activeCol) {
       const int c = idx8 * 8;
       const float4 s0 = __ldg(reinterpret_cast<const float4*>(sc + c));
