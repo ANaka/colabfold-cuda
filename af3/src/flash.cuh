@@ -2727,25 +2727,31 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #ifndef LF_FLASH8H_SM12
 #define LF_FLASH8H_SM12 1
 #endif
-// flash8hSm12K's last key tile apart from the loop, and its padding not computed (sm_120, where it was measured), as flash8's
-// (LF_F8_LAST): the same bytes. -DLF_F8H_LAST=0: as before
+// flash8hSm12K's last key tile apart from the loop, and its padding not computed (sm_89, sm_120), as flash8's
+// (LF_F8_LAST): the same bytes. -DLF_F8H_LAST=0 / -DLF_F8H_LAST_SM89=0: as before
 #ifndef LF_F8H_LAST
 #define LF_F8H_LAST 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8H_LAST
+#ifndef LF_F8H_LAST_SM89
+#define LF_F8H_LAST_SM89 1
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_LAST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_LAST
 #define F8H_LAST 1
 #define F8H_NEXT return
 #else
 #define F8H_LAST 0
 #define F8H_NEXT continue
 #endif
-// LF_F8H_HOIST (sm_120, flash8hSm12K with F8H_LAST): a thread issues two bias, two K and two V chunks a tile; their stage
+// LF_F8H_HOIST (sm_89, sm_120, flash8hSm12K with F8H_LAST): a thread issues two bias, two K and two V chunks a tile; their stage
 // offsets and first sources are made once before the loop and a tile adds its j0, and the loop's tiles (never the last)
-// issue without a test. The same copies, the same bytes. -DLF_F8H_HOIST=0: as before
+// issue without a test. The same copies, the same bytes. -DLF_F8H_HOIST=0 / -DLF_F8H_HOIST_SM89=0: as before
 #ifndef LF_F8H_HOIST
 #define LF_F8H_HOIST 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8H_HOIST && F8H_LAST
+#ifndef LF_F8H_HOIST_SM89
+#define LF_F8H_HOIST_SM89 1
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_HOIST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_HOIST && F8H_LAST
 #define F8H_HOIST 1
 #else
 #define F8H_HOIST 0
