@@ -1866,9 +1866,9 @@ flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 
   uint32_t o[MT][4][2] = {};
   float lsum0[MT] = {}, lsum2[MT] = {};
-  __half2 mxh[MT], thr[MT], hn[MT][2];
+  __half2 mxh[MT], hm[MT][2];
 #pragma unroll
-  for (int mt = 0; mt < MT; ++mt) mxh[mt] = thr[mt] = hn[mt][0] = hn[mt][1] = asH2(0xFBFFFBFFu);
+  for (int mt = 0; mt < MT; ++mt) mxh[mt] = hm[mt][0] = hm[mt][1] = asH2(0xFBFFFBFFu);
   const __half2 h4 = __float2half2_rn(LF_SPEC_RISE16), h8 = __float2half2_rn(8.f);
 
   auto computeTile = [&](int st, bool isFirst, bool isLast, int j0) {
@@ -1918,7 +1918,7 @@ flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 #pragma unroll
       for (int nt = 1; nt < 8; ++nt) { x0 = __hmax2(x0, asH2(sh[mt][nt][0])); x1 = __hmax2(x1, asH2(sh[mt][nt][1])); }
       bm[mt] = asU32(__hmax2(asH2(__byte_perm(asU32(x0), asU32(x1), 0x5410u)), asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
-      overBits |= asU32(__hgt2(asH2(bm[mt]), thr[mt]));
+      overBits |= asU32(__hgt2(__hsub2(asH2(bm[mt]), mxh[mt]), h4));
     }
     if (isFirst || __any_sync(~0u, overBits != 0u)) {
 #pragma unroll
@@ -1939,10 +1939,10 @@ flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
           const float2 cf = __half22float2(asH2(sc2));
           lsum0[mt] *= cf.x; lsum2[mt] *= cf.y;
         }
-        mxh[mt] = nm; thr[mt] = __hadd2(nm, h4);
-        const uint32_t hnp = asU32(__hadd2(nm, h8));
-        hn[mt][0] = asH2(__byte_perm(hnp, hnp, 0x1010u));
-        hn[mt][1] = asH2(__byte_perm(hnp, hnp, 0x3232u));
+        mxh[mt] = nm;
+        const uint32_t nmu = asU32(nm);
+        hm[mt][0] = asH2(__byte_perm(nmu, nmu, 0x1010u));
+        hm[mt][1] = asH2(__byte_perm(nmu, nmu, 0x3232u));
       }
     }
 
@@ -1952,10 +1952,11 @@ flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
       uint32_t pa[MT][4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        pa[mt][0] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][0]),     hn[mt][0])));
-        pa[mt][1] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][1]),     hn[mt][1])));
-        pa[mt][2] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][0]), hn[mt][0])));
-        pa[mt][3] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hn[mt][1])));
+        // Subtract mxh first, then 8: avoids FP16 rounding drift in half(mxh + 8) across ULP boundaries (e.g. 8188+8 -> 8192 vs 8192+8 -> 8200).
+        pa[mt][0] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][0]),     hm[mt][0]), h8)));
+        pa[mt][1] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][1]),     hm[mt][1]), h8)));
+        pa[mt][2] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][0]), hm[mt][0]), h8)));
+        pa[mt][3] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][1]), hm[mt][1]), h8)));
         mma16816h(lshTile[mt], pa[mt], ONES_H2, ONES_H2);
       }
 #pragma unroll
