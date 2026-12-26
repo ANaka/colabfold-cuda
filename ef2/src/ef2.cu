@@ -214,7 +214,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   std::chrono::steady_clock::time_point t0;
   if (loadPair) {
-    EF2_Z16 = false; EF2_SPLIT = false; EF2_ZS = nullptr; EF2_PASS_MSA = nullptr;
+    EF2_Z16 = false; EF2_SPLIT = false; EF2_ZS = nullptr; EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
     say("ESMFold2: %d tokens, %d atoms (trunk bypassed)\n", T, A);
     sInputs = dalloc((size_t)T * Si);
     t0 = std::chrono::steady_clock::now();
@@ -422,9 +422,27 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     CK(cudaStreamSynchronize(STREAM));
   } else {
     zi = dalloc((size_t)T * T * C);
+    // the full ESMFold2 with its trunk's pair bf16: z_init and the encoder's pair are the two halves of zi, bf16 (msa.cuh, encodePass)
+    const bool zi16 = LF_EF2_ZI16 && parcae && hasMsaEncoder() && !check && !lmHost && (int)M.meta("meta/lmEncoderBlocks") > 0 &&
+                      (int)M.meta("meta/blocks") > 0 && msa16::on(T, C, (int)M.meta("meta/msaChannels"), false);
+    if (zi16) {
+      auto m0 = std::chrono::steady_clock::now();
+      const int depth = opts.msaDepth;
+      __nv_bfloat16 *base = reinterpret_cast<__nv_bfloat16*>(zi), *enc = base + (size_t)T * T * C;
+      zInit(T, C, sInputs, Si, (const float*)nullptr, base, false);
+      auto st = std::make_shared<msa16::Passes>();
+      auto pass16 = [=](float*, int pass) { msa16::encodePass(*st, base, enc, sInputs, T, C, Si, seed, pass, depth, opts.msaMask); };
+      pass16(nullptr, 0);
+      EF2_ZI16 = enc;
+      if ((int)M.meta("meta/msa_depth") > depth) EF2_PASS_MSA = pass16;     // (else every pass's draw is the whole alignment)
+      CK(cudaStreamSynchronize(STREAM));
+      say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
+          std::min((int)M.meta("meta/msa_depth"), depth));
+    } else {
     if (!parcae) zInitLmDropout(lmZ, (size_t)T * T * C, 0);
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
-    if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
+    }
+    if (hasMsaEncoder() && !zi16) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
       const int depth = opts.msaDepth;
       msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
@@ -476,7 +494,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
                       opts.lmDropout);   // (an oracle check: zero start, no dropout)
-  EF2_PASS_MSA = nullptr;
+  EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); trace.stop(25); }
   CK(cudaStreamSynchronize(STREAM));

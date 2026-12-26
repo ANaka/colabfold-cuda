@@ -59,12 +59,13 @@ __global__ void relPosK(RelIdx r, float* out, int T, int C) {
   out[t] = relPosAt(r, (int)(ij / T), (int)(ij % T), c, C);
 }
 // z_init = rows[i] + cols[j] + relpos + bonds * w_bond + lm_z
+template <class TZ = float>
 __global__ void zInitK(const float* rows, const float* cols, RelIdx rel, Bonds bonds, const float* wBond,
-                       const float* lmZ, float* z, int T, int C) {
+                       const float* lmZ, TZ* z, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / T), j = (int)(ij % T);
-  z[t] = rows[(size_t)i * C + c] + cols[(size_t)j * C + c] + relPosAt(rel, i, j, c, C) + bondAt(bonds, i, j) * wBond[c] + (lmZ ? lmZ[t] : 0.f);
+  z[t] = (TZ)(rows[(size_t)i * C + c] + cols[(size_t)j * C + c] + relPosAt(rel, i, j, c, C) + bondAt(bonds, i, j) * wBond[c] + (lmZ ? lmZ[t] : 0.f));
 }
 
 // a STREAMED z_init (a card short of room): neither it nor the language model's pair is kept - each loop
@@ -110,7 +111,8 @@ inline void zInitAddStreamed(float* z, int T, int C) {
                                                               lm, T, C, (size_t)i0 * T, cells);
   }
 }
-inline void zInit(int T, int C, const float* sInputs, int Si, const float* lmZ, float* z, bool check) {
+template <class TZ>
+inline void zInit(int T, int C, const float* sInputs, int Si, const float* lmZ, TZ* z, bool check) {
   size_t P = (size_t)T * T;
   float* rows = scratch<float>("zi.rows", (size_t)T * C); float* cols = scratch<float>("zi.cols", (size_t)T * C);
   gemm(sInputs, F("featuriser/zInit1"), rows, T, Si, C);
@@ -1109,21 +1111,22 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
   if (z16Out) z16Out[t] = __float2bfloat16(v);
 }
 // Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row, the normed rows f16
+template <class TI>
 __global__ void __launch_bounds__(256, 4)
-recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict__ zInit,
+recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const TI* __restrict__ zInit,
                  half* __restrict__ out, size_t rows,
                  const float* __restrict__ scale, const float* __restrict__ offset) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= rows) return;
   int lane = threadIdx.x & 31;
   const __nv_bfloat16* pr = p16 + row * 256;
-  const float* zr = zInit + row * 256;
+  const TI* zr = zInit + row * 256;
   float xv[8];
   float s = 0.f;
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int c = k * 32 + lane;
-    float v = __bfloat162float(__ldg(pr + c)) + __ldg(zr + c);
+    float v = __bfloat162float(__ldg(pr + c)) + (float)__ldg(zr + c);
     xv[k] = v;
     s += v;
   }
@@ -1251,6 +1254,9 @@ constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
 // a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
 // the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
 static std::function<void(float*, int)> EF2_PASS_MSA;
+// the full ESMFold2's z_init as the encoder leaves it, bf16 (ef2.cu, LF_EF2_ZI16): the recycle reads it as it is, where it was widened
+// into zInitP and read back from there. Null: zInitP
+inline const __nv_bfloat16* EF2_ZI16 = nullptr;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
@@ -1274,6 +1280,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     else truncNormalK<<<blocks(P * C), 256, 0, STREAM>>>(z, P * C, sqrtf(2.f / (5.f * C)), seed ^ 0x5eedull);
     const bool p16 = ef2Pair16(T, C);
     const bool p16Lm = p16 && lmBlocks > 0 && !lmHost && C == 256;
+    if (EF2_ZI16 && !p16Lm) { fprintf(stderr, "a bf16 z_init is the 16-bit recycle's\n"); lfExit(1); }
     // z between passes as the bf16 pair alone: from the second pass on, z (f32) was always just widened from the blocks'
     // bf16 pair, so the decay reading that pair (decayUpdate16K) computes the same bits - and the widening after each
     // pass's blocks and the decay's f32 traffic go. The language-model encoder then takes a bf16 buffer of its own
@@ -1317,7 +1324,9 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         // they were f32 rows on TF32 - an approximation at the trunk's own activation precision)
         if (p16Lm) {
           half* xnh = reinterpret_cast<half*>(xn);
-          recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+          if (EF2_ZI16) recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+              lmBuf16 + r0 * C, EF2_ZI16 + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
+          else recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
               lmBuf16 + r0 * C, zInitP + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
           gemmHPre(xnh, Fh("recycle/projection"), y, r, C, C);
         } else {

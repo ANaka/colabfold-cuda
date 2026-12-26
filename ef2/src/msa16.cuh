@@ -7,6 +7,11 @@
 #ifndef LF_EF2_MSA_BF16
 #define LF_EF2_MSA_BF16 1
 #endif
+// z_init bf16 from its sum to the recycle, made once a fold and not once a pass, and a pass's rows sent up while the pass before runs
+// (msa.cuh, encodePass). The same bytes. Off: --define=LF_EF2_ZI16=0
+#ifndef LF_EF2_ZI16
+#define LF_EF2_ZI16 1
+#endif
 namespace msa16 {
 using B16 = __nv_bfloat16;
 inline bool on(int T, int C, int Cm, bool deterministic) {
@@ -143,7 +148,8 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
 
 // pair += outer product mean of m: sum over the alignment of a[s i c] b[s j e], projected. Hopper reads the product where the GEMM left it
 // and projects, corrects and adds in one kernel (opm90); under --fp8 there (and where the depth is a multiple of 16) a and b are e4m3
-inline void outerProductMean(B16* pair, const B16* m, const float* mask, const float* count, int S, int T, int Cm, int C, const std::string& Bn) {
+// (base: the pair read, where it is not the one written)
+inline void outerProductMean(B16* pair, const B16* base, const B16* m, const float* mask, const float* count, int S, int T, int Cm, int C, const std::string& Bn) {
   const int Hh = (int)M.meta("meta/opmHidden");
   const size_t rows = (size_t)S * T;
   half* lnh = scratch<half>("msa.lnh", rows * Cm);
@@ -160,6 +166,7 @@ inline void outerProductMean(B16* pair, const B16* m, const float* mask, const f
     opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
   }
   const bool direct = T >= 128 && hopperKernels();
+  if (!direct && base != pair) CK(cudaMemcpyAsync(pair, base, (size_t)T * T * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   const size_t per = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;        // a query row's products (and update)
   const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
   half* P = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
@@ -171,7 +178,8 @@ inline void outerProductMean(B16* pair, const B16* m, const float* mask, const f
     if (e8) fp8GemmTN(T * Hh, bi * Hh, S, invS, b8, S, 0, a8 + (size_t)i0 * Hh * S, S, 0, P, T * Hh, 0, 1, CUDA_R_16F);
     else CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &invS, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F, T * Hh,
                          &zero, P, CUDA_R_16F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    if (direct) { opm90::run(P, Fh(Bn + "output"), pair + at * C, F(Bn + "outputBias"), count + at, bi, T, scale); continue; }
+    if (direct) { opm90::run(P, Fh(Bn + "output"), pair + at * C, F(Bn + "outputBias"), count + at, bi, T, scale,
+                             base == pair ? nullptr : const_cast<B16*>(base) + at * C); continue; }
     opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
     ltGemm(Pp, Fh(Bn + "output"), X, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
     opmAddClampedBf16HV<<<blocks((size_t)bi * T * (C >> 2)), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scale);
@@ -214,6 +222,24 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
                     m + at, CUDA_R_16BF, Cm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
 }
+// the encoder's blocks over the embedded rows m: `base`'s pair in, `pair` out (the same buffer, or two)
+inline void encodeBlocks(const B16* base, B16* pair, B16* m, const float* mask, const float* count, const float* pmask, int S, int T, int Cm, int C) {
+  const float* wasOnes = tri90::ONES_MASK; const bool was16 = PAIR16;
+  tri90::ONES_MASK = pmask;
+  const int nb = (int)M.meta("meta/msaBlocks");
+  for (int b = 0; b < nb; ++b) {
+    const std::string Bn = "msaEncoder/blocks/" + std::to_string(b) + "/";
+    outerProductMean(pair, b ? pair : base, m, mask, count, S, T, Cm, C, Bn + "outerProductMean/");
+    if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
+      pairWeightedAveraging(m, pair, S, T, Cm, C, Bn + "pairWeightedAveraging/");
+      msaTransition(m, (size_t)S * T, Cm, Bn + "msaTransition/");
+    }
+    PAIR16 = true; tri90::invalidateZeroPlane();                 // (msa.'s scratch may be the planes')
+    trunkBlock(reinterpret_cast<float*>(pair), pmask, T, C, "msaEncoder/blocks", b);
+    PAIR16 = was16;
+  }
+  tri90::ONES_MASK = wasOnes;
+}
 // zi (f32) in, the encoder's answer in it out
 inline void encode(float* zi, const int* rows, const float* del, const float* mask, const float* fromInputs, int S, int T, int Cm, int C) {
   const size_t R = (size_t)S * T, P = (size_t)T * T, n = P * C;
@@ -226,21 +252,7 @@ inline void encode(float* zi, const int* rows, const float* del, const float* ma
   fillK<<<blocks(P), 256, 0, STREAM>>>(pmask, 1.f, P);
   B16* pair = scratch<B16>("msak.p16", n);
   ef2ToBf16K<<<blocks(n >> 2), 256, 0, STREAM>>>(zi, pair, n);
-  const float* wasOnes = tri90::ONES_MASK; const bool was16 = PAIR16;
-  tri90::ONES_MASK = pmask;
-  const int nb = (int)M.meta("meta/msaBlocks");
-  for (int b = 0; b < nb; ++b) {
-    const std::string Bn = "msaEncoder/blocks/" + std::to_string(b) + "/";
-    outerProductMean(pair, m, mask, count, S, T, Cm, C, Bn + "outerProductMean/");
-    if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
-      pairWeightedAveraging(m, pair, S, T, Cm, C, Bn + "pairWeightedAveraging/");
-      msaTransition(m, R, Cm, Bn + "msaTransition/");
-    }
-    PAIR16 = true; tri90::invalidateZeroPlane();                 // (msa.'s scratch may be the planes')
-    trunkBlock(reinterpret_cast<float*>(pair), pmask, T, C, "msaEncoder/blocks", b);
-    PAIR16 = was16;
-  }
-  tri90::ONES_MASK = wasOnes;
+  encodeBlocks(pair, pair, m, mask, count, pmask, S, T, Cm, C);
   ef2FromBf16K<<<blocks(n >> 2), 256, 0, STREAM>>>(pair, zi, n);
 }
 }  // namespace msa16

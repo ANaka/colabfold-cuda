@@ -535,7 +535,8 @@ inline bool msaDrawFlag(const char* f) {
 inline uint64_t msaPassSeed(uint64_t seed, int pass) { return seed ^ 0x4d5341ull ^ ((uint64_t)pass * 0x9e3779b97f4a7c15ull); }
 // the pass's rows of the alignment as the encoder reads them: the row draw, the slot fill and the column mask
 struct MsaDraw { int S; std::vector<int> rows; std::vector<float> del, mask; };
-inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int depthLimit = 0, float maskRate = -1) {
+// (wantMask false: the column mask left out - it is the fold's, so a caller that holds it from an earlier pass need not)
+inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int depthLimit = 0, float maskRate = -1, bool wantMask = true) {
   const int depth = (int)M.meta("meta/msa_depth");
   const int maxDepth = depthLimit ? depthLimit : (int)M.meta("meta/msaMaxDepth");
   const float rate = deterministic ? 0.f : (maskRate >= 0 ? maskRate : (float)M.meta("meta/msaColumnMaskRate"));
@@ -550,7 +551,7 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int d
   }
   const int S = (int)keep.size();
   const int* rowsH = M.i("msa/rows"); const float* delH = M.f("msa/deletion");
-  std::vector<int> rows((size_t)S * T); std::vector<float> del((size_t)S * T), mask((size_t)S * T, 1.f);
+  std::vector<int> rows((size_t)S * T); std::vector<float> del((size_t)S * T), mask(wantMask ? (size_t)S * T : 0, 1.f);
   for (int s = 0; s < S; ++s)
     for (int t = 0; t < T; ++t) { rows[(size_t)s * T + t] = rowsH[(size_t)keep[s] * T + t]; del[(size_t)s * T + t] = delH[(size_t)keep[s] * T + t]; }
   // --msa-draw=slot (EF2_MSA_DRAW, the default): the alignment is each chain's a3m stacked row for row, so a chain
@@ -561,8 +562,7 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int d
   // 200 steps): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with no shallow chain
   // folds byte-identical. --msa-draw=native keeps biohub's stack as drawn
   if (EF2_MSA_DRAW == "slot" && S < depth) {
-    std::vector<int> asym(T);
-    CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+    const int* asym = M.i("asym_id");
     std::map<int, std::vector<int>> cols;
     for (int t = 0; t < T; ++t) cols[asym[t]].push_back(t);
     std::vector<char> drawn(depth, 0);
@@ -581,7 +581,7 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int d
       }
     }
   }
-  if (S > 1 && rate > 0.f) {
+  if (wantMask && S > 1 && rate > 0.f) {
     std::uniform_real_distribution<float> u(0.f, 1.f);
     for (int t = 0; t < T; ++t)
       if (u(colRng) < rate) for (int s = 1; s < S; ++s) mask[(size_t)s * T + t] = 0.f;
@@ -625,3 +625,65 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   }
   releaseScratch({ "msa.", "msak." });
 }
+// The same encoder for a fold whose passes each draw their own rows, with the pair bf16 from z_init to the recycle (LF_EF2_ZI16; ef2.cu).
+// What every pass shares is made once: z_init before the encoder (`base`), the column mask, its pair counts, the inputs' projection. The
+// first outer product reads `base` and writes `pair`. A pass's rows go up from page-locked memory on a stream of their own while
+// the pass before is still running, and no buffer is given back with a device-wide wait: the host stays ahead of the card.
+namespace msa16 {
+struct Passes {
+  static constexpr int SLOTS = 2;
+  float *mask = nullptr, *count = nullptr, *pmask = nullptr, *fromInputs = nullptr, *del[SLOTS] = {};
+  int* rows[SLOTS] = {};
+  void* host[SLOTS] = {};
+  cudaEvent_t up[SLOTS] = {}, read[SLOTS] = {};
+  cudaStream_t copy = nullptr;
+  int S = 0; bool ready = false;
+  Passes() = default; Passes(const Passes&) = delete; Passes& operator=(const Passes&) = delete;
+  ~Passes() {
+    if (copy) { cudaStreamSynchronize(copy); cudaStreamSynchronize(STREAM); cudaStreamDestroy(copy); }
+    for (float* p : { mask, count, pmask, fromInputs }) if (p) cudaFree(p);
+    for (int k = 0; k < SLOTS; ++k) {
+      if (rows[k]) cudaFree(rows[k]);
+      if (del[k]) cudaFree(del[k]);
+      if (host[k]) cudaFreeHost(host[k]);
+      if (up[k]) cudaEventDestroy(up[k]);
+      if (read[k]) cudaEventDestroy(read[k]);
+    }
+  }
+};
+inline void encodePass(Passes& st, const B16* base, B16* pair, const float* sInputs, int T, int C, int Si, uint64_t seed, int pass, int depthLimit, float maskRate) {
+  const int Cm = (int)M.meta("meta/msaChannels");
+  const MsaDraw dr = msaDraw(T, seed, false, pass, depthLimit, maskRate, !st.ready);
+  const size_t R = (size_t)dr.S * T, P = (size_t)T * T;
+  if (!st.ready) {
+    st.S = dr.S;
+    CK(cudaStreamCreateWithFlags(&st.copy, cudaStreamNonBlocking));
+    st.mask = dalloc(R); st.count = dalloc(P); st.pmask = dalloc(P); st.fromInputs = dalloc((size_t)T * Cm);
+    CK(cudaMemcpyAsync(st.mask, dr.mask.data(), R * 4, cudaMemcpyHostToDevice, STREAM));     // (pageable: read before this returns)
+    const float one = 1.f, zero = 0.f;                          // count[i][j] = sum_s mask[s][i] mask[s][j]
+    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, dr.S, &one, st.mask, T, st.mask, T, &zero, st.count, T));
+    fillK<<<blocks(P), 256, 0, STREAM>>>(st.pmask, 1.f, P);
+    gemm(sInputs, F("msaEncoder/projectInputs"), st.fromInputs, T, Si, Cm);
+    st.ready = true;
+  }
+  const int k = pass % Passes::SLOTS;
+  if (!st.host[k]) {
+    CK(cudaMallocHost(&st.host[k], R * 8));
+    st.rows[k] = dallocT<int>(R); st.del[k] = dalloc(R);
+    CK(cudaEventCreateWithFlags(&st.up[k], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&st.read[k], cudaEventDisableTiming));
+  } else {
+    CK(cudaEventSynchronize(st.up[k]));                         // (the page-locked copy read, two passes ago)
+    CK(cudaStreamWaitEvent(st.copy, st.read[k], 0));            // (and the card's by the embedding)
+  }
+  memcpy(st.host[k], dr.rows.data(), R * 4); memcpy((char*)st.host[k] + R * 4, dr.del.data(), R * 4);
+  CK(cudaMemcpyAsync(st.rows[k], st.host[k], R * 4, cudaMemcpyHostToDevice, st.copy));
+  CK(cudaMemcpyAsync(st.del[k], (char*)st.host[k] + R * 4, R * 4, cudaMemcpyHostToDevice, st.copy));
+  CK(cudaEventRecord(st.up[k], st.copy));
+  CK(cudaStreamWaitEvent(STREAM, st.up[k], 0));
+  B16* m = scratch<B16>("msak.m16", R * Cm);
+  msaEmbedEf2Bf16V<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(st.rows[k], st.del[k], st.mask, F("msaEncoder/embed"), st.fromInputs, m, R, T, Cm);
+  CK(cudaEventRecord(st.read[k], STREAM));
+  encodeBlocks(base, pair, m, st.mask, st.count, st.pmask, dr.S, T, Cm, C);
+  if (shortPair(P, C)) releaseScratch({ "msa.", "msak." }); else releaseScratchStream({ "msa.", "msak." });
+}
+}  // namespace msa16
