@@ -452,7 +452,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   zOwned = !split;
   if (tight) releaseScratch();
   t0 = std::chrono::steady_clock::now();
-  // --profile times the trunk's kernels
+  // --profile times the trunk's kernels, and the sampler's
   prof::Window trace;
   if (profile) { prof::init(); trace.start(); }
   const int passes = resolveTrunkPasses(
@@ -655,7 +655,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   }
   std::vector<uint64_t> sampleSeeds;            // (samples 1 ..: the same denoiser, the sampler's seed + (k << 32))
   for (int k = 0; k < NSAMP; ++k) sampleSeeds.push_back(seed + ((uint64_t)k << 32));
+  if (profile) trace.start();      // (--profile: the sampler's kernels too, a table of their own)
   std::vector<std::vector<float>> moreCoords = sampleBatch(dn, sampler, sampleSeeds, &stepsRun);
+  if (profile) trace.stop(40);
   std::vector<float> coords = std::move(moreCoords[0]);
   moreCoords.erase(moreCoords.begin());
   FRAME_HOOK = nullptr;
