@@ -3909,6 +3909,7 @@ inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int ou
 #endif
   linear<T, T>(X, Y, rows, in, out, w, transposed, beta, alpha);
 }
+#include "diffglu80.cuh"
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -4676,6 +4677,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2);
           if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          upSwF16Done = true;
+        } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
+                   diffglu80::runUpSwiglu(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
           upSwF16Done = true;
         } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && krows > 0 &&
                    !SCRATCH_DIRECT &&      // (its weights are a second copy, 0.11 GB: Protenix-2 at 600 tokens in 8 GB ran out)
