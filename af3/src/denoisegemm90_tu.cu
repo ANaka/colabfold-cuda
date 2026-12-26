@@ -27,6 +27,7 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 }
 
 #include "denoisegemm90.cuh"
+#include "zy8out90.cuh"
 
 namespace dgemm90 {
 
@@ -57,6 +58,11 @@ void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float 
 void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runFp8Down(x8, w8, out, M, alpha);
+}
+void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  if (down) zy8::run<1536>(x8, w8, out, M, alpha, sms);
+  else      zy8::run<768>(x8, w8, out, M, alpha, sms);
 }
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;

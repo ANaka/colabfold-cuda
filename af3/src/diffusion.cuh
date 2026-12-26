@@ -1006,6 +1006,33 @@ __global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, 
   };
   cv(a, a8); cv(b, b8);
 }
+// A denoiser weight's e4m3 copy, [N][K] from the checkpoint's [K][N], at the largest power of two that keeps it in range. `perm`: its
+// rows in the order zy8out90.cuh's tiles write their columns (row n of the copy is the weight's srcRow(n))
+__global__ void denW8PermK(const half* __restrict__ km, uint8_t* __restrict__ out, float scale, int K, int N) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (size_t)K * N) return;
+  const unsigned n = (unsigned)(e / K), k = (unsigned)(e - (size_t)n * K);
+  const unsigned src = (n & ~31u) | ((n & 6u) << 2) | (((n >> 3) & 3u) << 1) | (n & 1u);
+  const __nv_fp8_e4m3 v(__half2float(km[(size_t)src * K + k]) * scale);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
+  static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
+  static const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
+  (void)hook;
+  auto& w8 = made[{w, perm}];
+  if (!w8.first) {
+    const half* km = ptc::kMajor(w, K, N);
+    const size_t e = (size_t)K * N;
+    const float mx = tri90::absMaxH(km, e);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = tri90_wpool8(e);
+    if (perm) denW8PermK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, K, N);
+    else      tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+    pdlMarkPack();
+  }
+  return w8;
+}
 // a K-major f16 weight [N][K] to e4m3 at `scale`, its rows padded to Kp
 __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -4639,23 +4666,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
-        const half* wo = Wh(B + ".Transition2");
-        auto& w8 = packed8[wo];
-        if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
-          const half* km = ptc::kMajor(wo, Wd, C);
-          const size_t e = (size_t)Wd * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-          pdlMarkPack();
-        }
+        const bool zy8 = dgemm90::zy8Takes((int)grows, Wd, C, att);
+        const auto w8 = denW8(Wh(B + ".Transition2"), Wd, C, zy8);
         e8Sat("denoiser: attention output x2", o8, (size_t)krows * Wd);
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-        if (dgemm90::useFp8Out((int)grows, Wd, C))
+        if (zy8)
+          dgemm90::runZy8(o8, w8.first, att, (int)grows, Wd, outAlpha);
+        else if (dgemm90::useFp8Out((int)grows, Wd, C))
           dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha, !qkvOnly);
         else
           fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
@@ -4900,20 +4917,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8Denoiser();
         if ((on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
-          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-          (void)hook;
-          const half* w2 = Wh(B + ".ffwTransition2");
-          auto& w8 = packed8[w2];
-          if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
-            const half* km = ptc::kMajor(w2, I, C);
-            const size_t e = (size_t)I * C;
-            const float mx = tri90::absMaxH(km, e);
-            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-            w8.first = tri90_wpool8(e);
-            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-            pdlMarkPack();
-          }
+          const bool zy8 = dgemm90::zy8Takes((int)grows, I, C, proj);
+          const auto w8 = denW8(Wh(B + ".ffwTransition2"), I, C, zy8);
           if (!upSw90Done) {
             SWIGLU_E8 = downScale;
             swiglu<T>(wide, gated, krows, I, up);
@@ -4921,7 +4926,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
           e8Sat("denoiser: transition gated (down8Scale)", gated, (size_t)krows * I);
           const float downAlpha = 1.f / (downScale * w8.second);
-          if (dgemm90::useFp8Down((int)grows, I, C))
+          if (zy8)
+            dgemm90::runZy8(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, I, downAlpha);
+          else if (dgemm90::useFp8Down((int)grows, I, C))
             dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           else
             fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
