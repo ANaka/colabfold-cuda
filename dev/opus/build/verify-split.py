@@ -288,7 +288,7 @@ void launch(Param a) {
         if (same / ".sp-pin").read_bytes() != (new / ".sp-pin").read_bytes():
             raise RuntimeError("Different pin set")
 
-        def instructions(root):
+        def instructions(root, count=12):
             text = sp.check_output(["cuobjdump", "-sass", str(root / "cf-af3-sp")], text=True)
             result = {}
             for part in text.split("Function : ")[1:]:
@@ -297,8 +297,8 @@ void launch(Param a) {
                 if not body or len(body) % 2 or name in result:
                     raise RuntimeError("Bad instruction sequence for " + name)
                 result[name] = tuple(body)
-            if len(result) != 12:
-                raise RuntimeError("Expected 12 CUDA functions")
+            if len(result) != count:
+                raise RuntimeError(f"Expected {count} CUDA functions")
             return result
 
         discovery = tmp / "discovery"
@@ -373,6 +373,35 @@ void launch(Param a) {
             raise RuntimeError("Need to discard stale assignment")
         if "13 template declarations" not in call("--replay", changed):
             raise RuntimeError("New specialization was skipped")
+
+        # demo<3> was pinned. Its new sibling demo<12> also uses the device global.
+        added = (p / "af3.cu").read_text().replace("C==3", "C==3 || C==12")
+        (p / "af3.cu").write_text(added)
+        hints.write_bytes(exported)
+        family = tmp / "family.json"
+        family.write_bytes(sp.check_output([sys.executable, "-B", here / "export-family.py", base]))
+        reference = None
+        for label, args, expected in (
+            ("plain", [], [0, 2]),
+            ("text", ["--pin-hints", hints], [1, 2]),
+            ("family", ["--family-hints", family], [2]),
+        ):
+            slot = tmp / ("fresh-" + label)
+            out = call(*opts, "--slot", slot, *args)
+            counts = re.findall(r"13 template declarations, (\d+) assigned to main", out)
+            if list(map(int, counts)) != expected or out.count("Repeating with") != len(expected) - 1:
+                raise RuntimeError(f"Unexpected {label} placement or retries\n{out}")
+            if label == "family" and out.count("Compiled part") != 3:
+                raise RuntimeError("Expected a single complete object pass with family hints")
+            call("--replay", slot)
+            main = (slot / ".sp/part0.syms").read_text()
+            if set(re.findall(r"demoILi(\d+)E", main)) != {"3", "12"}:
+                raise RuntimeError(f"Unexpected {label} owners: {main}")
+            image = instructions(slot, 13)
+            if reference is not None and image != reference:
+                raise RuntimeError(f"Different linked instructions with {label} hints")
+            reference = image
+        print("Family hints avoided a retry. All three replays and 13 linked instruction sequences match.")
 
         # CRC32 assigns demo<8> and <9> to one part and <10> to the other.
         for label, added, expected in [
