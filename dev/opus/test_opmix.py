@@ -62,12 +62,23 @@ class Opmix(unittest.TestCase):
         self.capture(metrics="Warning: missing gpu__time_duration.sum\n", expected=1)
         self.capture(metrics="gpu__time_duration.sum n/a\n", expected=1)
 
+    def test_duration_values(self):
+        for value in ("0", "1234", "9,000", "123,456,789.01", "3e+2", "1.23E-05", "9,876.5e3"):
+            with self.subTest(value=value):
+                row = f"gpu__time_duration.sum us {value}\n"
+                self.assertTrue(self.capture(metrics=row).startswith(row))
+        for value in ("3e+", "12x", "9,", "3e", "3.", "1,23", "1234,567", "1,,000", "1.0.5", "2e-3x"):
+            with self.subTest(value=value):
+                self.capture(metrics=f"gpu__time_duration.sum us {value}\n", expected=1)
+        self.capture(metrics="gpu__time_duration.sum us 2\ngpu__time_duration.sum us 3e+\n", expected=1)
+
     def test_zeros(self):
         self.assertIn("stall  75.0%", self.capture(HEADER + A + B.replace("9,000", "0")))
         self.assertIn("stalls: wait 0.0%", self.capture(HEADER + A.replace(",1,1,", ",0,0,")))
 
     def test_capture_failures(self):
         self.capture(metric_rc=37, expected=37)
+        self.capture(metrics="gpu__time_duration.sum us 3e+\n", metric_rc=37, expected=37)
         self.capture(metrics="", metric_rc=37, expected=37)
         self.capture(metrics="", metric_rc=37, expected=37, pipefail=True)
         self.capture(metrics="", expected=1)

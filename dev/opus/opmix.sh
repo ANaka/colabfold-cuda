@@ -9,9 +9,13 @@ trap 'rm -rf -- "$T"' EXIT
 NCU="sudo -En /usr/local/cuda/bin/ncu --cache-control none --clock-control none -k regex:$K --launch-skip $SKIP --launch-count 1"
 $NCU --metrics gpu__time_duration.sum,launch__registers_per_thread,launch__block_size,launch__grid_size,sm__warps_active.avg.per_cycle_active,sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_active,smsp__issue_active.avg.pct_of_peak_sustained_active,dram__throughput.avg.pct_of_peak_sustained_elapsed,smsp__inst_executed.sum \
   $BIN --accept-model-terms=alphafold3 --no-fp8 --recycles=10 --samples=5 --batch=$BATCH 2>&1 | grep -E "^\s+(void |[a-zA-Z_:]+<|[a-z]+[0-9]*K)|__|launch__" | sed 's/(.*Context.*//' | awk '
-    $1 == "gpu__time_duration.sum" && $NF ~ /^[0-9]/ { duration=1 }
+    $1 == "gpu__time_duration.sum" {
+      # Require the entire field, including any thousands groups, fraction and exponent.
+      if ($NF !~ /^([0-9]+|[0-9][0-9]?[0-9]?(,[0-9][0-9][0-9])+)([.][0-9]+)?([eE][+-]?[0-9]+)?$/) bad=1
+      duration=1
+    }
     { print ($1 ~ /__/ ? $0 : substr($0, 1, 110)) }
-    END { if (!duration) exit 1 }
+    END { if (!duration || bad) exit 1 }
   ' > "$T/metrics" || {
   # The producer can fail and leave grep with no matches. Report the first error.
   for rc in "${PIPESTATUS[@]}"; do
