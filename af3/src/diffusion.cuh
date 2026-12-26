@@ -7,6 +7,7 @@
 #include "sharded.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
+#include "diffi8.cuh"
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -2542,6 +2543,108 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
   }
 }
 
+inline LF_TLS int8_t *ADALN_I8_OUT = nullptr, *ADALN_I8_OUT2 = nullptr;
+inline LF_TLS float  *ADALN_I8_SC  = nullptr, *ADALN_I8_SC2  = nullptr;
+inline LF_TLS bool    ADALN_I8_DONE = false;
+
+// Ampere INT8 twin of gatedAddAdaLnSamples80K: preserves exact FP32 act residual (evict_last) and LN reduction,
+// then fuses per-row dynamic int8 quantization (127 / row_absmax) directly into the store (half the write bytes,
+// zero extra quantization launch for QKVg b=1..23 and SwiGLU Up).
+template <bool RAW, bool Dual>
+__global__ void __launch_bounds__(96)
+gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
+                          const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
+                          const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
+                          const half* y2, const half* gate2) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    scale += oN; shift += oN; gate += oR;
+    if constexpr (Dual) { scale2 += oN; shift2 += oN; gate2 += oR; } }
+  constexpr int B = Dual ? 2 : 1;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c = warp * 256 + lane * 4;
+  const size_t token = blockIdx.y, row = blockIdx.x * (size_t)period + token, base = row * 768 + c;
+  float4 v[2];
+  uint2 update[B][2], cond[B][3][2];
+  uint64_t keep;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(keep));
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(act + base + h * 128), "l"(keep));
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
+      const int col = c + h * 128;
+      cond[b][0][h] = *reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col);
+      cond[b][1][h] = *reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col);
+      cond[b][2][h] = *reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col);
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float g = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
+        reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sigm(g);
+      }
+    }
+    asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(act + base + h * 128), "f"(v[h].x), "f"(v[h].y), "f"(v[h].z), "f"(v[h].w), "l"(keep) : "memory");
+  }
+  auto adjacent = [](float x) { return x + __shfl_xor_sync(~0u, x, 1); };
+  auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
+  auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
+  float s = adjacent(sum(v[0])) + adjacent(sum(v[1]));
+  float ss = adjacent(sq(v[0])) + adjacent(sq(v[1]));
+  for (int o = 16; o > 1; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  __shared__ float2 red[3];
+  __shared__ float redMx[B][3];
+  if (!lane) red[warp] = make_float2(s, ss);
+  __syncthreads();
+  float mean = (red[0].x + red[1].x + red[2].x) * (1.f / 768.f);
+  float inv = rsqrtf(fmaxf((red[0].y + red[1].y + red[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+  float o[B][2][4];
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    float mx = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
+        float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
+        float val = (RAW ? sc : sigmH(sc)) * norm + sh;
+        o[b][h][j] = val;
+        mx = fmaxf(mx, fabsf(val));
+      }
+    }
+#pragma unroll
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, off));
+    if (!lane) redMx[b][warp] = mx;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    float rmx = fmaxf(redMx[b][0], fmaxf(redMx[b][1], redMx[b][2]));
+    const bool ok = (rmx > 0.f && isfinite(rmx));
+    const float qSc = ok ? (127.f / rmx) : 0.f;
+    if (threadIdx.x == 0) (b ? outSc_2 : outSc)[row] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      *reinterpret_cast<uint32_t*>((b ? out8_2 : out8) + base + h * 128) =
+          diffi8::q4f(o[b][h][0], o[b][h][1], o[b][h][2], o[b][h][3], qSc);
+    }
+  }
+#else
+  (void)act; (void)y; (void)gate; (void)ldg; (void)scale; (void)shift; (void)lds; (void)out8; (void)outSc; (void)period;
+  (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; __trap();
+#endif
+}
+
 // (the five samples of a token in one block, written for Hopper with nothing of Hopper's in it: Blackwell too - a B200's diffusion -10 ms of 420 at 400 tokens -
 // and Ada where the residual is bf16, which the Ampere form above does not read; with an f32 one that form is 7 to 19 ms a fold ahead there.
 // --define=LF_ADA_TOKGRID=0: Hopper alone; 1: not Ada)
@@ -2587,6 +2690,18 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           // the same token's samples, its conditioning read once in cache; 7.34 -> 6.41 us a call, byte-identical)
           if constexpr (!A16)
             if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
+#if LF_DIFF_I8_SM80
+              if (ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
+                if (out2)
+                  gatedAddAdaLnSamples80I8K<R, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2);
+                else
+                  gatedAddAdaLnSamples80I8K<R, false><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                ADALN_I8_DONE = true;
+                return;
+              }
+#endif
               auto kernel = out2 ? gatedAddAdaLnSamples80K<R, true> : gatedAddAdaLnSamples80K<R, false>;
               kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
                                                          scale2, shift2, out2, y2, gate2);
@@ -4072,6 +4187,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On();
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
+  const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active();
+  int8_t* i8Q   = useDiffI8 ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
+  float*  i8QSc = useDiffI8 ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
+  int8_t* i8O   = useDiffI8 ? scratch<int8_t>("dt.i8o", prows * Wd) : nullptr;
+  float*  i8OSc = useDiffI8 ? scratch<float>("dt.i8osc", prows + 16) : nullptr;
+  int8_t* i8T   = useDiffI8 ? scratch<int8_t>("dt.i8t", prows * C) : nullptr;
+  float*  i8TSc = useDiffI8 ? scratch<float>("dt.i8tsc", prows + 16) : nullptr;
+  int8_t* i8G   = useDiffI8 ? scratch<int8_t>("dt.i8g", prows * I) : nullptr;
+  float*  i8GSc = useDiffI8 ? scratch<float>("dt.i8gsc", prows + 16) : nullptr;
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
@@ -4128,23 +4252,46 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
-    bool dualDone = false;
+    bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false;
+    const diffi8::PackedW *wQkvI8 = nullptr, *wNrUpI8 = nullptr;
+    if constexpr (std::is_same_v<T, half>) {
+      if (useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !anyUp && grows) {
+        std::string wqI8 = qkvgWeight(B, C, Wd, false);
+        wQkvI8 = diffi8::prepareLinear(Wh(wqI8), krows, C, 4 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd));
+      }
+      if (useDiffI8 && noResidual && !blk16 && !nr8 && grows) {
+        bool upNr = false;
+        std::string w1Nr = upGatedTransition1(B, C, I, upNr);
+        wNrUpI8 = upNr ? diffi8::prepareLinear(Wh(w1Nr), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I))
+                       : diffi8::prepareUpSwiglu(Wh(w1Nr), krows, C, I, at(tn, C), i8T, at(gated, I));
+      }
+    }
     if (krows) {
       if (noResidual) {
         if (qkv8) ADALN_E8 = qkv8Sc;
         if (nr8) ADALN_E8B = adaln8Scale();
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
+        if (wQkvI8 && wNrUpI8 && !qkv8 && !nr8 && !qkvHyb) {
+          ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc;
+          ADALN_I8_OUT2 = i8T; ADALN_I8_SC2 = i8TSc;
+          ADALN_I8_DONE = false;
+        }
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         dualDone = ADALN_DUAL_DONE;
+        qkvI8Ready = nrTnI8Ready = ADALN_I8_DONE;
         ADALN_E8 = 0.f; ADALN_E8B = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
+        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
         if (nr8) e8Sat("denoiser: transition AdaLN (adaln8Scale, input-fed)", nrTn8, (size_t)krows * C);
       } else {
         if (qkv8) ADALN_E8 = qkv8Sc;
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
+        if (wQkvI8 && !qkv8 && !qkvHyb && !useAct16) {
+          ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc; ADALN_I8_DONE = false;
+        }
         if (useAct16) {
           if (b == 0) ADALN_ACT_BF_INIT = actBf;
           else        ADALN_ACT_BF = actBf;
@@ -4152,7 +4299,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n);
         dualDone = ADALN_DUAL_DONE;
+        qkvI8Ready = ADALN_I8_DONE;
         ADALN_E8 = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
+        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
         ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
       }
@@ -4364,6 +4513,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if constexpr (std::is_same_v<T, half>)
           if (!qDone && !blk16 && !tok && mx8df12::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
 #endif
+        if constexpr (std::is_same_v<T, half>) {
+          if (!qDone && wQkvI8) {
+            diffi8::launchLinear(wQkvI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd), krows, C, 4 * Wd, 1.f);
+            qDone = true;
+          }
+        }
         if (!qDone) diffLinear16F<T>(blk16, at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
     }
@@ -4514,6 +4669,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>)
         if (!oDone && !blk16 && !tok && mx8df12::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
 #endif
+      if constexpr (std::is_same_v<T, half>) {
+        if (!oDone && useDiffI8 && !blk16 &&
+            diffi8::runLinear(at(o, Wd), i8O, i8OSc, false, Wh(B + ".Transition2"), at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f))
+          oDone = true;
+      }
       if (!oDone) diffLinear16F<T>(blk16, at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
@@ -4574,24 +4734,50 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         up8 = true;
       }
     }
+    const diffi8::PackedW *wUpI8 = noResidual ? wNrUpI8 : nullptr, *wDownI8 = nullptr;
+    bool tnI8Ready = noResidual ? nrTnI8Ready : false;
+    if constexpr (std::is_same_v<T, half>) {
+      if (useDiffI8 && !blk16 && !up8 && grows) {
+        if (!noResidual) {
+          wUpI8 = up ? diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I))
+                     : diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+        }
+        wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
+      }
+    }
     if (krows && !noResidual && !up8) {
+      if (wUpI8 && !useAct16) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DONE = false; }
       if (useAct16) ADALN_ACT_BF = actBf;
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
+      tnI8Ready = ADALN_I8_DONE;
+      ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
       ADALN_ACT_BF = nullptr;
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
       bool upSwF16Done = false;
+      bool upI8WideDone = false;
       bool sp24Done = false;
+      if constexpr (std::is_same_v<T, half>) {
+        if (!up8 && wUpI8) {
+          if (!up) {
+            diffi8::launchUpSwiglu(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(gated, I), krows, C, I);
+            upSwF16Done = true;
+          } else {
+            diffi8::launchLinear(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(wide, (size_t)3 * I), krows, C, 3 * I, 1.f);
+            upI8WideDone = true;
+          }
+        }
+      }
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
-        if (!up8 && !blk16 && !tok && !up && !noResidual &&
+        if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !up && !noResidual &&
             mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
           upSwF16Done = sp24Done = true;
         }
       }
-      if (!upSwF16Done)
 #endif
+      if (!upSwF16Done && !upI8WideDone)
       if constexpr (std::is_same_v<T, half>) {
         static const bool diffSp24 = false;
         static const int up192x256Env = !haccAllowed() ? 0
@@ -4677,7 +4863,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           upSwF16Done = true;
-        } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && krows > 0 &&
+        } else if (!up8 && !upI8WideDone && !tok && !up && down8Off && !diffE8Lt() && krows > 0 &&
                    !SCRATCH_DIRECT &&      // (its weights are a second copy, 0.11 GB: Protenix-2 at 600 tokens in 8 GB ran out)
                    ccOf() == 80 && glu80::usePlain(C, I) && smHolds(2, glu80::SMEM) &&
                    (((uintptr_t)at(tn, C) & 15) == 0) && (((uintptr_t)at(gated, I) & 15) == 0)) {
@@ -4693,11 +4879,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       bool upMx8Done = false;
       if constexpr (std::is_same_v<T, half>)
-        if (!up8 && !upSwF16Done && !blk16 && !tok && up && !noResidual &&
+        if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && up && !noResidual &&
             mx8df12::runLinear(at(tn, C), at(wide, (size_t)3 * I), krows, C, 3 * I, w1)) upMx8Done = true;
-      if (!up8 && !upSwF16Done && !upMx8Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8 && !upSwF16Done && !upI8WideDone && !upMx8Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
 #else
-      if (!up8 && !upSwF16Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8 && !upSwF16Done && !upI8WideDone) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
 #endif
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
@@ -4766,6 +4952,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if constexpr (std::is_same_v<T, half>)
           if (!dDone && !blk16 && !tok && !noResidual && mx8df12::runLinear(at(gated, I), at(proj, C), krows, I, C, B + ".ffwTransition2")) dDone = true;
 #endif
+        if constexpr (std::is_same_v<T, half>) {
+          if (!dDone && wDownI8) {
+            diffi8::launchLinear(wDownI8, at(gated, I), i8G, i8GSc, false, at(proj, C), krows, I, C, 1.f);
+            dDone = true;
+          }
+        }
         if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
