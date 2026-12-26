@@ -15,6 +15,9 @@
 #ifndef LF_AF2_PAIR_FUSE
 #define LF_AF2_PAIR_FUSE 1     // (build.sh af2 --define=LF_AF2_PAIR_FUSE=0: unfused toutg90K + gin90K + goutg90K)
 #endif
+#ifndef LF_AF2_TOUT_TIN
+#define LF_AF2_TOUT_TIN 1      // (build.sh af2 --define=LF_AF2_TOUT_TIN=0: unfused outgoing toutg90K + incoming tin90K)
+#endif
 #define LF_PAIR90_TU_SPLIT 1   // (af3's tout90_tu.cu and gout90_tu.cu are linked in - build.sh)
 #include <cstdio>
 #include <cstdlib>
