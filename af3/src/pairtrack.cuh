@@ -1011,6 +1011,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8triin12host.cuh"
 #endif
+#include "mx8grid12.h"
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+#include "mx8grid12host.cuh"
+#endif
 
 #include "tricontract.cuh"
 #if LF_TRICONTRACT_H16_SM12
@@ -3286,12 +3290,36 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   }
   const bool anyI8 = g80I8 || i8In;
   const unsigned char* wq8 = nullptr;
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+  bool mx8PairIn = false;
+  if constexpr (std::is_same_v<T, half>) {
+    mx8PairIn = !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want &&
+                (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
+                mx8g12::canPairIn(pre, pair, n, C, Wd, heads, pairs);
+  }
+  T* norm = streamNorm || gFused || anyI8 || mx8PairIn ? nullptr : scratch<T>("grid.norm", pairs * C);
+#else
   T* norm = streamNorm || gFused || anyI8 ? nullptr : scratch<T>("grid.norm", pairs * C);
+#endif
   int stride = gridBiasStride(n);
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
   float* raw = i8In ? scratch<float>("grid.rawbias", pairs * heads) : nullptr;      // (the forms below that write no bias of their own ask for it)
   bool headMajor = false, normTransposed = false, biasFused = false;
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    if (mx8PairIn) {
+      biasFused = lnNormHeads(pair, nullptr, nullptr, pairs, C, heads, pre, 0,
+                              bias, n, stride, tr && swapBias, LOG2E);
+      if (!biasFused) {
+        mx8PairIn = false;
+        if (!streamNorm) norm = scratch<T>("grid.norm", pairs * C);
+      }
+    }
+  }
+  if (mx8PairIn) {
+  } else
+#endif
   if (gFused || g80I8) {
   } else if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
@@ -3343,7 +3371,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (!gFused && !anyI8 && !biasFused) layBias();      // (the INT8 form's raw bias comes with its first chunk's launch)
   bool g80F16 = false;
   if constexpr (std::is_same_v<T, half>)
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+    g80F16 = !gFused && !anyI8 && !mx8PairIn && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
+#else
     g80F16 = !gFused && !anyI8 && !mg::splitting(pair) && grid80::prepareF16(pre, C, Wd, pairs);
+#endif
   std::string qkvg = (g80I8 || g80F16) ? std::string() : qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
@@ -3358,7 +3390,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t minDirectRows = (std::is_same_v<T, half> && !wide8 && PAIR16 && !outBias && MASK_ALL_ONES)
     ? flashGrid2RDirectMinRows(n, heads, D) : SIZE_MAX;
   const bool directOut = (size_t)n >= minDirectRows;
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+  const bool needAct = !mx8PairIn && ((streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8));
+#else
   const bool needAct = (streamNorm && !gFused && !anyI8) || (tr && !streamNorm && !normTransposed && !gFused && !anyI8);
+#endif
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
   const size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
@@ -3399,8 +3435,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+    const T* act = streamNorm || gFused || anyI8 || mx8PairIn ? nullptr : norm + r0 * n * C;
+    if (streamNorm && !gFused && !anyI8 && !mx8PairIn) {
+#else
     const T* act = streamNorm || gFused || anyI8 ? nullptr : norm + r0 * n * C;
     if (streamNorm && !gFused && !anyI8) {
+#endif
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
@@ -3422,7 +3463,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+    if (tr && !streamNorm && !normTransposed && !gFused && !anyI8 && !mx8PairIn) {
+#else
     if (tr && !streamNorm && !normTransposed && !gFused && !anyI8) {
+#endif
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -3490,6 +3535,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (g256K8 || fl90::GATE_OUT.vScale != 1.f) fl90::GATE_OUT = fl90::GateOut{};
     };
     if (!made) {
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+      if constexpr (std::is_same_v<T, half>) {
+        if (mx8PairIn) {
+          made = mx8g12::runGridInPair(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                                       Wh(qkvg), gateBias, qkvgOut, n, r0, rows, C, Wd, tr);
+          if (!made) {
+            T* g = scratch<T>("grid.act", prs * C);
+            if (tr) lnPairRowsTransposed<T>(pair, g, n, C, r0, rows, pre + ".actNormScale", pre + ".actNormOffset");
+            else lnPairRows<T>(pair, r0 * n, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
+            act = g;
+          }
+        }
+      }
+      if (!made)
+#endif
       if (g80I8) {
         if constexpr (std::is_same_v<T, half>) {
           const bool first = r0 == 0;
@@ -3510,6 +3570,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           grid80::runF16(act, pre, gateBias, qkvgOut, prs, C, Wd);
       } else {
         bool didGridH16 = false;
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+        bool didMx8Act = false;
+        if constexpr (std::is_same_v<T, half>) {
+          if (!mx8PairIn && lenW(qkvg) == (size_t)C * (size_t)(4 * Wd))
+            didMx8Act = mx8g12::runGridInAct(pre, act, Wh(qkvg), gateBias, qkvgOut, prs, C, Wd);
+        }
+        if (!didMx8Act) {
+#endif
 #if LF_WIDEGEMM80 && LF_GRIDIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
         if constexpr (std::is_same_v<T, half>) {
           if (lenW(qkvg) == (size_t)C * (size_t)(4 * Wd))
@@ -3518,6 +3586,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         if (!didGridH16) linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
         if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+        }
+#endif
       }
     }
     if constexpr (std::is_same_v<T, half>) {
@@ -3620,10 +3691,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
           endG256K8();
-          if (trOutChunk)
+          if (trOutChunk) {
+#if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+            bool didMx8Out = mx8g12::runGridOutTrChunk(pre, g16, Wh(pre + ".outputProjection"),
+                                                       into(pair), C, Wd, n, r0, rows);
+            if (!didMx8Out)
+#endif
             linearStrided<P16, P16>(g16, Wd, rows * Wd, reinterpret_cast<P16*>(pairRow(into(pair), r0, C)), C,
                                     (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
-          else
+          } else
             linear<P16, P16>(g16, reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
