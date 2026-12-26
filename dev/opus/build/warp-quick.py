@@ -159,7 +159,7 @@ recipes = {
     "upswiglu90": ["upSwigluE8ZeroYK", "upSwiglu2WgK"],
     "atom": ["atomAttentionMMA1WH2", "atomAttentionMMA5SDB", "atomAttentionTmaK"],
 }
-PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK", "upSwigluE8WResK"}
+PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK"}
 
 
 def check_single_body(code, k):
@@ -188,7 +188,14 @@ def span(s, k):
         + r"\s*\([^{;]+?\)\s*\{"
     )
     (m,) = re.finditer(p, s)
-    b = s.rindex("\n__global__" if k in PLAIN else "\ntemplate", 0, m.end()) + 1
+    if k == "upSwigluE8WResK":
+        # C288 added an HACC8 template parameter to the formerly plain kernel.
+        b = s.rindex("\n__global__", 0, m.end()) + 1
+        prefix = "template <bool HACC8 = false>\n"
+        if s.endswith(prefix, 0, b):
+            b -= len(prefix)
+    else:
+        b = s.rindex("\n__global__" if k in PLAIN else "\ntemplate", 0, m.end()) + 1
     j = s.index("\n}", m.end()) + 2
     if not (
         0 < m.end() - b < 1400
@@ -705,11 +712,30 @@ void qbuild_map(CUtensorMap* m, const void* p, int r, int c, int br, int bc) {
 
 
 def up_wres_decl(s):
-    # This non-template kernel stays in the driver, outside the editable families.
+    # This kernel stays in the driver, outside the editable families.
     if "upSwigluE8WResK(" not in s:
         return ""
     start, body, _ = span(s, "upSwigluE8WResK")
     return s[start:body].rstrip() + ";\n"
+
+
+def hacc8_host(files):
+    """Share the driver's approximation state and both CUDA symbol lookups."""
+    up = get(files, "upswiglu90")
+    if "inline bool diffHacc8Active(" not in up:
+        return ""
+    src = """
+namespace fl90 {
+extern LF_TLS bool PV_HACC_OFF, PV_HACC_HOLD, PV_HACC_USED;
+unsigned* pvOvfPtr();
+unsigned* diffHacc8OvfPtr();
+}
+namespace lfmath { extern LF_TLS int APPROX_MODE; }
+"""
+    src += level2_guard(get(files, "common")) + "namespace tri90 {\n"
+    for decl in ("int diffHacc8MinM(", "bool diffHacc8Active(", "unsigned diffHacc8ForceMask("):
+        src += block(up, "inline " + decl, "\n}")
+    return src + "}\n"
 
 
 def upsplit(files, cold, active):
@@ -741,7 +767,22 @@ def upsplit(files, cold, active):
     target = "af3/src/af3.cu"
     drv = cold[target].decode()
     require(drv.count(HOOK) == 1, "Missing driver binding")
-    cold[target] = drv.replace(HOOK, UP_SHIM + HOOK).encode()
+    shim = UP_SHIM
+    hacc = hacc8_host(files)
+    if hacc:
+        # Unlike a split build, the cold driver can inline every getter call.
+        # Keep symbol lookup and its per-thread cache in the owning TU.
+        for name in ("pvOvfPtr", "diffHacc8OvfPtr"):
+            call = f"fl90::{name}()"
+            require(launch.count(call) == 1, f"Unknown UP call to {name}")
+            shim += f"namespace fl90 {{ unsigned* qbuild_{name}() {{ return {name}(); }} }}\n"
+            hacc = hacc.replace(f"{name}();", f"qbuild_{name}();")
+            launch = launch.replace(call, f"fl90::qbuild_{name}()")
+    if "upSwigluE8WResK<true>" in launch:
+        # Lifting its only caller would lose these two driver-owned CUDA stubs.
+        for arg in ("false", "true"):
+            shim += f"template __global__ void upsw90::upSwigluE8WResK<{arg}>(const __grid_constant__ upsw90::PParams);\n"
+    cold[target] = drv.replace(HOOK, shim + HOOK).encode()
     wrappers = """
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -764,6 +805,7 @@ extern void qbuild_map(CUtensorMap*,const void*,int,int,int,int);
 """
     wrappers += block(common, "#ifndef LF_TLS", "#endif")
     wrappers += block(common, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
+    wrappers += hacc
     wrappers += "\nnamespace upsw90 {\n"
     wrappers += block(s, "struct PParams {")
     wrappers += up_wres_decl(s)
@@ -4099,6 +4141,7 @@ using half = __half;
 """
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
+    src += hacc8_host(files)
     src += "\nnamespace " + ns + " {\n"
 
     def decl(key):
