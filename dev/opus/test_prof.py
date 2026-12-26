@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 class ProfileTest(unittest.TestCase):
-    def profile(self, intervals, *args):
+    def profile(self, intervals, *args, devices=None, processes=None):
         script = Path(__file__).with_name("prof.py")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.sqlite"
@@ -20,6 +20,12 @@ class ProfileTest(unittest.TestCase):
                 db.execute("insert into StringIds values (?,?)", (i, name))
                 db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (?,?,?,1,1,1)",
                            (a * 1000000, b * 1000000, i))
+            for key, values in (("deviceId", devices), ("globalPid", processes)):
+                if values is not None:
+                    self.assertEqual(len(values), len(intervals))
+                    db.execute(f"alter table CUPTI_ACTIVITY_KIND_KERNEL add column {key} integer")
+                    db.executemany(f"update CUPTI_ACTIVITY_KIND_KERNEL set {key}=? where shortName=?",
+                                   [(value, i) for i, value in enumerate(values)])
             db.commit()
             db.close()
             return subprocess.check_output([sys.executable, "-B", script, path, *args],
@@ -68,6 +74,32 @@ class ProfileTest(unittest.TestCase):
         out = self.profile(rows, "--joint", "left", "right", "--window-ns", "0", "10000000")
         self.assertEqual(out.splitlines()[1],
                          "joint ns: A=2000000 B=4000000 overlap=0 union=6000000")
+
+    def test_mixed_sources(self):
+        # Complete overlap in trace time can be two independent GPUs or jobs.
+        rows = [(2, 8, "A"), (2, 8, "B")]
+        for arguments in [(), ("--seq", "B"), ("--joint", "A", "B")]:
+            for devices, processes, key in [([0, 1], None, "deviceId"),
+                                            ([0, 0], [11, 22], "globalPid"),
+                                            (None, [None, None], "globalPid")]:
+                with self.subTest(arguments=arguments, key=key):
+                    with self.assertRaises(subprocess.CalledProcessError) as err:
+                        self.profile(rows, *arguments, devices=devices, processes=processes)
+                    self.assertIn(key, err.exception.output)
+                    self.assertNotIn("span ", err.exception.output)
+
+    def test_sources_in_window(self):
+        rows = [(1, 3, "other"), (2, 8, "A"), (3, 9, "B"), (8, 12, "other")]
+        ids = dict(devices=[1, 0, 0, 2], processes=[7, 8, 8, 9])
+        window = ["--window-ns", "3000000", "8000000"]
+        out = self.profile(rows, "--joint", "A", "B", *window, **ids)
+        self.assertIn("overlap=5000000 union=5000000", out)
+        self.assertEqual(self.profile(rows, "--seq", "B", *window, **ids),
+                         self.profile(rows, "--seq", "B", *window))
+        # One ns on the other GPU now enters the selected window.
+        with self.assertRaises(subprocess.CalledProcessError) as err:
+            self.profile(rows, "--window-ns", "2999999", "8000000", **ids)
+        self.assertIn("deviceId", err.exception.output)
 
     def test_joint_invalid(self):
         rows = [(0, 8, "early"), (20, 25, "late")]

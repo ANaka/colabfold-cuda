@@ -12,9 +12,11 @@ The last fold is estimated from the largest gap in recorded kernel coverage (lat
 on ties, whole trace if none). An internal pause or unequal gaps can fool this heuristic.
 Summed durations count overlap. --seq reports only time uncovered by earlier rows,
 even those before the displayed sequence. --seq selects the middle match in the
-trace or the specified window. Use one GPU and process. All streams are pooled
-in start order (longest first on ties). This excludes idle gaps and cannot
-establish a critical path or predict the savings from removing a kernel.
+trace or the specified window. Use one GPU and process. The reader checks
+deviceId and globalPid when present, across the whole trace or the explicit
+window before estimating gaps. All streams are pooled in start order (longest
+first on ties). This excludes idle gaps and cannot establish a critical path
+or predict the savings from removing a kernel.
 
 --joint uses the same fold or window as the top table. Verify the reported
 launch counts or pass --window-ns when comparing calls. Span runs from the
@@ -61,11 +63,18 @@ if args.window_ns:
     query += "where k.end > ? and k.start < ? "
     limits = (lo, hi, lo, hi)
 db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
-rows = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + query +
+columns = {r[1].lower() for r in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
+sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
+ids = "".join(",k." + key for key in sources)
+rows = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                   "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits).fetchall()
 db.close()
 if not rows:
     sys.exit("no kernel intervals found")
+# A kernel on another GPU can bridge a gap or appear to overlap a local one.
+for i, key in enumerate(sources, start=6):
+    if rows[0][i] is None or any(row[i] != rows[0][i] for row in rows):
+        sys.exit(f"expected one non-null {key} in selected kernel intervals")
 if any(stop < start for start, stop, *_ in rows):
     sys.exit("kernel end precedes start")
 if args.seq:
@@ -85,7 +94,7 @@ if args.seq:
             break
         r = rows[j]
         print("%9.1f %9.1f +%6.1f  %-34s %s" % (
-            (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2][:34], r[3:]))
+            (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2][:34], r[3:6]))
     sys.exit()
 if args.window_ns:
     fold = rows
