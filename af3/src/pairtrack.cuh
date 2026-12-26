@@ -1030,9 +1030,38 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
   half* xLn = scratch<half>("tr.wg80ln", allocRows * (size_t)C);
   const float* sc = W(pre + ".inputLayerNormScale");
   const float* of = W(pre + ".inputLayerNormOffset");
+#if LF_TRANSDOWN_H16_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+  unsigned* tdOvf = nullptr;
+  const half* tdWd = nullptr;
+  const std::string t2w = pre + ".transition2";
+  if (I >= 64 && (I & 63) == 0 && (C == 320 || C == 448 || C == 512) &&
+      (ccOf() == 120 || ccOf() == 121) && lfmath::allowApprox() && haccAllowed() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(gated)) & 15) == 0 &&
+      lenW(t2w) == (size_t)I * (size_t)C && h16KernReady<transDownGemm80K>()) {
+    const bool upReady = (C == 320) ? h16KernReady<transUpGemm80K<320, half>>()
+                       : (C == 448) ? h16KernReady<transUpGemm80K<448, half>>()
+                                    : h16KernReady<transUpGemm80K<512, half>>();
+    const size_t maxRowTiles = (allocRows + 127) / 128;
+    const size_t maxN = (size_t)std::max(I >> 6, (C + 127) >> 7);
+    if (upReady && (maxRowTiles <= 65535 || maxRowTiles * maxN <= (size_t)INT_MAX)) {
+      tdWd = packedH16Weights(Wh(t2w), I, C);
+      if (tdWd) tdOvf = f8a::pvHaccAcquire();
+    }
+  }
+#endif
   for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
     const size_t r = std::min(rowsPer, rows - r0);
     const float* xRow = pairRow(x, r0, C);
+#if LF_TRANSDOWN_H16_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+    if (tdOvf) {
+      float* dstRow = pairRow(dst, r0, C);
+      if (C == 320)      launchTransUpDownH16Chunk<320>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
+      else if (C == 448) launchTransUpDownH16Chunk<448>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
+      else               launchTransUpDownH16Chunk<512>(xRow, dstRow, sc, of, Wg, tdWd, xLn, gated, r, I, tdOvf);
+      continue;
+    }
+#endif
     if (C == 320)      launchTransUpChunk<320>(xRow, sc, of, Wg, xLn, gated, r, I);
     else if (C == 384) launchTransUpChunk<384>(xRow, sc, of, Wg, xLn, gated, r, I);
     else if (C == 448) launchTransUpChunk<448>(xRow, sc, of, Wg, xLn, gated, r, I);
@@ -2426,7 +2455,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 
 // ---------------------------------------------------------------- grid attention kernels
 #include "flash.cuh"
-#if LF_PTRANS8H_SM12
+#if LF_PTRANS8H_SM12 || (LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12))
 namespace f8a {
 inline unsigned* pvHaccAcquire() {
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
@@ -3412,7 +3441,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                         r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs, 4 * Wd);
             if (first) layBias();
             return 0; });
-      } else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
+      } else {
+        bool didGridH16 = false;
+#if LF_WIDEGEMM80 && LF_GRIDIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
+        if constexpr (std::is_same_v<T, half>) {
+          if (lenW(qkvg) == (size_t)C * (size_t)(4 * Wd))
+            didGridH16 = widegemm80::tryGridInH16(act, qkvgOut, prs, C, 4 * Wd, Wh(qkvg));
+        }
+#endif
+        if (!didGridH16) linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
+      }
       if (gateBias) launchAddGateBias<T>(qkvgOut, gateBias, prs, Wd);
     }
     if constexpr (std::is_same_v<T, half>) {

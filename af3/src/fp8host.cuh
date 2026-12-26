@@ -8,7 +8,7 @@
 namespace f8a {
 using F8 = __nv_fp8_e4m3;
 constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;      // (= fp8kern.cuh's: the LayerNorm'd rows' and the intermediate's e4m3 scales)
-#if LF_PTRANS8H_SM12
+#if LF_PTRANS8H_SM12 || (LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12))
 inline unsigned* pvHaccAcquire();   // defined in pairtrack.cuh right after flash.cuh (fl90::pvOvfDev / PV_HACC_*)
 #endif
 struct E4 { const F8* wt = nullptr; float inv = 1.f; };   // (not "W": the weight accessor W(name) is called below)
