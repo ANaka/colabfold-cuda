@@ -3308,6 +3308,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
 }
 
+// Precompute opm.ln on update-first wide-MSA blocks (Cm=128/192, e.g. OpenDDE) so outerProductMean
+// reaches Hopper FP8 gopm8::runPlain8 + opmP8 (instead of falling back to FP16 cuBLAS + opmOut90K<C,false>).
+#ifndef LF_OPM8_UPDFIRST
+#define LF_OPM8_UPDFIRST 1
+#endif
+
 template <class T>
 void msaBlock(Trunk& t, int k, bool last) {
   std::string B = "trunk.msaBlocks." + std::to_string(k);
@@ -3414,7 +3420,32 @@ void msaBlock(Trunk& t, int k, bool last) {
                   t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
     MSA_OT_DONE = false;
   }
-  if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
+  if (updateFirst) {
+    T* lnUpd = nullptr;
+    if constexpr (std::is_same_v<T, half>) {
+      if (LF_OPM8_UPDFIRST && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
+          && (t.Cm == 128 || t.Cm == 192) && t.S > OPM_SHALLOW) {
+        const std::string opmPre = B + ".outerProductMean";
+        const int Oopm = (int)M.meta(opmPre + ".outerChannels", 32);
+        const bool opm8On = fp8TriHopper() || (LF_OPM8_SM89 && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox());
+        const bool noBias = !hasW(opmPre + ".leftProjectionBias") && !hasW(opmPre + ".rightProjectionBias");
+        const int Sp8Max = (t.Smax + 63) & ~63;
+        const size_t perPlan = (size_t)t.n * Oopm * Oopm;
+        const size_t biPlan = std::max<size_t>(1, std::min<size_t>((size_t)t.n, (size_t)CHUNK / perPlan));
+        const size_t contractBytes = 2 * biPlan * perPlan * sizeof(T) + biPlan * (size_t)t.n * t.C * sizeof(float);
+        const size_t need = (size_t)t.Smax * t.n * t.Cm * sizeof(T) + (size_t)2 * t.n * Oopm * Sp8Max + contractBytes;
+        if (opm8On && noBias && gopm8::hasPlain8(t.Cm, Oopm, true)
+            && roomFor(need, {"opm.ln", "opm.lr8", "opm.Pt"})) {
+          const size_t rows = (size_t)t.S * t.n;
+          lnUpd = scratch<T>("opm.ln", rows * t.Cm);
+          layerNorm2<float, T>(t.msa, lnUpd, rows, t.Cm,
+                               opmPre + ".layerNormInputScale", opmPre + ".layerNormInputOffset");
+        }
+      }
+    }
+    outerProductMean<T>(t, B + ".outerProductMean", lnUpd);
+    stage("msa.opm");
+  }
   LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
