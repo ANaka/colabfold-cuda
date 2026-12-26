@@ -13,7 +13,7 @@
 //       F32 lsum, active |o|>8192 rescale + pvOvf sticky guard): --fp8 --approx
 #pragma once
 #ifndef LF_FG2R64_L2_SM12
-#define LF_FG2R64_L2_SM12 1
+#define LF_FG2R64_L2_SM12 0                                  // (on once FoldBench has scored it: Chai-1 and IntelliFold-2, --approx)
 #endif
 #if LF_FG2R64_L2_SM12
 #include <cstddef>
