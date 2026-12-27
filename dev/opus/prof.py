@@ -10,7 +10,8 @@
   dev/opus/prof.py /tmp/p.sqlite --window-ns START END  # use known trace timestamps instead
 
 The last fold is estimated from the largest gap in recorded kernel coverage (latest
-on ties, whole trace if none). An internal pause or unequal gaps can fool this heuristic.
+on ties, whole trace if none). Zero-duration launches count in the selected rows
+but cover no time and cannot bound a gap. An internal pause or unequal gaps can fool this heuristic.
 Summed durations count overlap. --seq reports only time uncovered by earlier rows,
 even those before the displayed sequence. --seq selects the middle match in the
 trace or the specified window. Use one GPU and process. The reader checks
@@ -98,7 +99,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         if first is None:
             first = row[6:]
             first_start = start
-            end = stop if top_window else start
+            end = stop if top_window else None
         if row[6:] != first:
             for i in range(bad_source):
                 if row[6 + i] != first[i]:
@@ -120,7 +121,11 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                             while keep and rows[keep - 1][0] == start:
                                 keep -= 1
                             del rows[:keep]
-                else:
+                elif stop > start:
+                    # Only covered intervals bound an idle gap. Still validate
+                    # and retain zero-duration launches in the selected suffix.
+                    if end is None:
+                        end = start
                     distance = start - end
                     if distance > 0 and distance >= gap:
                         gap = distance

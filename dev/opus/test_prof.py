@@ -48,6 +48,20 @@ class ProfileTest(unittest.TestCase):
         ]:
             self.assertIn(f"span {span}.0 ms", self.profile(rows))
 
+    def test_empty_intervals_do_not_split_gaps(self):
+        # The largest gap is 10..30, even with a launch at 20 covering no time.
+        rows = [(0, 10, "old"), (20, 20, "point"), (30, 40, "A"), (55, 65, "B")]
+        out = self.profile(rows, "--joint", "A", "B")
+        self.assertIn("span 35.0 ms, kernel sum 20.0 ms", out)
+        self.assertIn("A=10000000 B=10000000 overlap=0 union=20000000", out)
+
+    def test_empty_intervals_do_not_create_gaps(self):
+        for middle in [(40, 50, "B"), (40, 40, "B")]:
+            rows = [(0, 0, "A"), middle, (100, 100, "A")]
+            out = self.profile(rows, "--joint", "A", "B")
+            self.assertIn("no gap, whole trace", out)
+            self.assertIn("A='A' x 2, B='B' x 1", out)
+
     def test_gap_precision(self):
         # INTEGER can compare greater than REAL while their difference rounds to zero.
         n = 1 << 53
