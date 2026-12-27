@@ -257,6 +257,60 @@ def call(*args, expected=True):
     return proc.stdout
 
 
+def check_overlap_names(tmp, src):
+    """An ordinary rename keeps the layout. A by-value cast can change just one include."""
+    cu = src / "af3/src/af3.cu"
+    code = """#include <cuda_runtime.h>
+__device__ int counter;
+template<int N> __global__ void k(int x) { counter = x + N; }
+template<int N> __global__ void side(int* p) { p[1] = N; }
+__global__ void first(int* p) { p[0] = 7; }
+void launch(int* p) { k<1><<<1,1>>>(0); side<2><<<1,1>>>(p); first<<<1,1>>>(p); }
+int main() { return 0; }
+"""
+    old, new, cast = (tmp / name for name in ("ordinary", "renamed", "cast"))
+    opts = ["--src", src, "--parts", "1", "--jobs", "2"]
+    hints = tmp / "one-pin"
+    hints.write_text("_Z1kILi1EEvi\n")
+    cu.write_text(code)
+    call(*opts, "--slot", old, "--pin-hints", hints)
+
+    def changed(a, b):
+        files = ("part0.inc", "part1.inc", "part0.syms", "part1.syms")
+        return {f for f in files if (a / ".sp" / f).read_bytes() != (b / ".sp" / f).read_bytes()}
+
+    renamed = code.replace("first", "fresh")
+    cu.write_text(renamed)
+    out = call(*opts, "--slot", new, "--previous", old, "--overlap-front-end")
+    if "2 registration changes outside template assignments" not in out:
+        raise RuntimeError("Expected the ordinary registration changes to be reported")
+    if "Overlapped inventory verified" not in out or out.count("Compiled part") != 2:
+        raise RuntimeError("Ordinary rename should keep both current compiles")
+    registered = runpy.run_path(str(script))["pins"]["registered"]
+    before, after = (registered(slot / ".sp/stub.c") for slot in (old, new))
+    if before - after != {"_Z5firstPi"} or after - before != {"_Z5freshPi"}:
+        raise RuntimeError("Expected one ordinary kernel rename")
+    pins = (new / ".sp-pin").read_text().split()
+    if changed(old, new) or (new / ".sp/discarded").exists() or "_Z5freshPi" not in pins:
+        raise RuntimeError("Unexpected assignment, discard or missing new pin after rename")
+    for i in range(2):
+        text = sp.check_output(["cuobjdump", "-sass", new / f".sp/p{i}.o"], text=True)
+        functions = re.findall(r"Function :\s+(\w+)", text)
+        if "_Z5freshPi" not in functions or "_Z5firstPi" in functions:
+            raise RuntimeError(f"Part {i} did not compile the renamed kernel")
+    call("--replay", new)
+
+    # KITE's control: changing the cast keeps the same mangled name and owners.
+    cu.write_text(renamed.replace("k(int x)", "k(const __grid_constant__ int x)"))
+    out = call(*opts, "--slot", cast, "--previous", new, "--overlap-front-end")
+    if after != registered(cast / ".sp/stub.c") or changed(new, cast) != {"part1.inc"}:
+        raise RuntimeError("Expected only part1.inc to change")
+    if "Assignment changed" not in out or not (cast / ".sp/discarded").is_dir():
+        raise RuntimeError("Declaration change should discard the provisional objects")
+    call("--replay", cast)
+    print("Ordinary kernel rename and include-only change checks passed.")
+
+
 def test():
     check_flash_tags()
     check_token_epilogues()
@@ -404,6 +458,7 @@ void launch(Param a) {
             sum(candidate[k] != v for k, v in instructions(base).items()),
             "bodies differ from the original build.",
         )
+        check_overlap_names(tmp, src)
         changed = tmp / "new-kernel"
         (p / "af3.cu").write_text(code.replace("}\nint main()", " demo<12><<<1,32>>>(a);\n}\nint main()"))
         out = call(*fast, "--slot", changed, "--jobs", "2")

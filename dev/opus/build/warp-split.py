@@ -310,12 +310,20 @@ def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra,
             with tempfile.TemporaryDirectory(dir=folder, prefix="validate-") as path:
                 expected = Path(path)
                 assign(stub, expected, n, current)
-                same = pins["registered"](old) == pins["registered"](stub)
+                # Provisional objects use current sources. Allow registration changes
+                # only outside both assignments and with byte-identical compiler inputs.
+                _, _, old_assigned, known, _ = pins["inventory"](previous)
+                changed = known ^ pins["registered"](stub)
+                same = changed.isdisjoint(old_assigned)
                 for i in range(n + 1):
                     for suffix in ("inc", "syms"):
                         name = f"part{i}.{suffix}"
                         if (expected / name).read_bytes() != (folder / name).read_bytes():
                             same = False
+                    if changed and not changed.isdisjoint(pins["names"](expected / f"part{i}.syms")):
+                        same = False
+                if same and changed:
+                    print(f"{len(changed)} registration changes outside template assignments", flush=True)
             if not same:
                 stop.set()
             return current, same
