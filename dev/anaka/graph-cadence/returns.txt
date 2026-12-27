@@ -1,0 +1,7 @@
+plain.out 0
+traced.out 0
+0.out 0
+1.out 0
+2.out 0
+3.out 0
+PTTP 700W verified

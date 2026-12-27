@@ -1,0 +1,7 @@
+*.py text eol=lf
+*.md text eol=lf
+*.cu text eol=lf
+*.cuh text eol=lf
+*.txt text eol=lf
+*.xz binary
+SHA256SUMS text eol=lf
