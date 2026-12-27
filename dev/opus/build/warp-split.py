@@ -144,6 +144,10 @@ def prepare(src, root, previous):
         with dest.open("xb") as f:
             f.write(data)
     ensure(stage["snapshot"](root) == initial == stage["snapshot"](src), "Source changed during copy")
+    return len(initial)
+
+
+def build_host(root, count):
     host = root / stage["HOST"]
     sp.run(
         [
@@ -159,9 +163,7 @@ def prepare(src, root, previous):
         ],
         check=True,
     )
-    print(
-        len(initial), "source files, host SHA256", hashlib.sha256(host.read_bytes()).hexdigest(), flush=True
-    )
+    return f"{count} source files, host SHA256 {hashlib.sha256(host.read_bytes()).hexdigest()}"
 
 
 _INTERNAL_MOD_RE = re.compile(rb"_INTERNAL_[0-9a-fA-F]{8}_(\d+_[A-Za-z0-9_]+_)[0-9a-fA-F]{8}")
@@ -339,6 +341,8 @@ def split_build(
     workers = n + 3 if jobs is None else min(jobs, n + 3)
     ensure(workers >= 1, "Use at least one worker")
     ensure(nvcc_threads >= 0 and split_compile >= 0, "CUDA compiler thread counts cannot be negative")
+    if previous is None:
+        ensure(shutil.which("g++"), "Put g++ on PATH for a cold split")
     nvcc = shutil.which("nvcc")
     ensure(
         nvcc and shutil.which("cuobjdump") and shutil.which("objcopy"),
@@ -368,7 +372,11 @@ def split_build(
     if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
         flags.append("-static-global-template-stub=false")
     flags += ["-diag-suppress", "20279"]
-    prepare(src, root, previous)
+    source_count = prepare(src, root, previous)
+    # A previous slot already supplied the host object. Keep small cold builds serial here.
+    if source_count is not None and workers < 3:
+        print(build_host(root, source_count), flush=True)
+        source_count = None
     start = time.monotonic()
     work = root / "af3"
     folder = root / ".sp"
@@ -427,10 +435,13 @@ def split_build(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             front = pool.submit(frontend, work, flags, folder)
             extra = pool.submit(build_extra)
+            host = pool.submit(build_host, root, source_count) if source_count is not None else None
             front.result()
             print(f"Front end {time.monotonic() - start:.1f} s", flush=True)
             keep = pins["preflight"](previous, folder / "stub.c", True) if previous else (hints or set())
             extra.result()
+            if host is not None:
+                print(host.result(), flush=True)
 
     # Use device images only to suggest initial pins. Never link them.
     # The ordinary object builds, scans and validation below are mandatory.
@@ -755,7 +766,7 @@ def main():
     parser.add_argument("--slot", type=Path, help="New directory for all build artifacts")
     parser.add_argument("--previous", type=Path, help="Previously checked split on this host")
     parser.add_argument("--parts", type=int, default=10, help="Number of side units in the layout (default 10)")
-    parser.add_argument("--jobs", type=int, help="Concurrent build tasks, including the front end and fp8pair (default parts + 3)")
+    parser.add_argument("--jobs", type=int, help="Concurrent build tasks, including the front end, fp8pair and cold host compile (default parts + 3)")
     parser.add_argument("--nvcc-threads", type=int, default=0, help="Pass --threads to nvcc (default 0)")
     parser.add_argument("--split-compile", type=int, default=4, help="Pass --split-compile to nvcc (default 4)")
     parser.add_argument(
