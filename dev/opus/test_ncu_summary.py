@@ -140,6 +140,29 @@ class SummaryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"repeated gpu__time_duration[.]sum at line 15"):
                 summarize(capture(mixed + [first[0]]), dram)
 
+    def test_ignored_metric_after_other_launch(self):
+        # The final L2 metric is unrequested but still belongs to launch 0.
+        header = HEADER + ("Device UUID",)
+        first = launch(0)
+        for key, value, error in [("Metric Name", "", "missing or invalid launch fields"),
+                                  ("Device UUID", "other", "mixed device, process or host"),
+                                  ("Grid Size", "(6, 1, 1)", "ambiguous launch ID")]:
+            rows = [r + ["same"] for r in first[:3] + launch(1, B)[:3] + [first[3]]]
+            rows[-1][header.index(key)] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"{error} at line 9$"):
+                summarize(capture(rows, header), dram_only=True)
+
+    def test_repeated_value_validation(self):
+        # An earlier valid value cannot excuse bad grouping or the wrong unit.
+        first = launch(0, ns="1000")
+        for key, value, error in [("Metric Value", "10,00", "invalid or repeated"),
+                                  ("Metric Unit", "byte", "expected ns or nsecond for")]:
+            row = launch(1, ns="1000")[0]
+            row[HEADER.index(key)] = value
+            with self.subTest(key=key), self.assertRaisesRegex(
+                    ValueError, error + r" gpu__time_duration[.]sum at line 9$"):
+                summarize(capture(first + [row]))
+
     def test_partial_or_duplicate(self):
         for rows in [[], [HEADER], launch(1)[:-1], launch(1)*2, launch(1)+[[1, "short"]],
                      launch(1)+launch(2, B)[:-1]]:

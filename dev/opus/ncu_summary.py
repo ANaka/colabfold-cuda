@@ -51,6 +51,7 @@ def summarize(stream, dram_only=False):
     read_origin = fields("Process ID", "Process Name", "Host Name", "Device", "Device ID", "Device UUID", "CC")
     read_identity = fields("Kernel Name", "Context", "Stream", "Block Size", "Grid Size")
     launches = {}
+    parsed_values = {}
     source = None
     for row in rows:
         if not row:
@@ -59,19 +60,27 @@ def summarize(stream, dram_only=False):
             raise ValueError(f"incomplete CSV row at line {rows.line_num}")
         row.append(None)
         launch_id, pid, device, metric, unit, value = read_metric(row)
-        identity = read_identity(row)
-        name = identity[0]
-        if (not IDENTIFIER.fullmatch(launch_id) or not IDENTIFIER.fullmatch(pid)
-                or not device.strip() or name != name.strip()
-                or not name or not name.isprintable() or not metric):
+        if not metric:
             raise ValueError(f"missing or invalid launch fields at line {rows.line_num}")
+        identity = read_identity(row)
         origin = read_origin(row)
-        if source is not None and origin != source:
-            raise ValueError(f"mixed device, process or host at line {rows.line_num}")
-        source = origin
-        previous, values = launches.setdefault(launch_id, (identity, []))
-        if identity != previous:
-            raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
+        mixed_source = source is not None and origin != source
+        previous, values = launches.get(launch_id, (None, None))
+        # A known ID with unchanged origin and identity already passed validation.
+        # For any mismatch, invalid fields take precedence over source and ID errors.
+        if mixed_source or identity != previous:
+            name = identity[0]
+            if (not IDENTIFIER.fullmatch(launch_id) or not IDENTIFIER.fullmatch(pid)
+                    or not device.strip() or name != name.strip()
+                    or not name or not name.isprintable()):
+                raise ValueError(f"missing or invalid launch fields at line {rows.line_num}")
+            if mixed_source:
+                raise ValueError(f"mixed device, process or host at line {rows.line_num}")
+            if previous is not None:
+                raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
+            source = origin
+            values = []
+            launches[launch_id] = (identity, values)
         slot = slots.get(metric)
         if slot is None:
             continue
@@ -81,11 +90,16 @@ def summarize(stream, dram_only=False):
         i, units = slot
         if unit not in units:
             raise ValueError(f"expected {' or '.join(units)} for {metric} at line {rows.line_num}")
-        if not NUMBER.fullmatch(value) or values[i] is not None:
+        # Only exact, validated spellings can share a number across metrics.
+        number = parsed_values.get(value)
+        if (number is None and not NUMBER.fullmatch(value)) or values[i] is not None:
             raise ValueError(f"invalid or repeated {metric} at line {rows.line_num}")
-        number = float(value.replace(",", ""))
-        if not math.isfinite(number) or (number == 0 and re.search("[1-9]", value.lower().split("e")[0])):
-            raise ValueError(f"out-of-range {metric} at line {rows.line_num}")
+        if number is None:
+            number = float(value.replace(",", ""))
+            if not math.isfinite(number) or (number == 0 and re.search("[1-9]", value.lower().split("e")[0])):
+                raise ValueError(f"out-of-range {metric} at line {rows.line_num}")
+            if len(parsed_values) < 256 and len(value) <= 32:
+                parsed_values[value] = number
         values[i] = number
 
     if not launches:
