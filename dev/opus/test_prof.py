@@ -62,6 +62,16 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("no gap, whole trace", out)
             self.assertIn("A='A' x 2, B='B' x 1", out)
 
+    def test_top_after_repeated_equal_gaps(self):
+        # The third 5 ms gap wins. The trailing point extends the span only.
+        rows = [(0, 3, "old"), (3, 4, "old"), (9, 10, "old"), (15, 16, "old"),
+                (21, 22, "B"), (22, 24, "A"), (24, 25, "B"), (80, 80, "point")]
+        header, *table = self.profile(rows).splitlines()
+        self.assertIn("span 59.0 ms, kernel sum 4.0 ms", header)
+        # Equal duration totals retain first-seen order in the selected group.
+        self.assertEqual([(r.split()[-1], int(r.split()[2])) for r in table],
+                         [("B", 2), ("A", 1), ("point", 1)])
+
     def test_gap_precision(self):
         # INTEGER can compare greater than REAL while their difference rounds to zero.
         n = 1 << 53

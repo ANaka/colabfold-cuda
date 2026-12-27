@@ -86,12 +86,15 @@ class JointCoverage:
         return [sum(tail, prefix) for tail, prefix in zip(self.tail, self.prefix)]
 
 
-def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None):
+def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None, auto_top=False):
     # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
     first = None
     if top_window:
         agg, cnt = collections.Counter(), {}
+    elif auto_top:
+        starts, stops, names = [], [], []
+        pending = None
 
     def add(r):
         nonlocal end
@@ -156,13 +159,29 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                     distance = start - end
                     if distance > 0 and distance >= gap:
                         gap = distance
-                        rows.clear()
+                        if auto_top:
+                            pending = None
+                            if names:
+                                starts.clear()
+                                stops.clear()
+                                names.clear()
+                        else:
+                            rows.clear()
                     if stop > end:
                         end = stop
             except TypeError as exc:
                 deferred = exc
                 select_fold = False
                 top_window = False
+            if auto_top and select_fold:
+                # Delay one row so successive gaps can replace a singleton
+                # without allocating and clearing three list buffers each time.
+                if pending is not None:
+                    starts.append(pending[0])
+                    stops.append(pending[1])
+                    names.append(pending[2])
+                pending = row
+                continue
         elif top_window:
             # No gap can discard a window prefix. Keep the suffix on malformed
             # times so decoding and source/name checks still take precedence.
@@ -186,6 +205,16 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         raise deferred
     if last_from is not None and not markers:
         sys.exit("no kernel named " + last_from)
+    if auto_top:
+        starts.append(pending[0])
+        stops.append(pending[1])
+        names.append(pending[2])
+        # Only the surviving suffix needs counts. Empty launches can still
+        # extend its span beyond the end of positive-duration coverage.
+        agg = collections.Counter()
+        for nm, lo, hi in zip(names, starts, stops):
+            agg[nm] = agg.get(nm, 0) + (hi - lo)
+        return rows, gap, markers, (starts[0], max(stops), agg, collections.Counter(names))
     if top_window and last_from is not None:
         for tied in rows:
             add(tied)
@@ -228,7 +257,8 @@ try:
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     rows, gap, markers, totals = read_intervals(
         cursor, sources, select_fold, last_from=args.last_from,
-        top_window=top_window, joint=joint)
+        top_window=top_window, joint=joint,
+        auto_top=select_fold and args.last_from is None and not args.joint)
 finally:
     db.close()
 if args.seq:
