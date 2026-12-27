@@ -56,6 +56,16 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(table, A + " n=  2     2.0 us  DRAM r/w    1.0/   2.0 MB")
         self.assertEqual(stats, [0, 0, 2])
 
+    def test_unrequested_only_launch(self):
+        rows = launch(0) + launch(9)[3:] + launch(2)[:1]
+        with self.assertRaises(ValueError) as error:
+            summarize(capture(rows), dram_only=True)
+        self.assertEqual(str(error.exception),
+                         "missing ['dram__bytes_read.sum', 'dram__bytes_write.sum', "
+                         "'gpu__time_duration.sum'] for ID 9")
+        with self.assertRaisesRegex(ValueError, "ambiguous launch ID at line 13"):
+            summarize(capture(rows + [launch(9, B)[3]]), dram_only=True)
+
     def test_base_ns(self):
         # Fifteen-column export with ns as observed on a Tesla T4.
         rows = launch(0, ns="33,536") + launch(1, B, ns="33,344")

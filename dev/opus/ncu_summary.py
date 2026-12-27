@@ -26,9 +26,9 @@ NUMBER = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?(?:[Ee][+-
 
 
 def summarize(stream, dram_only=False):
-    units = dict(METRICS[:3] if dram_only else METRICS)
-    # Keep one key per supported metric. CSV supplies a fresh string on every row.
-    metric_keys = {name: name for name in units}
+    metrics = METRICS[:3] if dram_only else METRICS
+    slots = {name: (i, units) for i, (name, units) in enumerate(metrics)}
+    empty = (None,) * len(metrics)
     rows = csv.reader(stream, strict=True)
     for header in rows:
         if header and header[0] == "ID":
@@ -69,35 +69,40 @@ def summarize(stream, dram_only=False):
         if source is not None and origin != source:
             raise ValueError(f"mixed device, process or host at line {rows.line_num}")
         source = origin
-        previous, values = launches.setdefault(launch_id, (identity, {}))
+        previous, values = launches.setdefault(launch_id, (identity, []))
         if identity != previous:
             raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
-        metric = metric_keys.get(metric)
-        if metric is None:
+        slot = slots.get(metric)
+        if slot is None:
             continue
-        if unit not in units[metric]:
-            raise ValueError(f"expected {' or '.join(units[metric])} for {metric} at line {rows.line_num}")
-        if not NUMBER.fullmatch(value) or metric in values:
+        # Unrequested metrics still participate in identity checks.
+        if not values:
+            values.extend(empty)
+        i, units = slot
+        if unit not in units:
+            raise ValueError(f"expected {' or '.join(units)} for {metric} at line {rows.line_num}")
+        if not NUMBER.fullmatch(value) or values[i] is not None:
             raise ValueError(f"invalid or repeated {metric} at line {rows.line_num}")
         number = float(value.replace(",", ""))
         if not math.isfinite(number) or (number == 0 and re.search("[1-9]", value.lower().split("e")[0])):
             raise ValueError(f"out-of-range {metric} at line {rows.line_num}")
-        values[metric] = number
+        values[i] = number
 
     if not launches:
         raise ValueError("no launches")
     kernels = defaultdict(list)
     for launch, (identity, values) in launches.items():
-        missing = units.keys() - values.keys()
-        if missing:
-            raise ValueError(f"missing {sorted(missing)} for ID {launch}")
+        values = values or empty
+        if None in values:
+            missing = sorted(name for i, (name, _) in enumerate(metrics) if values[i] is None)
+            raise ValueError(f"missing {missing} for ID {launch}")
         kernels[identity[0]].append(values)
 
     prefixes = defaultdict(list)
     lines = []
     for name, group in kernels.items():
         prefixes[name[:30]].append(len(group))
-        means = [sum(m[key] for m in group) / len(group) for key in units]
+        means = [sum(m[i] for m in group) / len(group) for i in range(len(metrics))]
         if not all(map(math.isfinite, means)):
             raise ValueError("metric sum overflow")
         ns, read, write = means[:3]
