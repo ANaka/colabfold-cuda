@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from dataclasses import dataclass
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -1348,10 +1349,13 @@ def resource_values(line):
 
 def resource_table(path):
     text = capture(["cuobjdump", "-res-usage", str(path)])
-    return {
-        k: resource_values(v)
-        for k, v in re.findall(r"Function ([^:\s]+):\s+([^\n]+)", text)
-    }
+    rows = re.findall(r"Function ([^:\s]+):\s+([^\n]+)", text)
+    parse = resource_values
+    # Only cache within this dump if the first cache-sized sample shows reuse.
+    capacity = 1024
+    if len(rows) >= capacity and len({v for _, v in rows[:capacity]}) < capacity:
+        parse = functools.lru_cache(maxsize=capacity)(parse)
+    return {k: parse(v) for k, v in rows}
 
 
 def inspect_linked(exe, objects, expected, bound):
