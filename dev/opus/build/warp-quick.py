@@ -7,6 +7,7 @@ for final correctness and performance measurements.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -4618,6 +4619,15 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         return atom_list(base, inp, p0, exe, args, flags, wd, bank)
     if args.dispatcher == "tt16":
         return tin_list(base, inp, p0, exe, args, flags, wd, bank)
+    if args.list:
+        # Keep the independent executable scan alive until its first consumer.
+        with ThreadPoolExecutor(1) as audit:
+            inventory = audit.submit(resource_table, exe)
+            return stage_variants(base, inp, p0, exe, args, flags, wd, bank, inventory)
+    return stage_variants(base, inp, p0, exe, args, flags, wd, bank, None)
+
+
+def stage_variants(base, inp, p0, exe, args, flags, wd, bank, inventory):
     route = args.dispatcher
     n, ns, functions, families = STAGE_ROUTES[route]
     if route == "tok400" and "tok90R400_128ctaB8K(" in get(base, n):
@@ -4683,8 +4693,9 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
     f = wd / "launcher.cu"
     obj = wd / "launcher.o"
     replace(f, launcher_diagnostics(host))
-    with ThreadPoolExecutor(1) as audit:
-        inventory = audit.submit(resource_table, exe)
+    with (nullcontext() if inventory is not None else ThreadPoolExecutor(1)) as audit:
+        if inventory is None:
+            inventory = audit.submit(resource_table, exe)
         dt, host_hit = (bank or ObjectBank(None)).compile(flags, f, obj, wd / "host.log")
 
     def declared(path, kind):
