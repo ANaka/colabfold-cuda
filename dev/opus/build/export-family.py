@@ -20,7 +20,7 @@ def export(root):
     folder, owners, templates, _, _ = pins["inventory"](root)
     positive = pins["preflight"](root, folder / "stub.c", True)
     names = sorted(templates)
-    text = sp.run(["c++filt"], input="\n".join(names) + "\n", capture_output=True, text=True, check=True).stdout
+    text = sp.run(["c++filt", "--no-strip-underscore"], input="\n".join(names) + "\n", capture_output=True, text=True, check=True).stdout
     demangled = text.splitlines()
     ensure(len(demangled) == len(names), "Demangler count differs")
     families = {}

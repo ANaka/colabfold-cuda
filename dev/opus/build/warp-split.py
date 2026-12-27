@@ -68,7 +68,7 @@ def assign(stub, out, n, keep, families=None):
     matches = ready + recovered
     names = [entry[2] for entry in matches]
     plain = sp.run(
-        ["c++filt"], input="\n".join(names) + "\n", check=True, capture_output=True, text=True
+        ["c++filt", "--no-strip-underscore"], input="\n".join(names) + "\n", check=True, capture_output=True, text=True
     ).stdout.splitlines()
     ensure(len(plain) == len(names), "Demangler count differs")
     rows = []
