@@ -220,6 +220,24 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(re.findall(r"\+\s*([0-9.]+)\s+(\w+)", out),
                          [("5000.0", "long"), ("0.0", "short")])
 
+    def test_top_window_ties_and_gaps(self):
+        # Clipping ties B with A. Keep both sides of the gap and the latest end.
+        rows = [(0, 8, "B"), (0, 5, "A"), (3, 6, "A"), (11, 15, "late"), (12, 13, "inner")]
+        out = self.profile(rows, "2", "--window-ns", "1000000", "14000000")
+        self.assertIn("span 13.0 ms, kernel sum 18.0 ms", out)
+        table = [line.split() for line in out.splitlines()[1:]]
+        self.assertEqual([(r[-1], r[2]) for r in table], [("B", "1"), ("A", "2")])
+
+    def test_top_window_validation(self):
+        window = ["--window-ns", "1000000", "8000000"]
+        for devices, last, message in [([0, 0, 1], None, "deviceId"),
+                                       (None, None, "shortName"),
+                                       (None, "last", "kernel end precedes start")]:
+            rows = [(0, 4, "ok"), (4, 3, "bad"), (6, 7, last)]
+            with self.assertRaises(subprocess.CalledProcessError) as err:
+                self.profile(rows, *window, devices=devices)
+            self.assertIn(message, err.exception.output)
+
     def test_explicit_window(self):
         rows = [(0, 10, "before"), (8, 12, "left"), (12, 13, "middle"),
                 (18, 25, "right"), (20, 25, "after")]

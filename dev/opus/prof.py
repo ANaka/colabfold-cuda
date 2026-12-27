@@ -42,18 +42,22 @@ def coverage(rows):
         end = max(end, stop)
 
 
-def read_intervals(cursor, sources, estimate):
+def read_intervals(cursor, sources, estimate, *, top_window):
     # A new largest gap supersedes every earlier candidate. Validate even discarded rows.
     rows = []
+    first = None
+    if top_window:
+        agg, cnt = collections.Counter(), collections.Counter()
     gap = 0
     missing = False
     deferred = None
     bad_source = len(sources)
     for row in cursor:
         start, stop = row[0], row[1]
-        if not rows:
+        if first is None:
             first = row[6:]
-            end = start
+            first_start = start
+            end = stop if top_window else start
         if row[6:] != first:
             for i in range(bad_source):
                 if row[6 + i] != first[i]:
@@ -76,8 +80,20 @@ def read_intervals(cursor, sources, estimate):
             except TypeError as exc:
                 deferred = exc
                 estimate = False
+        elif top_window:
+            # No gap can discard a window prefix. Keep the suffix on malformed
+            # times so decoding and source/name checks still take precedence.
+            if not isinstance(start, (int, float)) or not isinstance(stop, (int, float)) or stop < start:
+                top_window = False
+            else:
+                nm = row[2]
+                agg[nm] += stop - start
+                cnt[nm] += 1
+                if stop > end:
+                    end = stop
+                continue
         rows.append(row)
-    if not rows:
+    if first is None:
         sys.exit("no kernel intervals found")
     # A different source can bridge a gap, even if the last group has only one.
     for i, key in enumerate(sources):
@@ -89,7 +105,7 @@ def read_intervals(cursor, sources, estimate):
         sys.exit("kernel end precedes start")
     if deferred is not None:
         raise deferred
-    return rows, gap
+    return rows, gap, (first_start, end, agg, cnt) if top_window else None
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -120,7 +136,8 @@ ids = "".join(",k." + key for key in sources)
 cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                     "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
 try:
-    rows, gap = read_intervals(cursor, sources, not args.seq and not args.window_ns)
+    rows, gap, totals = read_intervals(cursor, sources, not args.seq and not args.window_ns,
+                                      top_window=bool(args.window_ns) and not (args.seq or args.joint))
 finally:
     db.close()
 if args.seq:
@@ -147,13 +164,16 @@ if args.window_ns:
     label, reason = "window", "clipped to %d..%d ns" % (lo, hi)
 else:
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
-agg = collections.Counter(); cnt = collections.Counter()
-# Sum and rank in integer ns so reversing equal work cannot change rounding or ties.
-for row in fold:
-    nm = row[2]
-    agg[nm] += row[1] - row[0]
-    cnt[nm] += 1
-start, end = fold[0][0], max(r[1] for r in fold)
+if totals is None:
+    agg = collections.Counter(); cnt = collections.Counter()
+    # Sum and rank in integer ns so reversing equal work cannot change rounding or ties.
+    for row in fold:
+        nm = row[2]
+        agg[nm] += row[1] - row[0]
+        cnt[nm] += 1
+    start, end = fold[0][0], max(r[1] for r in fold)
+else:
+    start, end, agg, cnt = totals
 if args.joint:
     a, b = args.joint
     if a == b:
