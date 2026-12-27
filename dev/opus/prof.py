@@ -140,7 +140,7 @@ if args.seq:
             break
         r = rows[j]
         print("%9.1f %9.1f +%6.1f  %-34s %s" % (
-            (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2][:34], r[3:6]))
+            (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2], r[3:6]))
     sys.exit()
 fold = rows
 if args.window_ns:
@@ -193,4 +193,4 @@ if args.joint:
     print(f"joint ns: A={left} B={right} overlap={left + right - both} union={both}")
     sys.exit()
 for nm, v in agg.most_common(args.top):
-    print("%8.1f ms %7d  %8.2f us  %s" % (v / 1e6, cnt[nm], v / (1000 * cnt[nm]), nm[:80]))
+    print("%8.1f ms %7d  %8.2f us  %s" % (v / 1e6, cnt[nm], v / (1000 * cnt[nm]), nm))

@@ -190,6 +190,19 @@ class ProfileTest(unittest.TestCase):
             self.assertIn(message, error.exception.output)
             self.assertNotIn("span ", error.exception.output)
 
+    def test_full_names(self):
+        # The variants match stage for 34 characters and each other for 80.
+        stage = "demo::copy::vectorized_store_stage"
+        prefix = stage + "_shared_to_global_contiguous_aligned_threads_"
+        a, b = prefix + "16", prefix + "128"
+        rows = [(0, 1, a), (1, 6, b), (6, 8, a), (8, 10, stage), (10, 11, "copy")]
+        table = [line.split() for line in self.profile(rows).splitlines()[1:]]
+        self.assertEqual([(r[-1], r[2]) for r in table],
+                         [(b, "1"), (a, "2"), (stage, "1"), ("copy", "1")])
+        seq = self.profile(rows, "--seq", table[0][-1], "4")
+        self.assertEqual(re.findall(r"\+\s*[\d.]+\s+(\S+)", seq), [a, b, a, stage, "copy"])
+        self.assertTrue(seq.splitlines()[-1].endswith("copy".ljust(34) + " (1, 1, 1)"))
+
     def test_sequence(self):
         rows = [(0, 100, "first"), (5, 10, "second"), (20, 25, "third"),
                 (60, 110, "target"), (115, 117, "last")]
