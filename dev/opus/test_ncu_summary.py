@@ -98,6 +98,23 @@ class SummaryTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 summarize(capture(rows, HEADER + (field,)))
 
+    def test_sparse_and_permuted_columns(self):
+        rows = launch(0) + launch(1, B)
+        expected = summarize(capture(rows))
+        minimal = ("ID", "Metric Value", "Device", "Metric Unit", "Kernel Name", "Metric Name", "Process ID")
+        for header in (minimal, HEADER[:1] + HEADER[:0:-1]):
+            projected = [[r[HEADER.index(key)] for key in header] for r in rows]
+            self.assertEqual(summarize(capture(projected, header)), expected)
+            with self.assertRaisesRegex(ValueError, "incomplete CSV row at line 3"):
+                summarize(capture([projected[0][:-1]], header))
+
+        for key, error in (("Device UUID", "mixed device"), ("Stream", "ambiguous launch")):
+            sparse = minimal + (key,)
+            projected = [[r[HEADER.index(k)] for k in minimal] + ["same"] for r in rows]
+            projected[1][-1] = "other"
+            with self.assertRaisesRegex(ValueError, error):
+                summarize(capture(projected, sparse))
+
     def test_bad_numbers(self):
         for ns in ["", "NaN", "inf", "-1", "1,23", "2,,000", "1e999", "1e-999", "1+2", "—"]:
             with self.subTest(ns=ns), self.assertRaises(ValueError):

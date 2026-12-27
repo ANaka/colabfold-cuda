@@ -10,6 +10,7 @@ import math
 import re
 import sys
 from collections import defaultdict
+from operator import itemgetter
 
 METRICS = (
     ("gpu__time_duration.sum", ("ns", "nsecond")),
@@ -37,6 +38,16 @@ def summarize(stream, dram_only=False):
     if len(set(header)) != len(header) or not REQUIRED.issubset(header):
         raise ValueError("expected one long-form NCU header with process, device and metric units")
 
+    # Resolve column positions once. Missing optional fields read the trailing
+    # None below, keeping the same origin and launch tuples for sparse exports.
+    positions = {key: i for i, key in enumerate(header)}
+
+    def fields(*keys):
+        return itemgetter(*(positions.get(key, len(header)) for key in keys))
+
+    read_metric = fields("ID", "Process ID", "Device", "Metric Name", "Metric Unit", "Metric Value")
+    read_origin = fields("Process ID", "Process Name", "Host Name", "Device", "Device ID", "Device UUID", "CC")
+    read_identity = fields("Kernel Name", "Context", "Stream", "Block Size", "Grid Size")
     launches = {}
     source = None
     for row in rows:
@@ -44,26 +55,25 @@ def summarize(stream, dram_only=False):
             continue
         if len(row) != len(header):
             raise ValueError(f"incomplete CSV row at line {rows.line_num}")
-        r = dict(zip(header, row))
-        name, metric = r["Kernel Name"], r["Metric Name"]
-        if (not IDENTIFIER.fullmatch(r["ID"]) or not IDENTIFIER.fullmatch(r["Process ID"])
-                or not r["Device"].strip() or name != name.strip()
+        row.append(None)
+        launch_id, pid, device, metric, unit, value = read_metric(row)
+        identity = read_identity(row)
+        name = identity[0]
+        if (not IDENTIFIER.fullmatch(launch_id) or not IDENTIFIER.fullmatch(pid)
+                or not device.strip() or name != name.strip()
                 or not name or not name.isprintable() or not metric):
             raise ValueError(f"missing or invalid launch fields at line {rows.line_num}")
-        origin = tuple(r.get(x) for x in (
-            "Process ID", "Process Name", "Host Name", "Device", "Device ID", "Device UUID", "CC"))
+        origin = read_origin(row)
         if source is not None and origin != source:
             raise ValueError(f"mixed device, process or host at line {rows.line_num}")
         source = origin
-        identity = (name, r.get("Context"), r.get("Stream"), r.get("Block Size"), r.get("Grid Size"))
-        previous, values = launches.setdefault(r["ID"], (identity, {}))
+        previous, values = launches.setdefault(launch_id, (identity, {}))
         if identity != previous:
             raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
         if metric not in units:
             continue
-        if r["Metric Unit"] not in units[metric]:
+        if unit not in units[metric]:
             raise ValueError(f"expected {' or '.join(units[metric])} for {metric} at line {rows.line_num}")
-        value = r["Metric Value"]
         if not NUMBER.fullmatch(value) or metric in values:
             raise ValueError(f"invalid or repeated {metric} at line {rows.line_num}")
         number = float(value.replace(",", ""))
