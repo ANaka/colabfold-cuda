@@ -20,7 +20,7 @@ class ProfileTest(unittest.TestCase):
                 if name is not None:
                     db.execute("insert into StringIds values (?,?)", (i, name))
                 db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (?,?,?,1,1,1)",
-                           (a * ns_per_unit, b * ns_per_unit, i))
+                           (a * ns_per_unit, None if b is None else b * ns_per_unit, i))
             for key, values in (("deviceId", devices), ("globalPid", processes)):
                 if values is not None:
                     self.assertEqual(len(values), len(intervals))
@@ -47,6 +47,23 @@ class ProfileTest(unittest.TestCase):
             ([(0, 1, "a"), (4, 6, "b"), (9, 10, "c")], 1),
         ]:
             self.assertIn(f"span {span}.0 ms", self.profile(rows))
+
+    def test_gap_precision(self):
+        # INTEGER can compare greater than REAL while their difference rounds to zero.
+        n = 1 << 53
+        for end, expected in [(float(n), ["A", "B"]), (n, ["B"])]:
+            rows = [(0, end, "A"), (n + 1, n + 7, "B")]
+            table = self.profile(rows, ns_per_unit=1).splitlines()[1:]
+            self.assertEqual([line.split()[-1] for line in table], expected)
+
+    def test_validation_before_gap(self):
+        rows = [(0, 1, None), (5, 4, "bad"), (100, 110, "last")]
+        for devices, processes, key in [([0, 0, 1], [7, 8, 8], "deviceId"),
+                                        (None, [7, 8, 8], "globalPid"),
+                                        (None, None, "shortName")]:
+            with self.assertRaises(subprocess.CalledProcessError) as err:
+                self.profile(rows, devices=devices, processes=processes)
+            self.assertIn(key, err.exception.output)
 
     def test_reversed_durations(self):
         # Equal integer totals near the half-unit rounding point for ms or mean us.
@@ -115,6 +132,14 @@ class ProfileTest(unittest.TestCase):
                 self.assertIn("expected one non-null", err.exception.output)
                 out = self.profile(rows, *view, "--window-ns", "10000000", "18000000", **ids)
                 self.assertIn("B='B' x 2", out)
+
+    def test_invalid_timestamps_before_last_group(self):
+        for row, message in [((2, None, None), "kernel shortName missing from StringIds in selected intervals"),
+                             ((3, 2, "bad"), "kernel end precedes start")]:
+            with self.subTest(row=row):
+                with self.assertRaises(subprocess.CalledProcessError) as err:
+                    self.profile([(0, 1, "first"), row, (100, 110, "last")])
+                self.assertEqual(err.exception.output.strip(), message)
 
     def test_missing_string_id(self):
         # An inner join would hide the foreign kernel before the identity check.

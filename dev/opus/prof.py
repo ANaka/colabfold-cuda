@@ -42,6 +42,56 @@ def coverage(rows):
         end = max(end, stop)
 
 
+def read_intervals(cursor, sources, estimate):
+    # A new largest gap supersedes every earlier candidate. Validate even discarded rows.
+    rows = []
+    gap = 0
+    missing = False
+    deferred = None
+    bad_source = len(sources)
+    for row in cursor:
+        start, stop = row[0], row[1]
+        if not rows:
+            first = row[6:]
+            end = start
+        if row[6:] != first:
+            for i in range(bad_source):
+                if row[6 + i] != first[i]:
+                    bad_source = i
+                    break
+        missing = missing or row[2] is None
+        if estimate:
+            # Only discard intervals already known to have valid durations.
+            # On malformed times, retain the suffix and finish decoding first.
+            try:
+                if stop < start:
+                    estimate = False
+                else:
+                    distance = start - end
+                    if distance > 0 and distance >= gap:
+                        gap = distance
+                        rows.clear()
+                    if stop > end:
+                        end = stop
+            except TypeError as exc:
+                deferred = exc
+                estimate = False
+        rows.append(row)
+    if not rows:
+        sys.exit("no kernel intervals found")
+    # A different source can bridge a gap, even if the last group has only one.
+    for i, key in enumerate(sources):
+        if first[i] is None or i == bad_source:
+            sys.exit(f"expected one non-null {key} in selected kernel intervals")
+    if missing:
+        sys.exit("kernel shortName missing from StringIds in selected intervals")
+    if not estimate and any(r[1] < r[0] for r in rows):
+        sys.exit("kernel end precedes start")
+    if deferred is not None:
+        raise deferred
+    return rows, gap
+
+
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("trace", type=Path)
 parser.add_argument("top", type=int, nargs="?", default=30)
@@ -67,19 +117,12 @@ db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
 columns = {r[1].lower() for r in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
 sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
 ids = "".join(",k." + key for key in sources)
-rows = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
-                  "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits).fetchall()
-db.close()
-if not rows:
-    sys.exit("no kernel intervals found")
-# A kernel on another GPU can bridge a gap or appear to overlap a local one.
-for i, key in enumerate(sources, start=6):
-    if rows[0][i] is None or any(row[i] != rows[0][i] for row in rows):
-        sys.exit(f"expected one non-null {key} in selected kernel intervals")
-if any(row[2] is None for row in rows):
-    sys.exit("kernel shortName missing from StringIds in selected intervals")
-if any(stop < start for start, stop, *_ in rows):
-    sys.exit("kernel end precedes start")
+cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
+                    "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
+try:
+    rows, gap = read_intervals(cursor, sources, not args.seq and not args.window_ns)
+finally:
+    db.close()
 if args.seq:
     if len(args.seq) > 2 or (len(args.seq) == 2 and (not args.seq[1].isdecimal() or int(args.seq[1]) < 1)):
         parser.error("expected --seq NAME [COUNT]")
@@ -99,17 +142,16 @@ if args.seq:
         print("%9.1f %9.1f +%6.1f  %-34s %s" % (
             (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2][:34], r[3:6]))
     sys.exit()
+fold = rows
 if args.window_ns:
-    fold = rows
     label, reason = "window", "clipped to %d..%d ns" % (lo, hi)
 else:
-    gap, first = max(((g, i) for i, g, _ in coverage(rows) if g), default=(0, 0))
-    fold = rows[first:]
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
 agg = collections.Counter(); cnt = collections.Counter()
 # Sum and rank in integer ns so reversing equal work cannot change rounding or ties.
-for a, b, nm, *_ in fold:
-    agg[nm] += b - a
+for row in fold:
+    nm = row[2]
+    agg[nm] += row[1] - row[0]
     cnt[nm] += 1
 start, end = fold[0][0], max(r[1] for r in fold)
 if args.joint:
