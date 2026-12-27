@@ -177,6 +177,29 @@ def normalized_gpu_sha256(path):
     return h.hexdigest()
 
 
+def save_part_zero(keep_dir, folder):
+    # Never pair a retry's object with an earlier attempt's metadata.
+    stub, stamp = folder / "p0.stub.c", folder / "p0.gpu.sha256"
+    stub.unlink(missing_ok=True)
+    stamp.unlink(missing_ok=True)
+    registration = keep_dir / "af3_sp.cudafe1.stub.c"
+    ir = keep_dir / "af3_sp.cudafe1.gpu"
+    if all(p.is_file() and p.stat().st_size for p in (registration, ir)):
+        shutil.copyfile(registration, stub)
+        stamp.write_text(normalized_gpu_sha256(ir) + "\n")
+
+
+def verify_part_zero(prev_sp, folder, gpu_out):
+    # The split wrapper adds a header search path and defines SP_LIST. Its device
+    # code can change without changing the standalone IR or any kernel names.
+    saved = pins["text"](prev_sp / "p0.gpu.sha256")
+    ensure(re.fullmatch(r"[0-9a-f]{64}\n?", saved), "Invalid part 0 digest. Rebuild the split.")
+    ensure(gpu_out.is_file() and gpu_out.stat().st_size, "Missing part 0 device IR")
+    current = normalized_gpu_sha256(gpu_out)
+    ensure(current == saved.strip(), "Part 0 device IR changed. Rebuild the split.")
+    (folder / "p0.gpu.sha256").write_text(current + "\n")
+
+
 def run(cmd, cwd, log):
     with log.open("wb") as stream:
         r = sp.run(cmd, cwd=cwd, stdout=stream, stderr=sp.STDOUT)
@@ -384,7 +407,7 @@ def split_build(
         keep_dir = (folder / "p0keep") if (i == 0 and not probe) else None
         if keep_dir is not None:
             shutil.rmtree(keep_dir, ignore_errors=True)
-            keep_dir.mkdir(exist_ok=True)
+            keep_dir.mkdir()
         cmd = [
             *flags,
             *(["--keep", "--keep-dir", str(keep_dir)] if keep_dir is not None else []),
@@ -409,9 +432,7 @@ def split_build(
                         return
                 ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
         if keep_dir is not None:
-            p0_stub = keep_dir / "af3_sp.cudafe1.stub.c"
-            if p0_stub.is_file():
-                shutil.copyfile(p0_stub, folder / "p0.stub.c")
+            save_part_zero(keep_dir, folder)
             shutil.rmtree(keep_dir, ignore_errors=True)
         print("Probed part" if probe else "Compiled part", i, flush=True)
 
@@ -535,8 +556,8 @@ def host_only_build(src, root, previous):
     prev_p0_stub = prev_sp / "p0.stub.c"
     prev_full_sha_file = prev_sp / "af3.gpu.sha256"
     ensure(
-        prev_p0_stub.is_file() and prev_full_sha_file.is_file(),
-        "Reference split lacks p0.stub.c / af3.gpu.sha256 (build it with this warp-split.py first)",
+        prev_p0_stub.is_file() and prev_full_sha_file.is_file() and (prev_sp / "p0.gpu.sha256").is_file(),
+        "Reference split lacks p0.stub.c, af3.gpu.sha256 or p0.gpu.sha256. Rebuild with this warp-split.py.",
     )
     target = ["-gencode", "arch=compute_90a,code=sm_90a"]
     base_nvcc = [
@@ -675,14 +696,14 @@ def host_only_build(src, root, previous):
             run_stage("cudafe_host", cudafe_host)
 
         t_fe0 = time.monotonic()
-        # Verify unpartitioned src/af3.cu device IR (covers all side-owned template specializations),
+        # Check the unpartitioned source (including templates omitted from part 0),
         # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
         frontend(work, flags, folder)
         run_host_pass()
         run_dev_gpu_pass()
         t_fe = time.monotonic() - t_fe0
 
-        # Fail closed if any unpartitioned device IR or registered kernel set changed (p0 or side parts).
+        # Check both views. Split-only code emitted exclusively on a side part remains out of scope.
         prev_full_sha = prev_full_sha_file.read_text().strip()
         cur_full_sha = (folder / "af3.gpu.sha256").read_text().strip()
         ensure(
@@ -697,6 +718,8 @@ def host_only_build(src, root, previous):
             pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
             "Part 0 registered kernel set changed; run a full split build instead of --host-only",
         )
+
+        verify_part_zero(prev_sp, folder, gpu_out)
 
         # Splice cached .nv_fatbin wrapper into this slot's verified stub and compile host C++ only.
         stub_txt = dev_stub.read_text()
