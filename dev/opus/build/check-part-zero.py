@@ -52,6 +52,13 @@ class PartZero(unittest.TestCase):
                     self.assertFalse((self.ref / MARK).exists())
                 path.write_bytes(saved)
 
+    def test_device_digest_batches(self):
+        # A long line crosses the batch hint. Keep lone CR, CRLF and the unterminated tail.
+        prefix = b"x" * (1 << 20) + b"_INTERNAL_deadbeef_42_src_0a12BCde\r"
+        self.gpu.write_bytes(prefix + b"#line 10\r\nkeep 17\r\n# 44\rkeep 19")
+        expected = b"x" * (1 << 20) + b"_INTERNAL_<MOD>_42_src_<MOD>\rkeep 17\r\nkeep 19"
+        self.assertEqual(split["normalized_gpu_sha256"](self.gpu), hashlib.sha256(expected).hexdigest())
+
     def test_chained_reuse(self):
         for src, dst in ((self.ref, self.child), (self.child, self.next_slot)):
             self.gpu.write_bytes(f'#line 99 "{dst.name}/source"\n'.encode() + BODY)
