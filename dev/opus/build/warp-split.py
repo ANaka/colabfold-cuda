@@ -240,7 +240,10 @@ def frontend(work, flags, folder):
                 prev = sizes
                 if same >= 4:
                     break
-            time.sleep(1)
+            try:
+                proc.wait(timeout=1)
+            except sp.TimeoutExpired:
+                pass
         ensure(proc.poll() in (None, 0), "Front end failed. See " + str(folder / "fe.log"))
         shutil.copyfile(stub, folder / "stub.c")
         (folder / "af3.gpu.sha256").write_text(normalized_gpu_sha256(gpu) + "\n")
@@ -698,7 +701,10 @@ def host_only_build(src, root, previous):
                         prev_sizes = sizes
                         if same >= 4:
                             break
-                    time.sleep(0.5)
+                    try:
+                        proc.wait(timeout=0.5)
+                    except sp.TimeoutExpired:
+                        pass
                 ensure(proc.poll() in (None, 0), f"Host-only cicc front end failed. See {folder / 'host_cicc.log'}")
             ensure(gpu_out.is_file() and gpu_out.stat().st_size > 0, "cicc did not emit device IR")
 
