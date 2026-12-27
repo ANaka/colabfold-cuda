@@ -171,17 +171,21 @@ _INTERNAL_MOD_RE = re.compile(rb"_INTERNAL_[0-9a-fA-F]{8}_(\d+_[A-Za-z0-9_]+_)[0
 
 def normalized_gpu_sha256(path):
     """Hash cicc device IR while ignoring #line directives and path-derived anonymous module IDs."""
+    from io import BytesIO
+
     h = hashlib.sha256()
     # Batch on LF boundaries. The module pattern cannot span a line.
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
-        while lines := stream.readlines(1 << 20):
-            # Match bytes.splitlines even for CR-only records.
-            block = b"".join(lines)
-            if b"\r" in block:
-                lines = block.splitlines(keepends=True)
-            body = b"".join(line for line in lines if not line.startswith((b"# ", b"#line ")))
-            h.update(_INTERNAL_MOD_RE.sub(rb"_INTERNAL_<MOD>_\1<MOD>", body))
+        while block := stream.read(1 << 20):
+            if not block.endswith(b"\n"):
+                block += stream.readline()
+            if b"#" in block:
+                # BytesIO yields LF records lazily. Keep splitlines for bare CR and CRLF.
+                lines = block.splitlines(keepends=True) if b"\r" in block else BytesIO(block)
+                block = b"".join([line for line in lines if not line.startswith((b"# ", b"#line "))])
+                del lines
+            h.update(_INTERNAL_MOD_RE.sub(rb"_INTERNAL_<MOD>_\1<MOD>", block))
         after = os.fstat(stream.fileno())
         ensure(
             (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
