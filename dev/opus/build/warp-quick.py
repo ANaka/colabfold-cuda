@@ -31,12 +31,17 @@ def digest(b):
     return hashlib.sha256(b if isinstance(b, bytes) else b.encode()).hexdigest()
 
 
-def sha(path):
+def read_chunks(path, consume=None):
     with open(path, "rb") as f:
-        h = hashlib.sha256()
         while block := f.read(1 << 20):
-            h.update(block)
-        return h.hexdigest()
+            if consume is not None:
+                consume(block)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    read_chunks(path, h.update)
+    return h.hexdigest()
 
 
 def encode(obj):
@@ -4970,20 +4975,28 @@ def relink(args):
     gates = {weak[label] for label in selected if label in weak} if not args.dispatcher else set()
     known |= gates
 
-    def check_base():
-        return {str(p.relative_to(root)): sha(p) for p in base_objs + [exe]}
+    base_files = objs + [exe]
 
-    base_objs = objs.copy()
-    original = check_base()
+    def check_base():
+        return {str(p.relative_to(root)): sha(p) for p in base_files}
+
+    if args.dispatcher and args.list:
+        # A listing returns before the mutation check and receipt. Keep all read errors.
+        for p in base_files:
+            read_chunks(p)
+        original = None
+    else:
+        original = check_base()
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         wd = Path(tmp)
         driver = p0
         dispatch = None
         if args.dispatcher:
             result = stage_list(base, inp, p0, exe, args, flags, wd, bank)
-            if result is None:
+            if result is None or original is None:
                 bank.close()
                 os.close(lock)
+                require(result is None, "Unexpected link request from --list")
                 return
             driver, group, prior, dispatch = result
             known = undef(driver)
