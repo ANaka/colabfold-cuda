@@ -6,22 +6,27 @@ import subprocess
 import tempfile
 import unittest
 
-HEADER = ("ID", "Kernel Name", "Metric Name", "Metric Value")
+SCRIPT = Path(__file__).resolve().with_name("ncuwarm.sh")
+HEADER = ("ID", "Process ID", "Device", "Stream", "Kernel Name", "Metric Name", "Metric Unit", "Metric Value")
 A = "void demo::tiledKernel<float, 16, 64>"
 B = "void demo::tiledKernel<float, 16, 128>"
 
 
 def launch(i, name=A, ns="1,000"):
-    values = {"gpu__time_duration.sum": ns, "dram__bytes_read.sum": 1000000,
-              "dram__bytes_write.sum": 2000000, "lts__t_bytes.sum": 3000000,
-              "smsp__inst_executed.sum": 4000000,
-              "sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed": 50}
-    return [(i, name, key, value) for key, value in values.items()]
+    values = [
+        ("gpu__time_duration.sum", "ns", ns),
+        ("dram__bytes_read.sum", "byte", 1000000),
+        ("dram__bytes_write.sum", "byte", 2000000),
+        ("lts__t_bytes.sum", "byte", 3000000),
+        ("smsp__inst_executed.sum", "inst", 4000000),
+        ("sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_elapsed", "%", 50),
+    ]
+    return [[i, 72, "GPU (0)", 8, name, *metric] for metric in values]
 
 
 class WarmTest(unittest.TestCase):
-    def report(self, rows, status=0, truncate=False):
-        script = Path(__file__).with_name("ncuwarm.sh").read_text()
+    def report(self, rows, status=0, truncate=False, reader=True):
+        script = SCRIPT.read_text()
         command = "sudo -n /usr/local/cuda/bin/ncu"
         self.assertEqual(script.count(command), 1)
         self.assertIn("--print-units base", script)
@@ -33,7 +38,8 @@ class WarmTest(unittest.TestCase):
             if truncate:
                 # Keep the first digit of the last quoted value and drop the closing quote.
                 path.write_bytes(path.read_bytes().rsplit(b'"', 2)[0] + b'"5')
-            p = subprocess.run(["bash", "-c", script, "test", "demo", "0", "3", "unused"],
+            command_path = SCRIPT if reader else Path(tmp) / "ncuwarm.sh"
+            p = subprocess.run(["bash", "-c", script, str(command_path), "demo", "0", "3", "unused"],
                                env=dict(os.environ, TMPDIR=tmp, DATA=str(path), STATUS=str(status)),
                                text=True, capture_output=True)
             self.assertEqual(list(Path(tmp).iterdir()), [path])
@@ -46,6 +52,36 @@ class WarmTest(unittest.TestCase):
         self.assertEqual(len(p.stdout.splitlines()), 2)
         self.assertIn(A + " n=  2     2.0 us", p.stdout)
         self.assertIn(B + " n=  1     9.0 us", p.stdout)
+        self.assertIn("3/3 launches in 1 group", p.stderr)
+
+    def test_missing_reader_before_capture(self):
+        p = self.report(launch(1), status=37, reader=False)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("ncu_summary.py", p.stderr)
+        self.assertEqual(p.stdout, "")
+
+    def test_streams(self):
+        second = launch(2)
+        for row in second:
+            row[HEADER.index("Stream")] = 9
+        p = self.report(launch(1) + second)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("n=  2", p.stdout)
+
+        # One ID, two half-records. The six counters must not be spliced.
+        for row in second:
+            row[0] = 1
+        p = self.report(launch(1)[:3] + second[3:])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("ambiguous launch ID", p.stderr)
+        self.assertEqual(p.stdout, "")
+
+    def test_scaled_units(self):
+        rows = launch(2)
+        rows[0][HEADER.index("Metric Unit")] = "usecond"
+        p = self.report(launch(1) + rows)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.stdout, "")
 
     def test_failed_capture(self):
         p = self.report(launch(1), status=37)
