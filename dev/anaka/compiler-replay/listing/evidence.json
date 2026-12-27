@@ -1,0 +1,158 @@
+{
+  "sha256": {
+    "slot": "0f08dffbd6d6a5c9352014d275f3be3fd0f704b287030648d1be12a552f338c3",
+    "negative": "6d9264c52e68944e61a383a2855fe2b1214ec845929a36803813da8d2048767a",
+    "sweep": "76ff73a5da041af206066ef658dda7e5688c6b4add4050c89f46121b27e965bb",
+    "scan_edits": "0b9b2238cc9e2a2cd49ad3a850227dd522ea418b21e620ade6121f21416ed636"
+  },
+  "trials": [
+    {
+      "trial": "o3",
+      "A": "431de7f960ea2ee1278e22b8ac6997271847772bb9fe55bc6915d43072952559",
+      "B": "521d6b6e512f038ad5950a2913d671c89ccf2b20f7a9d8f962a7745fdba2178c",
+      "timers": "f088881dc7e1ae43f65e95a1dfd84f12b7703e14e874435541a470e39b3861bb",
+      "order": "ABBABAAB",
+      "wall_ns": [
+        8695867046,
+        7410911879,
+        7536272128,
+        8656006296,
+        7483112045,
+        8691039546,
+        8707220921,
+        7510044421
+      ],
+      "cache": "0113f1b1685dd8f4fa3595863a2f13ce57dfecfa66d9372a1f807190c9263a6f",
+      "direct": "b526a412fb988dc7677944f407f10626783d2116847e73b4d0b2bfff4a3de8c8",
+      "nm": "b02ff272ded1bf6cb30417616b1e082bfa77b7620126facab28917067d4fbb85",
+      "checks": "8362d26294783791aaa9a66e5e5b1882bf2d5b4192a90a0399055492297e5908",
+      "decision": "PASS"
+    },
+    {
+      "trial": "o4",
+      "A": "52dbe24c8a6a5915666a439f8da7b8d36d268e860f4bb51ad89293d38d58c39d",
+      "B": "d209f7855b7318ed84d1f96ce34dd0ec782e77b60c3d134cbcc6404bebda2bc8",
+      "timers": "e1bc937d958960a795c7eee7466abaafd62f469901e4f804e884c2396919df61",
+      "order": "ABBABAAB",
+      "wall_ns": [
+        8657360046,
+        7423899337,
+        7455668753,
+        8726309212,
+        7489128670,
+        8698455212,
+        8684069337,
+        7474876670
+      ],
+      "cache": "e05d1b72fce0029dbcfcc1d161c2ea23c005fa8de86ad1f8dcbfb9260796913c",
+      "direct": "b526a412fb988dc7677944f407f10626783d2116847e73b4d0b2bfff4a3de8c8",
+      "nm": "36854eab5be296a620a151941a6ceb49243394947df2d9c8edeb55bac2f71aa7",
+      "checks": "c8f25334beec85beca59ebb166573a58690ed97c64531bb0a6a911276a68a0c8",
+      "decision": "PASS"
+    },
+    {
+      "trial": "o11",
+      "A": "d209f7855b7318ed84d1f96ce34dd0ec782e77b60c3d134cbcc6404bebda2bc8",
+      "B": "dc12e9fe93a78bd23d650cb699b3d044022d42de5efea7e16aa84daec0a7d266",
+      "timers": "433cdf43a94d362284116eac16d3b989db6545f23a5e3a244e6f9ae6ee4c600b",
+      "order": "ABBABAAB",
+      "wall_ns": [
+        7409291545,
+        6307394087,
+        6495985836,
+        7456765128,
+        6467995753,
+        7524987128,
+        7671263712,
+        6395478420
+      ],
+      "cache": "e86b79e593a97b92c1b26527979f4e05ef1d43efa942be027bb29d736ae43391",
+      "direct": "b526a412fb988dc7677944f407f10626783d2116847e73b4d0b2bfff4a3de8c8",
+      "nm": "99046ffae6f5aaa72f1dca8702c3951dfa2bf6084888717887ffb1b9a87ae8a4",
+      "checks": "e6ec288e6711f81e216b4e6f5b34c8f4705eb2cf40024b4c208fccf7824a6887",
+      "decision": "PASS"
+    },
+    {
+      "trial": "o12",
+      "A": "d209f7855b7318ed84d1f96ce34dd0ec782e77b60c3d134cbcc6404bebda2bc8",
+      "B": "47da33498a35fbe23cf13cbb593d619eb45375ee8033b4ddb85482e8728deeb7",
+      "timers": "b5b71aeb11e2c6ba5639ff8ca6b24c95b93101a5d207f02f240b59095ca27757",
+      "order": "ABBABAAB",
+      "wall_ns": [
+        7578445045,
+        7368054420,
+        7344938004,
+        7560286545,
+        7294573878,
+        7609779087,
+        7734847545,
+        7345999086
+      ],
+      "cache": "ff7e0103a142226a4b292e320673c6ae10a81e8a3801d638a850c1554306e40f",
+      "direct": "b526a412fb988dc7677944f407f10626783d2116847e73b4d0b2bfff4a3de8c8",
+      "nm": "7d5bea917a64eee3134d932a4f671c831c7f1049fc0396502167110d7ba0ec36",
+      "checks": "5fc4442e4b4b1f8dd63518513aa8667b31f1e96d67e10fcbb7dc25cb95e7b63f",
+      "decision": "PASS"
+    },
+    {
+      "trial": "o13",
+      "A": "52dbe24c8a6a5915666a439f8da7b8d36d268e860f4bb51ad89293d38d58c39d",
+      "B": "dc12e9fe93a78bd23d650cb699b3d044022d42de5efea7e16aa84daec0a7d266",
+      "timers": "5e246f6a61b286ead4fe244df91d31a72ebad984c3082665a177b07ea9b28841",
+      "order": "ABBABAAB",
+      "wall_ns": [
+        8915044213,
+        6500519336,
+        6495885503,
+        8809348671,
+        6435002753,
+        8793241671,
+        8901923337,
+        6547216503
+      ],
+      "cache": "96369a35e3e179a04db34bff965f4e805b927c5a7619171e6f0cfed980cf01a2",
+      "direct": "b526a412fb988dc7677944f407f10626783d2116847e73b4d0b2bfff4a3de8c8",
+      "nm": "fca225ef575a2dd045ad319abce8ae1fc8d6735a83ea8555a57bba335d952af0",
+      "checks": "0f1b6ee9ddca75712f6357b53d80225bc3b7813e0afed4b90a3f03934adc8492",
+      "decision": "PASS"
+    },
+    {
+      "trial": "o14",
+      "A": "dc12e9fe93a78bd23d650cb699b3d044022d42de5efea7e16aa84daec0a7d266",
+      "B": "1e7ab79dbba189782433e82904c9c3f8137f3454156bde66cc76a1b922df2fe5",
+      "timers": "12b7dc439eac6902c6a084a95441999614f4ea9811ab4bdb192bdba56ad394da",
+      "order": "AB",
+      "wall_ns": [
+        6475094628,
+        6555056961
+      ],
+      "cache": "32bd0dd0b6638251465f7e8ff8ddaf7f68c7fb4402a6ee0bdb28f7903b84c3c3",
+      "direct": "b526a412fb988dc7677944f407f10626783d2116847e73b4d0b2bfff4a3de8c8",
+      "nm": "ad20616d6439db304d47bc70443ec143ed2bdf2cfd4815bddd52a36be185acff",
+      "checks": "013898a69b1311d8795ba37b1dce1bc1dd054b28eb6d450cc28653f1b646958c",
+      "decision": "STOP"
+    },
+    {
+      "trial": "o15",
+      "A": "ce0c14db1d314531c71fbacb7fab840572611cc1bf35ae546572458c73f2948d",
+      "B": "03691ea8ca36b38599cfed28c1a657725963e8e4c3063f1d5124a285d74fef38",
+      "timers": "e3078c368d3deb876b56bbfa4578f2d12531b000e8ff8f8385211e89d71fffe3",
+      "order": "ABBABAAB",
+      "wall_ns": [
+        7649709087,
+        6444401920,
+        6430197628,
+        7644972253,
+        6521949045,
+        7897131587,
+        7696203295,
+        6529139378
+      ],
+      "cache": "0ede25de3d5a18891e34bd627179f3e8a2d126762769c9a2343679c6da038155",
+      "direct": "e51fcee8109c6953bc614f127707e104aca1a8091e097369280712b86c4b5a5f",
+      "nm": "478d035901314b487be08c343db9308b08f2ae73ff8d436a9c9cfa0d3b4906c8",
+      "checks": "291e47b42de78488494d68b40d4a639019e6aa1e0404edf92aa992cb8e282c32",
+      "decision": "PASS"
+    }
+  ]
+}

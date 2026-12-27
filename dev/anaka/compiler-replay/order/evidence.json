@@ -1,0 +1,77 @@
+{
+  "sha256": {
+    "fixed_inputs": "81ce1cf85b016ced39ec2b4c299f0962dfa48dfd299091f7d9268e3774c66afd",
+    "seed": "9c84c5f47f9d7c184c1957107274adf1ca14a548177b273ba398a20d8ef79763",
+    "pins": "099ae1cda4bb813a15a1dd5c279d4aced45bc812fb5c15abb9f52b047e32abd0",
+    "assignments": "71d4bff43f4421f46de4eaed44ff816a3f61ce4b88d2a29facbffd5a8cc0959a",
+    "host_object": "308e5e6bda61d9b57c762eebd32c8120c01358404fbd409b97b7b81d21af2653",
+    "device_image": "f9cecc6fb4b7f7fb4129a570844d8292a95bb788a322247053b44cfed03e8ba5",
+    "elf_list": "a2f7311eedd65027fbc3152f3bb3e670ab41f49d82ca60d7bf79b71c15823ccc"
+  },
+  "trials": [
+    {
+      "trial": "q1",
+      "arm": "A",
+      "wall_ns": 839372431859,
+      "submitted": "01234",
+      "finished": "01234",
+      "part_ns": [
+        220045766500,
+        546968438200,
+        567918186700,
+        569165123100,
+        540731611700
+      ],
+      "driver_sha256": "8dd78e02675f283d6e06254de390bc5af92c4ab6f53b5a5c0e066587eb890820",
+      "checks_sha256": "72e4fa622d6a5e40b5d9f559ea04df5360f736b444ff8680bb5e0da9d5eb8653"
+    },
+    {
+      "trial": "q2",
+      "arm": "B",
+      "wall_ns": 826260957269,
+      "submitted": "12340",
+      "finished": "12340",
+      "part_ns": [
+        192495444300,
+        554228222500,
+        578360355900,
+        580116455900,
+        592638636500
+      ],
+      "driver_sha256": "67f96fd22fbda69e08bdeeb46cee5280ac00d30c1286425856bdfaefb240351e",
+      "checks_sha256": "72e4fa622d6a5e40b5d9f559ea04df5360f736b444ff8680bb5e0da9d5eb8653"
+    },
+    {
+      "trial": "q3",
+      "arm": "B",
+      "wall_ns": 819239153516,
+      "submitted": "12340",
+      "finished": "12340",
+      "part_ns": [
+        190565525600,
+        549460696900,
+        569611088300,
+        575424208200,
+        586608501400
+      ],
+      "driver_sha256": "67f96fd22fbda69e08bdeeb46cee5280ac00d30c1286425856bdfaefb240351e",
+      "checks_sha256": "72e4fa622d6a5e40b5d9f559ea04df5360f736b444ff8680bb5e0da9d5eb8653"
+    },
+    {
+      "trial": "q4",
+      "arm": "A",
+      "wall_ns": 831677293688,
+      "submitted": "01234",
+      "finished": "01234",
+      "part_ns": [
+        220020299100,
+        539645594500,
+        562228358800,
+        566268891100,
+        532434393600
+      ],
+      "driver_sha256": "8dd78e02675f283d6e06254de390bc5af92c4ab6f53b5a5c0e066587eb890820",
+      "checks_sha256": "72e4fa622d6a5e40b5d9f559ea04df5360f736b444ff8680bb5e0da9d5eb8653"
+    }
+  ]
+}
