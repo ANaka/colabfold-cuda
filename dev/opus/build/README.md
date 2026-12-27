@@ -63,6 +63,13 @@ are assigned to objects and checks the device-global scan reports. The last comm
 compiles the host launcher and checks its dependencies against the matching split.
 Omit `--dispatcher tt16` to check every launcher. The source must still match the split.
 
+For a later `--host-only --previous "$work/base"` relink on the same machine and
+toolchain, archive the whole slot, including hidden files. Check the restored tree
+against the original. The relink needs the staged sources, `cpp/featurise/standalone.o`,
+`.sp/p0.stub.c`, `.sp/af3.gpu.sha256` and `.sp/p0.gpu.sha256`. Replay can pass when
+these are missing. Restore omitted files from the same split. If the original lacks
+the metadata, build a fresh split with the current driver.
+
 For a fresh build on another machine, copy just the pin names from a
 checked build of the same revision. The exporter reads the old stub again
 to include recovered names missing from its assignments.
