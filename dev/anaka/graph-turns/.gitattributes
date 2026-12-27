@@ -1,0 +1,5 @@
+*.md text eol=lf
+*.cu text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.xz binary

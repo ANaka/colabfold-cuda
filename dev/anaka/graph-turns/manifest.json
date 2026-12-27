@@ -1,0 +1,35 @@
+{
+  "inputs": {
+    "PLAN.md": "d2b808bc5ac2c081c3c23b0307396263b2a965ec3b65a48ffea1af278c50ede2",
+    "oracle.py": "5330d55c17a6d65e1750a0ec4bb9f7db1cbba0a4d9e392355685c6db6fab269e",
+    "independent.py": "9576a47a153e5a1aaef33db6bad4176fbfc427686575c927cd1dd658e551f0b4",
+    "turns.cu": "9bf59cd1cd3633543f2ad040ae0f204886524f609e6e9dd23da4548f0b478aca"
+  },
+  "captures": {
+    "h100-0.out.xz": {
+      "rc": 0,
+      "xz_sha256": "e04111ebaab18aca637a726950771195eb1c3921f1a4a9e9cc31e64bcdc34788",
+      "stdout_sha256": "2c4158a4003fa48fd5dbf2467462cc42362ee168fda3199b61dbd86905e6044b"
+    },
+    "h100-1.out.xz": {
+      "rc": 0,
+      "xz_sha256": "1f39492c718aaacd4cf789041d1ca8fd48bc4310dcf1a4a9391f2d96da01aad6",
+      "stdout_sha256": "f30d0a903c64a7f7bf03dcf71e556aa5b1ee05424072570770926dd7d2204a52"
+    },
+    "h100-2.out.xz": {
+      "rc": 0,
+      "xz_sha256": "47bce88fa299755fee3edb6a344d36656329e54dff87aed7402f5d7745f0e438",
+      "stdout_sha256": "fbf5fa6f24e5518ce4ab795d58e2052f2eb5c3dba825dddacca99badf6ecf713"
+    },
+    "h100-3.out.xz": {
+      "rc": 0,
+      "xz_sha256": "f17dc97cddf3d407a1dfff7f31936e3851ef8152235517707e85542193224cd6",
+      "stdout_sha256": "ad2670673cbe255cde347deecededae53a79001b35cb42739a2720b46e7da28a"
+    },
+    "t4-0.out.xz": {
+      "rc": 0,
+      "xz_sha256": "e1612b4f3b9ed4292f335a861354a9808cad4f85d5b637c05175322f3b9e7076",
+      "stdout_sha256": "74759786c5bffb7c283b682137f3312eb53b067ce15d4e5a1d5b94386f1bde2b"
+    }
+  }
+}
