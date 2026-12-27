@@ -122,6 +122,14 @@ class SummaryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(capture(launch(0, A, "1e308") + launch(1, A, "1e308")))
 
+    def test_interleaved_metrics(self):
+        first, second = launch(20, ns="0"), launch(3, ns="4,000")
+        mixed = [row for pair in zip(first, reversed(second)) for row in pair]
+        for dram in (False, True):
+            self.assertEqual(summarize(capture(mixed), dram), summarize(capture(first + second), dram))
+            with self.assertRaisesRegex(ValueError, r"repeated gpu__time_duration[.]sum at line 15"):
+                summarize(capture(mixed + [first[0]]), dram)
+
     def test_partial_or_duplicate(self):
         for rows in [[], [HEADER], launch(1)[:-1], launch(1)*2, launch(1)+[[1, "short"]],
                      launch(1)+launch(2, B)[:-1]]:

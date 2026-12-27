@@ -27,6 +27,8 @@ NUMBER = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?(?:[Ee][+-
 
 def summarize(stream, dram_only=False):
     units = dict(METRICS[:3] if dram_only else METRICS)
+    # Keep one key per supported metric. CSV supplies a fresh string on every row.
+    metric_keys = {name: name for name in units}
     rows = csv.reader(stream, strict=True)
     for header in rows:
         if header and header[0] == "ID":
@@ -70,7 +72,8 @@ def summarize(stream, dram_only=False):
         previous, values = launches.setdefault(launch_id, (identity, {}))
         if identity != previous:
             raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
-        if metric not in units:
+        metric = metric_keys.get(metric)
+        if metric is None:
             continue
         if unit not in units[metric]:
             raise ValueError(f"expected {' or '.join(units[metric])} for {metric} at line {rows.line_num}")
