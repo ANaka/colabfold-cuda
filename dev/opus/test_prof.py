@@ -104,6 +104,13 @@ class ProfileTest(unittest.TestCase):
         out = self.profile(rows, "--joint", "A", "B", "--window-ns", "0", str(n + 4), ns_per_unit=1)
         self.assertEqual(out.splitlines()[1], f"joint ns: A={n + 1} B=1 overlap=1 union={n + 1}")
 
+    def test_joint_window_real_suffix(self):
+        # A late REAL switches to Python's sum() even after an integer prefix.
+        rows = [(0, 3, "B"), (0, 1, "A"), (1.0, 1.1, "A"), (1.2, 2.1, "A"), (2.2, 2.4, "A")]
+        out = self.profile(rows, "--joint", "A", "B", "--window-ns", "0", "4", ns_per_unit=1)
+        total = sum([1, 1.1 - 1.0, 2.1 - 1.2, 2.4 - 2.2])
+        self.assertEqual(out.splitlines()[1], f"joint ns: A={total} B=3 overlap={total + 3 - 3} union=3")
+
     def test_joint_early_gap(self):
         # A pause inside the first call exceeds the gap before the second.
         rows = [(0, 1, "init"), (15, 18, "A"), (17, 19, "B"), (22, 24, "A"), (23, 25, "B")]
@@ -159,6 +166,14 @@ class ProfileTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError) as cm:
                 self.profile(rows, *args)
             self.assertIn(message, cm.exception.output)
+
+    def test_joint_window_span_includes_other_names(self):
+        rows = [(0, 12, "other"), (3, 7, "A"), (6, 9, "B")]
+        out = self.profile(rows, "--joint", "A", "B", "--window-ns", "1000000", "11000000")
+        self.assertIn("span 10.0 ms, kernel sum 17.0 ms", out)
+        self.assertIn("kernel range [1000000, 11000000) ns, A='A' x 1, B='B' x 1", out)
+        self.assertEqual(out.splitlines()[1],
+                         "joint ns: A=4000000 B=3000000 overlap=1000000 union=6000000")
 
     def test_joint_disjoint(self):
         rows = [(1, 3, "left"), (3, 4, "leftAgain"), (5, 9, "right")]

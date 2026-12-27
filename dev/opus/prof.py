@@ -49,12 +49,45 @@ def coverage(rows):
         end = max(end, stop)
 
 
-def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None):
+class JointCoverage:
+    """Track the two names and their union in start order."""
+
+    def __init__(self, a, b):
+        self.groups = {a: (0, 2), b: (1, 2)}
+        self.ends = [None] * 3
+        self.prefix = [0] * 3
+        self.tail = [[], [], []]
+
+    def add(self, row):
+        slots = self.groups.get(row[2])
+        if slots is None:
+            return
+        start, stop = row[0], row[1]
+        for i in slots:
+            end = self.ends[i]
+            if end is None:
+                end = self.ends[i] = start
+            added = 0
+            if stop > end:
+                self.ends[i] = stop
+                added = stop - (end if end > start else start)
+            # Integer prefixes sum exactly. After the first REAL contribution,
+            # preserve the original sum() order, including integer zero terms.
+            if self.tail[i] or (added > 0 and isinstance(added, float)):
+                self.tail[i].append(max(0, added))
+            elif added > 0:
+                self.prefix[i] += added
+
+    def totals(self):
+        return [sum(tail, prefix) for tail, prefix in zip(self.tail, self.prefix)]
+
+
+def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None):
     # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
     first = None
     if top_window:
-        agg, cnt = collections.Counter(), collections.Counter()
+        agg, cnt = collections.Counter(), {}
     gap = 0
     markers = 0
     missing = False
@@ -104,8 +137,10 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None):
                 top_window = False
             else:
                 nm = row[2]
-                agg[nm] += stop - start
-                cnt[nm] += 1
+                agg[nm] = agg.get(nm, 0) + (stop - start)
+                cnt[nm] = cnt.get(nm, 0) + 1
+                if joint:
+                    joint.add(row)
                 if stop > end:
                     end = stop
                 continue
@@ -156,11 +191,12 @@ sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
 ids = "".join(",k." + key for key in sources)
 cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                     "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
+joint = JointCoverage(*args.joint) if args.joint and args.window_ns else None
 try:
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     rows, gap, markers, totals = read_intervals(
         cursor, sources, select_fold, last_from=args.last_from,
-        top_window=bool(args.window_ns) and not (args.seq or args.joint))
+        top_window=bool(args.window_ns) and not args.seq, joint=joint)
 finally:
     db.close()
 if args.seq:
@@ -227,7 +263,9 @@ if args.joint:
 
     # A REAL endpoint puts a float in its name's aggregate. Retain sum()
     # in that case to preserve Python's floating-point summation behavior.
-    if isinstance(agg[a], int) and isinstance(agg[b], int):
+    if joint:
+        left, right, both = joint.totals()
+    elif isinstance(agg[a], int) and isinstance(agg[b], int):
         left, right, both = integer_coverage()
     else:
         def covered(*names):
