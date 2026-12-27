@@ -280,7 +280,7 @@ def check_missing_digest(src, slot, base):
     tools = runpy.run_path(str(script))
     build = tools["host_only_build"]
 
-    def registration_only(work, flags, folder):
+    def registration_only(work, flags, folder, ptx_flags):
         if (folder / tools["FULL_IR"]).exists():
             raise RuntimeError("Child inherited a standalone digest")
         stub = folder / "stub.c"

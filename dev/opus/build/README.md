@@ -79,7 +79,9 @@ only a prefix of the device file.
 The relink compares normalized device IR and registered kernel names for both
 the standalone and part-zero sources.
 Both checks wait for nvcc to finish in a private directory. They discard the
-fast-compile PTX. The linked objects keep their original compiler settings.
+PTX, requesting fast compilation with CUDA 12.5 or newer. The linked objects
+keep their original optimization settings. The builder only suppresses diagnostic
+20279 with CUDA 12.8 or newer. Older compilers can reject the number itself.
 
 For a fresh build on another machine, copy just the pin names from a
 checked build of the same revision. The exporter reads the old stub again

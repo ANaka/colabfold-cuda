@@ -53,6 +53,17 @@ class PartZero(unittest.TestCase):
                     self.assertFalse((self.ref / MARK).exists())
                 path.write_bytes(saved)
 
+    def test_optional_flags(self):
+        flags = split["optional_flags"]
+        fast = ["-Ofc=max"]
+        modern = (["-diag-suppress", "20279"], fast)
+        self.assertEqual(flags("unrecognized"), ([], []))
+        self.assertEqual(flags("Cuda compilation tools, release 12.4, V12.4.131"), ([], []))
+        for version in ("12.5", "12.6"):
+            self.assertEqual(flags(f"release {version},"), ([], fast))
+        for version in ("12.8", "12.10", "13.0", "13.2"):
+            self.assertEqual(flags(f"release {version},"), modern)
+
     def test_device_outputs(self):
         # A and B share a 4 KiB prefix. Only the final byte changes, never the size.
         writer = """
@@ -60,6 +71,7 @@ import os, signal, sys, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 mode = sys.argv[1]
+assert sys.argv.count("-Ofc=max") == (mode == "B")
 a, stub, b, gpu = sys.argv[sys.argv.index("-Xcicc") + 1].split(",")
 assert (a, b) == ("--stub_file_name", "--gen_device_file_name")
 Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"" if mode == "ptx" else b"ptx")
@@ -89,7 +101,8 @@ sys.exit(7 if mode == "exit" else 0)
         for mode in ("A", "B", "term", "exit", "empty", "missing", "ptx", "launcher"):
             with self.subTest(mode=mode):
                 flags = [sys.executable, "-I", "-B", "-c", writer, mode]
-                outputs = split["device_outputs"](self.keep, flags, "sample.cu", log)
+                ptx = ["-Ofc=max"] if mode == "B" else []
+                outputs = split["device_outputs"](self.keep, flags, "sample.cu", log, ptx)
                 if mode in ("A", "B"):
                     with outputs as (stub, gpu):
                         self.assertEqual(stub.read_bytes(), b"complete")

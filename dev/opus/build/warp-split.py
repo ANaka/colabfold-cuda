@@ -243,17 +243,27 @@ def compiler(cmd, cwd, log, env=None):
 FULL_IR = "af3.complete.gpu.sha256"
 
 
+def optional_flags(version):
+    # Older nvcc rejects unknown diagnostic numbers and parses -Ofc as a numeric -O.
+    # Some releases accept -Ofc without listing it in --help.
+    match = re.search(r"\brelease (\d+)\.(\d+)\b", version)
+    release = tuple(map(int, match.groups())) if match else (0, 0)
+    diagnostics = ["-diag-suppress", "20279"] if release >= (12, 8) else []
+    ptx = ["-Ofc=max"] if release >= (12, 5) else []
+    return diagnostics, ptx
+
+
 @contextmanager
-def device_outputs(work, flags, source, log):
+def device_outputs(work, flags, source, log, ptx_flags):
     """Wait for the writer. Stable sizes can hide the last buffer of either file."""
     with tempfile.TemporaryDirectory(dir=log.parent) as tmp:
         keep = Path(tmp).resolve()
         stub, gpu = keep / "device.stub.c", keep / "device.gpu"
         # Stop at PTX, with both cicc outputs retained until after successful exit.
-        # The fast-compile PTX is discarded. All linked objects use the original flags.
+        # The PTX is discarded. All linked objects use the original flags.
         ensure("," not in str(keep), "Comma in compiler option path")
         cmd = [
-            *flags, "--keep", "--keep-dir", str(keep), "--ptx", "-Ofc=max",
+            *flags, "--keep", "--keep-dir", str(keep), "--ptx", *ptx_flags,
             "-Xcicc", f"--stub_file_name,{stub},--gen_device_file_name,{gpu}",
             str(source), "-o", str(keep / "unused.ptx"),
         ]
@@ -311,8 +321,8 @@ def complete_names(stub):
     return {name for _, _, name in ready}
 
 
-def complete_frontend(work, flags, folder):
-    with device_outputs(work, flags, "src/af3.cu", folder / "fe.log") as (stub, gpu):
+def complete_frontend(work, flags, folder, ptx_flags):
+    with device_outputs(work, flags, "src/af3.cu", folder / "fe.log", ptx_flags) as (stub, gpu):
         names = complete_names(stub)
         shutil.copyfile(stub, folder / "stub.c")
         return normalized_gpu_sha256(gpu), names
@@ -473,7 +483,8 @@ def split_build(
     flags = base.copy()
     if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
         flags.append("-static-global-template-stub=false")
-    flags += ["-diag-suppress", "20279"]
+    diagnostics, ptx_flags = optional_flags(sp.check_output([nvcc, "--version"], text=True))
+    flags += diagnostics
     source_count = prepare(src, root, previous)
     # A previous slot already supplied the host object. Keep small cold builds serial here.
     if source_count is not None and workers < 3:
@@ -532,7 +543,7 @@ def split_build(
     def collect():
         nonlocal full_digest
         if prepare_host_only:
-            full_digest, _ = complete_frontend(work, flags, folder)
+            full_digest, _ = complete_frontend(work, flags, folder, ptx_flags)
         else:
             frontend(work, flags, folder)
 
@@ -669,6 +680,7 @@ def host_only_build(src, root, previous):
         "Missing part 0 metadata. Rebuild with --prepare-host-only.",
     )
     target = ["-gencode", "arch=compute_90a,code=sm_90a"]
+    diagnostics, ptx_flags = optional_flags(sp.check_output([nvcc, "--version"], text=True))
     base_nvcc = [
         str(nvcc),
         "-O1",
@@ -678,8 +690,7 @@ def host_only_build(src, root, previous):
         "per-thread",
         "--use_fast_math",
         "-I" + str(nvcc.parent.parent / "extras/CUPTI/include"),
-        "-diag-suppress",
-        "20279",
+        *diagnostics,
     ]
 
     prepare(src, root, previous)
@@ -693,7 +704,7 @@ def host_only_build(src, root, previous):
     if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
         flags.append("-static-global-template-stub=false")
     t_fe0 = time.monotonic()
-    cur_full_sha, names = complete_frontend(work, flags, folder)
+    cur_full_sha, names = complete_frontend(work, flags, folder, ptx_flags)
     t_fe = time.monotonic() - t_fe0
 
     ensure(cur_full_sha, "Missing fresh standalone device digest")
@@ -798,7 +809,7 @@ def host_only_build(src, root, previous):
         # Also verify the wrapper view. Split-only code exclusive to a side part remains out of scope.
         t_fe0 = time.monotonic()
         run_host_pass()
-        with device_outputs(work, p0_flags, wrapper, folder / "host_cicc.log") as (dev_stub, gpu_out):
+        with device_outputs(work, p0_flags, wrapper, folder / "host_cicc.log", ptx_flags) as (dev_stub, gpu_out):
             t_fe += time.monotonic() - t_fe0
             ensure(
                 complete_names(dev_stub) == complete_names(prev_p0_stub),
