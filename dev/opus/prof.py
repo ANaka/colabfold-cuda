@@ -107,7 +107,10 @@ else:
     fold = rows[first:]
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
 agg = collections.Counter(); cnt = collections.Counter()
-for a, b, nm, *_ in fold: agg[nm] += (b - a) / 1e6; cnt[nm] += 1
+# Sum and rank in integer ns so reversing equal work cannot change rounding or ties.
+for a, b, nm, *_ in fold:
+    agg[nm] += b - a
+    cnt[nm] += 1
 start, end = fold[0][0], max(r[1] for r in fold)
 if args.joint:
     a, b = args.joint
@@ -118,7 +121,7 @@ if args.joint:
             sys.exit("no kernel named " + name + " in " + label)
     reason += f", kernel range [{start}, {end}) ns, A={a!r} x {cnt[a]}, B={b!r} x {cnt[b]}"
 
-print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, (end - start) / 1e6, sum(agg.values()), reason))
+print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, (end - start) / 1e6, sum(agg.values()) / 1e6, reason))
 if args.joint:
     def covered(*names):
         selected = [r for r in fold if r[2] in names]
@@ -128,4 +131,4 @@ if args.joint:
     print(f"joint ns: A={left} B={right} overlap={left + right - both} union={both}")
     sys.exit()
 for nm, v in agg.most_common(args.top):
-    print("%8.1f ms %7d  %8.2f us  %s" % (v, cnt[nm], v * 1e3 / cnt[nm], nm[:80]))
+    print("%8.1f ms %7d  %8.2f us  %s" % (v / 1e6, cnt[nm], v / (1000 * cnt[nm]), nm[:80]))

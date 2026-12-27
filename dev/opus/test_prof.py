@@ -1,4 +1,4 @@
-"""Run with python3 dev/opus/test_prof.py. Only synthetic intervals, in ms."""
+"""Run with python3 dev/opus/test_prof.py. Only synthetic intervals, in ms by default."""
 import re
 import sqlite3
 import subprocess
@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 class ProfileTest(unittest.TestCase):
-    def profile(self, intervals, *args, devices=None, processes=None):
+    def profile(self, intervals, *args, devices=None, processes=None, ns_per_unit=1000000):
         script = Path(__file__).with_name("prof.py")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.sqlite"
@@ -20,7 +20,7 @@ class ProfileTest(unittest.TestCase):
                 if name is not None:
                     db.execute("insert into StringIds values (?,?)", (i, name))
                 db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values (?,?,?,1,1,1)",
-                           (a * 1000000, b * 1000000, i))
+                           (a * ns_per_unit, b * ns_per_unit, i))
             for key, values in (("deviceId", devices), ("globalPid", processes)):
                 if values is not None:
                     self.assertEqual(len(values), len(intervals))
@@ -47,6 +47,19 @@ class ProfileTest(unittest.TestCase):
             ([(0, 1, "a"), (4, 6, "b"), (9, 10, "c")], 1),
         ]:
             self.assertIn(f"span {span}.0 ms", self.profile(rows))
+
+    def test_reversed_durations(self):
+        # Equal integer totals near the half-unit rounding point for ms or mean us.
+        for durations in ([16656, 16672, 16672], [1088] * 9 + [1104] * 7):
+            rows, t = [], 0
+            for name, values in (("A", durations), ("B", reversed(durations))):
+                for ns in values:
+                    rows.append((t, t + ns, name))
+                    t += ns
+            table = self.profile(rows, ns_per_unit=1).splitlines()[1:]
+            a, b = (line.split() for line in table)
+            self.assertEqual([a[-1], b[-1]], ["A", "B"])
+            self.assertEqual(a[:-1], b[:-1])
 
     def test_joint(self):
         rows = [(0, 3, "A"), (20, 30, "A"), (20, 28, "A"), (23, 24, "other"),
