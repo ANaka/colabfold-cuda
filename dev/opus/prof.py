@@ -165,11 +165,31 @@ if args.joint:
 
 print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, (end - start) / 1e6, sum(agg.values()) / 1e6, reason))
 if args.joint:
-    def covered(*names):
-        selected = [r for r in fold if r[2] in names]
-        return sum(added for _, _, added in coverage(selected))
+    def integer_coverage():
+        groups = {a: (0, 2), b: (1, 2)}
+        totals, ends = [0] * 3, [None] * 3
+        for row in fold:
+            slots = groups.get(row[2])
+            if slots is None:
+                continue
+            lo, hi = row[0], row[1]
+            for i in slots:
+                edge = ends[i]
+                if edge is None or hi > edge:
+                    totals[i] += hi - (edge if edge is not None and edge > lo else lo)
+                    ends[i] = hi
+        return totals
 
-    left, right, both = covered(a), covered(b), covered(a, b)
+    # A REAL endpoint puts a float in its name's aggregate. Retain sum()
+    # in that case to preserve Python's floating-point summation behavior.
+    if isinstance(agg[a], int) and isinstance(agg[b], int):
+        left, right, both = integer_coverage()
+    else:
+        def covered(*names):
+            selected = [r for r in fold if r[2] in names]
+            return sum(added for _, _, added in coverage(selected))
+
+        left, right, both = covered(a), covered(b), covered(a, b)
     print(f"joint ns: A={left} B={right} overlap={left + right - both} union={both}")
     sys.exit()
 for nm, v in agg.most_common(args.top):

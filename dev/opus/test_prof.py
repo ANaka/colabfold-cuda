@@ -90,6 +90,20 @@ class ProfileTest(unittest.TestCase):
                          "joint ns: A=3000001 B=4500001 overlap=3000001 union=4500001")
         self.assertIn("kernel range [23500000, 28000001) ns, A='B' x 2, B='A' x 2", out)
 
+    def test_joint_duplicate_launches(self):
+        rows = [(0, 7, "A"), (0, 7, "A"), (0, 7, "B"), (2, 6, "B"),
+                (6, 10, "B"), (8, 11, "A"), (8, 11, "A")]
+        out = self.profile(rows, "--joint", "A", "B", ns_per_unit=1)
+        self.assertIn("A='A' x 4, B='B' x 3", out)
+        self.assertEqual(out.splitlines()[1], "joint ns: A=10 B=10 overlap=9 union=11")
+
+    def test_joint_mixed_endpoints(self):
+        # A zero-length REAL contributes integer zero. Adding 0.0 instead loses one ns.
+        n = 1 << 53
+        rows = [(0, 1, "other"), (1.5, 1.5, "A"), (2, n + 3, "A"), (2, 3, "B")]
+        out = self.profile(rows, "--joint", "A", "B", "--window-ns", "0", str(n + 4), ns_per_unit=1)
+        self.assertEqual(out.splitlines()[1], f"joint ns: A={n + 1} B=1 overlap=1 union={n + 1}")
+
     def test_joint_early_gap(self):
         # A pause inside the first call exceeds the gap before the second.
         rows = [(0, 1, "init"), (15, 18, "A"), (17, 19, "B"), (22, 24, "A"), (23, 25, "B")]
