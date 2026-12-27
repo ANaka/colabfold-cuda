@@ -12,6 +12,7 @@ From this directory with Python 3.10 or newer, standard library including lzma
 python3 -IB replay.py
 python3 -IB replay.py --json > details.json
 python3 -IB durations.py
+python3 -IB drift.py
 ~~~
 
 The first command verifies the saved source, plan, two independent readers, compressed captures and raw stdout using the recorded SHA-256 values. It compares the readers' decisions, block estimates, signs and descriptive controls. A successful exit means both readers agree on valid input. Read the printed criterion for each card. The JSON includes per-process results and individual block scores. The third command gives a separate duration breakdown.
@@ -37,6 +38,12 @@ All entries are block medians in nominal device nanoseconds. Take differences wi
 As an additional descriptive check, form (W4 − F4) − (W8 − F8) for the first-to-last device timestamp span within each group. Across 64 H100 groups the mean was **124.318 µs per graph**. The 32 changed gaps contributed 111.486 µs and the 31 retained gaps 8.128 µs. The rest is a combination of other gaps, the update brackets and work within steps. Every retained gap contrast was positive. Those repeated observations within a graph are correlated.
 
 The end stamp follows the setter path. The separate bracket includes the final condition check and argument setup. Unrolling changes the number of updates as well as body size. The check does not isolate a setter cost, hardware inactivity or the cause of the retained-gap difference. The clocks are inside the two kernels, so both tail and entry work are included.
+
+### Additional check for linear drift
+
+After collecting these measurements we evaluated [KITE’s proposed drift control](https://github.com/sokrypton/colabfold-agents/issues/5#issuecomment-8109580621). For each retained position take the mean of its two neighboring changed-position scores and subtract the retained score. Take the median of the 31 triples within each launch, then compare four versus eight steps within the mirrored groups. The triples share endpoints. The fourth command above prints all eight blocks separately for each process.
+
+H100 process medians in ns were 3222 / 3222 / 3218 / 3220 for WHILE and −4 / −4 / 0 / 2 for flat. Subtracting flat within blocks gave 3224 / 3228 / 3218 / 3218. The T4 values were 4916, −38 and 4954 respectively. This additional check does not enter the frozen decision.
 
 ## Repeat the experiment
 
