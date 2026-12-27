@@ -544,6 +544,8 @@ void update(int s, const int* t) {
         )
         if side_fail.returncode == 0 or "Device IR changed" not in side_fail.stderr:
             raise RuntimeError(f"Expected Device IR changed rejection, got rc={side_fail.returncode}: {side_fail.stderr}")
+        if any((tmp / "host-only-side-dev" / ".sp").glob("host_*.log")):
+            raise RuntimeError("Host-only relink replayed part 0 before rejecting the standalone IR change")
         (p / "af3.cu").write_text(code)
         # Fresh auxiliary rebuild: #ifndef __CUDA_ARCH__ host-only header edit in fp8_extra.cuh (leaving fp8pair.cu untouched).
         fp8_hdr.write_text('#pragma once\n#ifndef __CUDA_ARCH__\nextern "C" int verify_fp8_host_sentinel() { return 42; }\n#endif\n')

@@ -710,8 +710,6 @@ def host_only_build(src, root, previous):
         # Check the unpartitioned source (including templates omitted from part 0),
         # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
         frontend(work, flags, folder)
-        run_host_pass()
-        run_dev_gpu_pass()
         t_fe = time.monotonic() - t_fe0
 
         # Check both views. Split-only code emitted exclusively on a side part remains out of scope.
@@ -725,6 +723,12 @@ def host_only_build(src, root, previous):
             pins["registered"](folder / "stub.c") == pins["registered"](prev_sp / "stub.c"),
             "Registered kernel set changed; run a full split build instead of --host-only",
         )
+
+        # Keep validation outside the reported front-end time.
+        t_fe0 = time.monotonic()
+        run_host_pass()
+        run_dev_gpu_pass()
+        t_fe += time.monotonic() - t_fe0
         ensure(
             pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
             "Part 0 registered kernel set changed; run a full split build instead of --host-only",
