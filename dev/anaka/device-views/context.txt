@@ -1,0 +1,11 @@
+base full (11, 13) IR c32b2cb4601510fe words e29211293c10e082
+base part (17, 19) IR 9d1ced2e98f4ef8c words b589ace533c51278
+repeat full (11, 13) IR c32b2cb4601510fe words e29211293c10e082
+repeat part (17, 19) IR 9d1ced2e98f4ef8c words b589ace533c51278
+macro full (11, 13) IR c32b2cb4601510fe words e29211293c10e082
+macro part (29, 19) IR be3adddd0beb1d4e words 3cefdbe7834770d8
+nested full (11, 13) IR c32b2cb4601510fe words e29211293c10e082
+nested part (17, 31) IR 75518b5649190069 words 7ac40797f4b3aad9
+ordinary full (37, 13) IR 6375228ec23d8040 words f356160e2307cb11
+ordinary part (17, 19) IR 9d1ced2e98f4ef8c words b589ace533c51278
+Confirmed two split-view changes with identical ordinary IR and one unchanged registration per view.

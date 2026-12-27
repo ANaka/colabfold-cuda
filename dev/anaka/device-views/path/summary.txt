@@ -1,0 +1,36 @@
+plain base kept ids 0 raw/body/norm fbe9cb963904 79ecb5a6adfd 79ecb5a6adfd host 002c0011c0035fd6 words 30d5060e0c65
+plain repeat kept ids 0 raw/body/norm fbe9cb963904 79ecb5a6adfd 79ecb5a6adfd host 002c0011c0035fd6 words 30d5060e0c65
+plain move kept ids 0 raw/body/norm 1e89561e5868 79ecb5a6adfd 79ecb5a6adfd host 002c0011c0035fd6 words 30d5060e0c65
+plain defaults kept ids 0 raw/body/norm 1e89561e5868 79ecb5a6adfd 79ecb5a6adfd host 002c0011c0035fd6 words 30d5060e0c65
+plain relink kept ids 0 raw/body/norm 1e89561e5868 79ecb5a6adfd 79ecb5a6adfd host 002c0011c0035fd6 words 30d5060e0c65
+plain relink replay ids 0 raw/body/norm 1e89561e5868 79ecb5a6adfd 79ecb5a6adfd host 002c0011c0035fd6 words 30d5060e0c65
+plain host kept ids 0 raw/body/norm 1e89561e5868 79ecb5a6adfd 79ecb5a6adfd host 00340011c0035fd6 words 30d5060e0c65
+plain host replay ids 0 raw/body/norm 1e89561e5868 79ecb5a6adfd 79ecb5a6adfd host 00340011c0035fd6 words 30d5060e0c65
+plain device kept ids 0 raw/body/norm 19536e4982d0 571fe0cfd403 571fe0cfd403 host 002c0011c0035fd6 words 72dba5ffa775
+plain device replay ids 0 raw/body/norm 19536e4982d0 571fe0cfd403 571fe0cfd403 host 002c0011c0035fd6 words 72dba5ffa775
+plain base vs move changed ['raw']
+plain move vs defaults changed []
+plain move vs relink changed []
+plain relink vs host changed []
+plain relink vs device changed ['raw', 'body', 'norm']
+plain relink kept vs cicc byte match cold vs cicc accept
+plain host kept vs cicc byte match cold vs cicc accept
+plain device kept vs cicc byte match cold vs cicc decline device edit
+anonymous base kept ids 3 raw/body/norm aaea9aa43a75 a307efceb865 10091cc01005 host 002c0011c0035fd6 words 30d5060e0c65
+anonymous repeat kept ids 3 raw/body/norm aaea9aa43a75 a307efceb865 10091cc01005 host 002c0011c0035fd6 words 30d5060e0c65
+anonymous move kept ids 3 raw/body/norm 666039e2b5e7 4c100616cd61 10091cc01005 host 002c0011c0035fd6 words 30d5060e0c65
+anonymous defaults kept ids 3 raw/body/norm 666039e2b5e7 4c100616cd61 10091cc01005 host 002c0011c0035fd6 words 30d5060e0c65
+anonymous relink kept ids 3 raw/body/norm 666039e2b5e7 4c100616cd61 10091cc01005 host 002c0011c0035fd6 words 30d5060e0c65
+anonymous relink replay ids 3 raw/body/norm 666039e2b5e7 4c100616cd61 10091cc01005 host 002c0011c0035fd6 words 30d5060e0c65
+anonymous host kept ids 3 raw/body/norm 666039e2b5e7 4c100616cd61 10091cc01005 host 00340011c0035fd6 words 30d5060e0c65
+anonymous host replay ids 3 raw/body/norm 666039e2b5e7 4c100616cd61 10091cc01005 host 00340011c0035fd6 words 30d5060e0c65
+anonymous device kept ids 3 raw/body/norm a1037470676b 7a91ec300d51 3a07cefdd582 host 002c0011c0035fd6 words 72dba5ffa775
+anonymous device replay ids 3 raw/body/norm a1037470676b 7a91ec300d51 3a07cefdd582 host 002c0011c0035fd6 words 72dba5ffa775
+anonymous base vs move changed ['raw', 'body']
+anonymous move vs defaults changed []
+anonymous move vs relink changed []
+anonymous relink vs host changed []
+anonymous relink vs device changed ['raw', 'body', 'norm']
+anonymous relink kept vs cicc byte match cold vs cicc accept
+anonymous host kept vs cicc byte match cold vs cicc accept
+anonymous device kept vs cicc byte match cold vs cicc decline device edit
