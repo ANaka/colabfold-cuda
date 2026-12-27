@@ -1,4 +1,5 @@
 """Exercise family export, import and reassignment on synthetic split records with c++filt."""
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -46,6 +47,20 @@ __cudaRegisterEntry(H, ((void ( *)(const struct Param))demo<1> ), _Z4demoILi1EEv
         stub.write_text(source.replace("SUFFIX", ", bad"))
         with self.assertRaisesRegex(ValueError, "Unsupported kernel launch cast"):
             entries(stub)
+
+    def test_stub_declaration_bounds(self):
+        stub = self.root / "stub.c"
+        key = "_Z4demoILi0EEvi"
+        registrations(stub, [key])
+        text = stub.read_text()
+        for prefix in ("", ":", "\u0301"):
+            stub.write_text(text.replace("__device_stub_", prefix + "__device_stub_")
+                            + "void __device_stub__Zextra(int);\n")
+            self.assertEqual(split["pins"]["registered"](stub), {key})
+        for prefix in ("_", "x", "é"):
+            stub.write_text(text.replace("__device_stub_", prefix + "__device_stub_"))
+            with self.assertRaisesRegex(ValueError, "Registration missing its device stub"):
+                split["pins"]["registered"](stub)
 
     def test_forward(self):
         main, side, new = [f"_Z4sameILi{i}EEvi" for i in (1, 2, 3)]
@@ -114,6 +129,15 @@ __cudaRegisterEntry(H, ((void ( *)(const struct Param))demo<1> ), _Z4demoILi1EEv
                 check(self.root)
         scan(2)
         self.assertEqual(exporter["export"](self.root)["positive"], [b])
+        binary = self.root / "cf-af3-sp"
+        chunk = 256 * 1024
+        for length in (chunk - 1, chunk, chunk + 1):
+            with self.subTest(length=length):
+                data = b"\0" * (length - 1) + b"\xff"
+                binary.write_bytes(data)
+                with patch("builtins.print") as output:
+                    split["pins"]["audit"](self.root, "final")
+                output.assert_any_call("SHA256", hashlib.sha256(data).hexdigest(), binary.name)
         (folder / "p1.gl").write_text("#functions 1\n")
         with self.assertRaisesRegex(ValueError, "Mixed legacy"):
             exporter["export"](self.root)

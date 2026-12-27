@@ -35,27 +35,39 @@ def entries(p):
     count = data.count(marker)
     ensure(ready and len(ready) <= count <= len(ready) + 1, "Unsupported registration list")
     if len(ready) < count:
-        ensure(";" not in data.rsplit(marker, 1)[-1], "Malformed registration")
+        ensure(data.find(";", data.rfind(marker)) < 0, "Malformed registration")
     names = {name for _, _, name in ready}
     ensure(len(names) == len(ready), "Duplicate kernel registration")
 
     # The front end can retain several registrations in its last output buffer.
     # Prototypes may pass a grid constant by reference. Use the launch cast, which
     # carries the original by-value type, and check every available registration.
-    header = data.split(marker, 1)[0]
-    declared = set(re.findall(r"\b__device_stub_(_Z\w+)\(", header))
+    end = data.index(marker)
+
+    def matches(prefix, suffix):
+        # Skip to the literal, then let the original regex check the word boundary.
+        pattern = re.compile(r"\b" + re.escape(prefix) + suffix)
+        pos = 0
+        while (pos := data.find(prefix, pos, end)) >= 0:
+            if match := pattern.match(data, pos, end):
+                yield match.groups()
+                pos = match.end()
+            else:
+                pos += 1
+
+    declared = {name for (name,) in matches("__device_stub_", r"(_Z\w+)\(")}
     ensure(names <= declared, "Registration missing its device stub")
     if names == declared:
         return ready, []
 
-    prototypes = dict(re.findall(r"\bvoid __device_stub_(_Z\w+)\(([^;{}]*)\);", header))
+    prototypes = dict(matches("void __device_stub_", r"(_Z\w+)\(([^;{}]*)\);"))
     ensure(set(prototypes) == declared, "Incomplete kernel prototype list")
 
     def comparable(args):
         # The device stub can take a reference to a by-value argument.
         return re.sub(r"[\s&]", "", args)
 
-    wrappers = re.findall(r"\bvoid __device_stub_(_Z\w+)\([^;{}]*\)\s*\{([^{}]*)\}", header)
+    wrappers = matches("void __device_stub_", r"(_Z\w+)\([^;{}]*\)\s*\{([^{}]*)\}")
     order = []
     for name, body in wrappers:
         # CUDA 13.2 emits __cudaLaunch(pointer) without the trailing unsigned argument.
@@ -67,7 +79,7 @@ def entries(p):
         )
         order.append((*cast[0], name))
     ensure(
-        len(order) == len(declared) == header.count("__cudaLaunch(")
+        len(order) == len(declared) == data.count("__cudaLaunch(", 0, end)
         and {k for _, _, k in order} == declared,
         "Incomplete kernel wrapper list",
     )
@@ -153,7 +165,11 @@ def audit(root, stage):
         ensure(
             binary.is_file() and not binary.is_symlink() and binary.stat().st_size > 0, "Missing executable"
         )
-        print("SHA256", hashlib.sha256(binary.read_bytes()).hexdigest(), binary.name)
+        digest = hashlib.sha256()
+        with binary.open("rb") as stream:
+            while block := stream.read(256 * 1024):
+                digest.update(block)
+        print("SHA256", digest.hexdigest(), binary.name)
     print(
         f"{stage} checked {len(current)} front-end names, {len(templates)} template assignments, {len(owners[0])} live pins in {len(pins)} list entries, {parts} side parts"
     )
