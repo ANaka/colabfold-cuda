@@ -235,7 +235,41 @@ def compiler(cmd, cwd, log, env=None):
                 proc.wait()
 
 
+# Older slots could contain a live prefix even when the registration list was complete.
+FULL_IR = "af3.complete.gpu.sha256"
+
+
+@contextmanager
+def device_outputs(work, flags, source, log):
+    """Wait for the writer. Stable sizes can hide the last buffer of either file."""
+    with tempfile.TemporaryDirectory(dir=log.parent) as tmp:
+        keep = Path(tmp).resolve()
+        stub, gpu = keep / "device.stub.c", keep / "device.gpu"
+        # Stop at PTX, with both cicc outputs retained until after successful exit.
+        # The fast-compile PTX is discarded. All linked objects use the original flags.
+        ensure("," not in str(keep), "Comma in compiler option path")
+        cmd = [
+            *flags, "--keep", "--keep-dir", str(keep), "--ptx", "-Ofc=max",
+            "-Xcicc", f"--stub_file_name,{stub},--gen_device_file_name,{gpu}",
+            str(source), "-o", str(keep / "unused.ptx"),
+        ]
+        with compiler(cmd, work, log) as proc:
+            ensure(proc.wait() == 0, f"Device front end failed. See {log}")
+            # A wrapper that exits ahead of its worker cannot certify the files.
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise ValueError(f"Device front end left a running process. See {log}")
+        for path in (stub, gpu, keep / "unused.ptx"):
+            ensure(path.is_file() and not path.is_symlink() and path.stat().st_size,
+                   f"Missing or empty {path.name}. See {log}")
+        yield stub, gpu
+
+
 def frontend(work, flags, folder):
+    """Registration discovery only. The live device file must never issue a reuse key."""
     fe = folder / "fe"
     fe.mkdir()
     cmd = [*flags, "--keep", "--keep-dir", str(fe), "-c", "src/af3.cu", "-o", str(fe / "x.o")]
@@ -257,8 +291,27 @@ def frontend(work, flags, folder):
                 pass
         ensure(proc.poll() in (None, 0), "Front end failed. See " + str(folder / "fe.log"))
         shutil.copyfile(stub, folder / "stub.c")
-        (folder / "af3.gpu.sha256").write_text(normalized_gpu_sha256(gpu) + "\n")
     pins["registered"](folder / "stub.c")
+
+
+def complete_names(stub):
+    """Only the fast inventory path may reconstruct missing registrations."""
+    ready, recovered = pins["entries"](stub)
+    text = pins["text"](stub)
+    # A variable registration and the binary callback can follow the last kernel.
+    tail = text[text.rfind("__cudaRegisterEntry("):]
+    ensure(
+        not recovered and re.search(r"\b__cudaRegisterBinary\s*\([^;{}]+\)\s*;\s*}", tail),
+        f"Incomplete registration stub {stub}",
+    )
+    return {name for _, _, name in ready}
+
+
+def complete_frontend(work, flags, folder):
+    with device_outputs(work, flags, "src/af3.cu", folder / "fe.log") as (stub, gpu):
+        names = complete_names(stub)
+        shutil.copyfile(stub, folder / "stub.c")
+        return normalized_gpu_sha256(gpu), names
 
 
 def scan(folder, i, probe=False):
@@ -293,7 +346,7 @@ def scan(folder, i, probe=False):
     return refs & owners
 
 
-def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra, workers):
+def checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers):
     """Compile with the old assignments while independently producing new ones."""
     old = previous / ".sp" / "stub.c"
     stub = folder / "stub.c"
@@ -305,7 +358,7 @@ def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra,
     def validate():
         # Keep this slot until queued compilers know whether the old layout is usable.
         try:
-            frontend(work, flags, folder)
+            collect()
             current = pins["preflight"](previous, stub, True)
             with tempfile.TemporaryDirectory(dir=folder, prefix="validate-") as path:
                 expected = Path(path)
@@ -374,7 +427,7 @@ def checked_overlap(work, flags, folder, previous, n, compile_part, build_extra,
 
 def split_build(
     src, root, previous, n, overlap=False, *, jobs=None, nvcc_threads=0, split_compile=4,
-    discover=False, pin_hints=None, family_seed=None,
+    discover=False, pin_hints=None, family_seed=None, prepare_host_only=False,
 ):
     ensure(not discover or previous is None, "Discovery is only for cold splits")
     ensure(pin_hints is None or (previous is None and not discover), "Pin hints need a separate cold split")
@@ -470,13 +523,22 @@ def split_build(
         run([*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log")
 
     print(f"Using {n} side parts, at most {workers} jobs, --threads {nvcc_threads} --split-compile {split_compile}", flush=True)
+    full_digest = None
+
+    def collect():
+        nonlocal full_digest
+        if prepare_host_only:
+            full_digest, _ = complete_frontend(work, flags, folder)
+        else:
+            frontend(work, flags, folder)
+
     ready = False
     if overlap:
         ensure(previous is not None, "Overlap needs a previous complete split")
-        keep, ready = checked_overlap(work, flags, folder, previous, n, compile_part, build_extra, workers)
+        keep, ready = checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers)
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            front = pool.submit(frontend, work, flags, folder)
+            front = pool.submit(collect)
             extra = pool.submit(build_extra)
             host = pool.submit(build_host, root, source_count) if source_count is not None else None
             front.result()
@@ -570,12 +632,23 @@ def split_build(
     ]
     run(cmd, work, folder / "link.log")
     pins["audit"](root, "final")
+    if prepare_host_only:
+        # Publish the new marker only after the final part-zero compile and the link succeeded.
+        ensure(full_digest and (folder / "p0.gpu.sha256").is_file(), "Missing prepared device metadata")
+        complete_names(folder / "p0.stub.c")
+        (folder / FULL_IR).write_text(full_digest + "\n")
     print(f"Built {target_file} in {time.monotonic() - start:.1f} s. No GPU execution.")
 
 
 def host_only_build(src, root, previous):
     """Fast host-only relink reusing cached device fatbins when cudafe++ device IR is unchanged."""
     ensure(previous is not None, "--host-only requires --previous")
+    stamp = previous / ".sp" / FULL_IR
+    prev_full_sha = pins["text"](stamp).strip() if stamp.is_file() and not stamp.is_symlink() else ""
+    ensure(
+        re.fullmatch(r"[0-9a-f]{64}", prev_full_sha),
+        "Reference split lacks a complete device digest. Rebuild it with --prepare-host-only.",
+    )
     nvcc = shutil.which("nvcc")
     ensure(nvcc and shutil.which("objcopy"), "Put the CUDA toolkit and binutils on PATH")
     ensure(
@@ -587,10 +660,9 @@ def host_only_build(src, root, previous):
     prev_sp, owners, _, _, _ = pins["inventory"](previous)
     n = len(owners) - 1
     prev_p0_stub = prev_sp / "p0.stub.c"
-    prev_full_sha_file = prev_sp / "af3.gpu.sha256"
     ensure(
-        prev_p0_stub.is_file() and prev_full_sha_file.is_file() and (prev_sp / "p0.gpu.sha256").is_file(),
-        "Reference split lacks p0.stub.c, af3.gpu.sha256 or p0.gpu.sha256. Rebuild with this warp-split.py.",
+        prev_p0_stub.is_file() and (prev_sp / "p0.gpu.sha256").is_file(),
+        "Missing part 0 metadata. Rebuild with --prepare-host-only.",
     )
     target = ["-gencode", "arch=compute_90a,code=sm_90a"]
     base_nvcc = [
@@ -611,12 +683,31 @@ def host_only_build(src, root, previous):
     work = root / "af3"
     folder = root / ".sp"
     folder.mkdir()
+
+    # Reject standalone changes before copying side objects or extracting the fatbin.
+    flags = [*base_nvcc]
+    if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
+        flags.append("-static-global-template-stub=false")
+    t_fe0 = time.monotonic()
+    cur_full_sha, names = complete_frontend(work, flags, folder)
+    t_fe = time.monotonic() - t_fe0
+
+    ensure(cur_full_sha, "Missing fresh standalone device digest")
+    ensure(
+        cur_full_sha == prev_full_sha,
+        f"Device IR changed ({prev_full_sha[:12]} -> {cur_full_sha[:12]}); run a full split or warp-quick.py instead",
+    )
+    ensure(
+        names == complete_names(prev_sp / "stub.c"),
+        "Registered kernel set changed; run a full split build instead of --host-only",
+    )
+
     hr = folder / "host_relink"
     hr.mkdir()
 
     # Copy split metadata and side objects from the verified previous split (fp8pair.o is rebuilt fresh).
     shutil.copyfile(previous / ".sp-pin", root / ".sp-pin")
-    for name in ("stub.c", "p0.stub.c", "af3.gpu.sha256", "newpin"):
+    for name in ("p0.stub.c", "newpin"):
         shutil.copyfile(prev_sp / name, folder / name)
     for i in range(n + 1):
         for ext in ("inc", "syms"):
@@ -652,9 +743,6 @@ def host_only_build(src, root, previous):
 
     wrapper = folder / "af3_sp.cu"
     wrapper.write_text(f'#include "{root}/af3/src/af3.cu"\n#include SP_LIST\n')
-    flags = [*base_nvcc]
-    if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
-        flags.append("-static-global-template-stub=false")
     p0_flags = [*flags, "-I" + str(work / "src"), f'-DSP_LIST="{folder / "part0.inc"}"']
 
     p0_obj = folder / "p0.o"
@@ -667,16 +755,12 @@ def host_only_build(src, root, previous):
         )
         dry_cmds = [ln[3:].strip() for ln in dry.stdout.splitlines() if ln.startswith("#$ ")]
         env_exports = {}
-        pre_dev = cicc_cmd = pre_host = cudafe_host = gxx_cmd = None
+        pre_host = cudafe_host = gxx_cmd = None
         for c in dry_cmds:
             if "=" in c and not c.startswith(("gcc", "g++", "cudafe++", "nvcc", '"')):
                 k, v = c.split("=", 1)
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                     env_exports[k] = v.strip('"')
-            elif pre_dev is None and (" -E " in c) and ("cpp1.ii" in c):
-                pre_dev = c
-            elif cicc_cmd is None and ("cicc" in c) and ("--gen_device_file_name" in c):
-                cicc_cmd = c
             elif pre_host is None and (" -E " in c) and ("cpp4.ii" in c):
                 pre_host = c
             elif cudafe_host is None and c.startswith("cudafe++ ") and ("cpp4.ii" in c):
@@ -684,17 +768,13 @@ def host_only_build(src, root, previous):
             elif (" -c " in c) and (str(p0_obj) in c):
                 gxx_cmd = c
         ensure(
-            pre_dev and cicc_cmd and pre_host and cudafe_host and gxx_cmd,
-            "Failed to parse nvcc --dryrun device/host commands",
+            pre_host and cudafe_host and gxx_cmd,
+            "Failed to parse nvcc --dryrun host commands",
         )
 
         stub_c = hr / "af3_sp.cudafe1.stub.c"
-        gpu_out = hr / "af3_sp.cudafe1.gpu"
-        dev_stub = hr / "af3_sp.dev.stub.c"
-        cicc_cmd = re.sub(r'--gen_device_file_name\s+"[^"]+"', f'--gen_device_file_name "{gpu_out}"', cicc_cmd)
-        cicc_cmd = re.sub(r'--stub_file_name\s+"[^"]+"', f'--stub_file_name "{dev_stub}"', cicc_cmd)
         cudafe_host = re.sub(r'--stub_file_name\s+"[^"]+"', f'--stub_file_name "{stub_c}"', cudafe_host)
-        ensure(str(gpu_out) in cicc_cmd and str(stub_c) in cudafe_host, "Failed to redirect front-end outputs")
+        ensure(str(stub_c) in cudafe_host, "Failed to redirect host stub")
         run_env = dict(os.environ)
         run_env.update(env_exports)
 
@@ -707,62 +787,23 @@ def host_only_build(src, root, previous):
                 ensure(False, f"Host-only {label} failed (rc={r.returncode}). See {folder / f'host_{label}.log'}\n{tail}")
             return time.monotonic() - t0
 
-        def run_dev_gpu_pass():
-            run_stage("pre_dev", pre_dev)
-            # cicc emits the complete .cudafe1.gpu and .stub.c before LLVM codegen; stop once both stabilize.
-            with compiler(["bash", "-lc", cicc_cmd], work, folder / "host_cicc.log", env=run_env) as proc:
-                prev_sizes = None
-                same = 0
-                while proc.poll() is None:
-                    if gpu_out.is_file() and dev_stub.is_file():
-                        sizes = (gpu_out.stat().st_size, dev_stub.stat().st_size)
-                        same = same + 1 if sizes == prev_sizes and min(sizes) > 0 else 0
-                        prev_sizes = sizes
-                        if same >= 4:
-                            break
-                    try:
-                        proc.wait(timeout=0.5)
-                    except sp.TimeoutExpired:
-                        pass
-                ensure(proc.poll() in (None, 0), f"Host-only cicc front end failed. See {folder / 'host_cicc.log'}")
-            ensure(gpu_out.is_file() and gpu_out.stat().st_size > 0, "cicc did not emit device IR")
-
         def run_host_pass():
             run_stage("pre_host", pre_host)
             run_stage("cudafe_host", cudafe_host)
 
-        t_fe0 = time.monotonic()
-        # Check the unpartitioned source (including templates omitted from part 0),
-        # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
-        frontend(work, flags, folder)
-        t_fe = time.monotonic() - t_fe0
-
-        # Check both views. Split-only code emitted exclusively on a side part remains out of scope.
-        prev_full_sha = prev_full_sha_file.read_text().strip()
-        cur_full_sha = (folder / "af3.gpu.sha256").read_text().strip()
-        ensure(
-            cur_full_sha == prev_full_sha,
-            f"Device IR changed ({prev_full_sha[:12]} -> {cur_full_sha[:12]}); run a full split or warp-quick.py instead",
-        )
-        ensure(
-            pins["registered"](folder / "stub.c") == pins["registered"](prev_sp / "stub.c"),
-            "Registered kernel set changed; run a full split build instead of --host-only",
-        )
-
-        # Keep validation outside the reported front-end time.
+        # Also verify the wrapper view. Split-only code exclusive to a side part remains out of scope.
         t_fe0 = time.monotonic()
         run_host_pass()
-        run_dev_gpu_pass()
-        t_fe += time.monotonic() - t_fe0
-        ensure(
-            pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
-            "Part 0 registered kernel set changed; run a full split build instead of --host-only",
-        )
+        with device_outputs(work, p0_flags, wrapper, folder / "host_cicc.log") as (dev_stub, gpu_out):
+            t_fe += time.monotonic() - t_fe0
+            ensure(
+                complete_names(dev_stub) == complete_names(prev_p0_stub),
+                "Part 0 registered kernel set changed; run a full split build instead of --host-only",
+            )
+            verify_part_zero(prev_sp, folder, gpu_out)
+            stub_txt = dev_stub.read_text()
 
-        verify_part_zero(prev_sp, folder, gpu_out)
-
-        # Splice cached .nv_fatbin wrapper into this slot's verified stub and compile host C++ only.
-        stub_txt = dev_stub.read_text()
+        # Splice the cached .nv_fatbin wrapper into the verified stub and compile host C++ only.
         stub_txt = re.sub(r'#include\s+"[^"]*fatbin\.c"', f'#include "{fatbin_c}"', stub_txt)
         if str(fatbin_c) not in stub_txt:
             stub_txt = f'#include "{fatbin_c}"\n' + stub_txt
@@ -801,6 +842,7 @@ def host_only_build(src, root, previous):
     )
     t_link = time.monotonic() - t_link0
     pins["audit"](root, "final")
+    (folder / FULL_IR).write_text(cur_full_sha + "\n")
     print(
         f"Host-only built {target_file} in {time.monotonic() - start:.1f} s "
         f"(front-end {t_fe:.1f}s, g++ {t_gxx:.1f}s, link {t_link:.1f}s; "
@@ -827,6 +869,11 @@ def main():
         help="Compile using a previous assignment while regenerating and comparing every assignment file",
     )
     parser.add_argument(
+        "--prepare-host-only",
+        action="store_true",
+        help="Finish the standalone device pass to prepare this split for later --host-only reuse",
+    )
+    parser.add_argument(
         "--host-only",
         action="store_true",
         help="Fast host-only relink reusing cached device fatbins from --previous (fails closed if device IR changed)",
@@ -851,6 +898,8 @@ def main():
         parser.error("--nvcc-threads and --split-compile must be nonnegative")
     if args.overlap_front_end and not args.previous:
         parser.error("--overlap-front-end requires --previous")
+    if args.prepare_host_only and (args.host_only or args.replay):
+        parser.error("--prepare-host-only is for a split build, not --host-only or --replay")
     if args.host_only and not args.previous:
         parser.error("--host-only requires --previous")
     if args.host_only and (args.overlap_front_end or args.discover_pins or args.pin_hints or args.family_hints or args.replay):
@@ -870,6 +919,7 @@ def main():
     split_build(
         args.src, root, prev, args.parts, args.overlap_front_end,
         jobs=args.jobs, nvcc_threads=args.nvcc_threads, split_compile=args.split_compile,
+        prepare_host_only=args.prepare_host_only,
         discover=args.discover_pins, pin_hints=args.pin_hints, family_seed=args.family_hints,
     )
 

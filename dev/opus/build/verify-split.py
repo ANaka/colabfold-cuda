@@ -218,6 +218,16 @@ def check_registration_tail(base, tmp):
     if len(starts) < 3:
         raise RuntimeError("Need several generated registrations for the truncation test")
     stub = tmp / "test.stub.c"
+    # All kernel entries can be present while the final callback is still buffered.
+    stub.write_text(text[:text.index(";", starts[-1]) + 1])
+    if pins["registered"](stub) != pins["registered"](folder / "stub.c"):
+        raise RuntimeError("Unexpected kernel name change in footer-only truncation")
+    try:
+        v["complete_names"](stub)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("Missing stub footer qualified for host-only reuse")
     out = tmp / "tail-check"
     out.mkdir()
     for cut in (starts[1], starts[1] + len(marker) + 1, starts[-1] + len(marker) + 1):
@@ -225,6 +235,12 @@ def check_registration_tail(base, tmp):
         _, recovered = pins["entries"](stub)
         if not recovered:
             raise RuntimeError("Missing recovery of a buffered registration")
+        try:
+            v["complete_names"](stub)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("A recovered tail qualified for host-only reuse")
         if cut == starts[1] and not any(k in keep for _, _, k in recovered):
             raise RuntimeError("Test did not cover a pinned registration")
         v["assign"](stub, out, 2, keep)
@@ -255,6 +271,42 @@ def call(*args, expected=True):
         print(proc.stdout, proc.stderr)
         raise RuntimeError(f"Unexpected result from {args}")
     return proc.stdout
+
+
+def check_missing_digest(src, slot, base):
+    """Matching registrations alone cannot authorize a host-only relink."""
+    from unittest.mock import patch
+
+    tools = runpy.run_path(str(script))
+    build = tools["host_only_build"]
+
+    def registration_only(work, flags, folder):
+        if (folder / tools["FULL_IR"]).exists():
+            raise RuntimeError("Child inherited a standalone digest")
+        stub = folder / "stub.c"
+        stub.write_bytes((base / ".sp/stub.c").read_bytes())
+        return None, tools["complete_names"](stub)
+
+    with patch.dict(build.__globals__, complete_frontend=registration_only):
+        try:
+            build(src, slot, base)
+        except ValueError as exc:
+            if "Missing fresh standalone device digest" not in str(exc):
+                raise
+        else:
+            raise RuntimeError("Registration-only child reused a parent digest")
+    for name in ("cf-af3-sp", ".sp/host_relink", ".sp/p1.o", ".sp/" + tools["FULL_IR"]):
+        if (slot / name).exists():
+            raise RuntimeError("Missing digest reached " + name)
+
+
+def reject_unprepared(src, slot, base):
+    result = sp.run(
+        [sys.executable, "-B", script, "--src", src, "--slot", slot, "--previous", base, "--host-only"],
+        capture_output=True, text=True,
+    )
+    if not result.returncode or "--prepare-host-only" not in result.stderr or slot.exists():
+        raise RuntimeError(f"Unprepared reference reached staging or lacked guidance: {result.stderr}")
 
 
 def check_overlap_names(tmp, src):
@@ -350,7 +402,7 @@ void launch(Param a) {
             call(*opts, flag, value, "--slot", invalid_slot, expected=False)
             if invalid_slot.exists():
                 raise RuntimeError(f"Bad {flag} reached staging")
-        print(call(*opts, "--slot", base))
+        print(call(*opts, "--slot", base, "--prepare-host-only"))
         print(call("--replay", base))
         check_registration_tail(base, tmp)
         pins = (base / ".sp-pin").read_text().splitlines()
@@ -361,12 +413,18 @@ void launch(Param a) {
         (p / "af3.cu").write_text(code.replace("a.p[threadIdx.x]=C;", "a.p[threadIdx.x]=C+1;"))
         print(call(*opts, "--slot", new, "--previous", base))
         print(call("--replay", new))
+        mark = runpy.run_path(str(script))["FULL_IR"]
+        if (new / ".sp" / mark).exists() or not (new / ".sp/p0.gpu.sha256").is_file():
+            raise RuntimeError("Ordinary split must retain only the part-zero digest")
+        reject_unprepared(src, tmp / "unprepared", new)
         if (new / ".sp/pass1.p0.csv").exists():
             raise RuntimeError("Unexpected second compilation")
         call(*opts, "--slot", tmp / "missing", "--overlap-front-end", expected=False)
         fast = [*opts, "--previous", base, "--overlap-front-end"]
         same = tmp / "same"
-        out = call(*fast, "--slot", same, "--jobs", "2")
+        out = call(*fast, "--slot", same, "--jobs", "2", "--prepare-host-only")
+        if (same / ".sp" / mark).read_bytes() == (base / ".sp" / mark).read_bytes():
+            raise RuntimeError("Prepared overlap missed a device edit")
         print(out)
         if "Overlapped inventory verified" not in out or (same / ".sp/discarded").exists():
             raise RuntimeError("Body change should keep the same owners")
@@ -574,6 +632,14 @@ void update(int s, const int* t) {
         host.write_bytes((base / "cpp/featurise/standalone.cpp").read_bytes())
         (p / "af3.cu").write_text(code + 'extern "C" int host_only_sentinel_1(){return 1;}\n')
         p0_mtime_before = (base / ".sp/p0.o").stat().st_mtime_ns
+        # An unversioned stamp can refer to a live prefix, even with matching registrations.
+        digest = base / ".sp" / runpy.run_path(str(script))["FULL_IR"]
+        legacy = digest.with_name("af3.gpu.sha256")
+        digest.rename(legacy)
+        call("--replay", base)
+        reject_unprepared(src, tmp / "legacy", base)
+        legacy.rename(digest)
+        check_missing_digest(src, tmp / "missing-fresh", base)
         ho_ok = tmp / "host-only-ok"
         ho_out = call("--src", src, "--slot", ho_ok, "--previous", base, "--host-only")
         if "Host-only built" not in ho_out or (base / ".sp/p0.o").stat().st_mtime_ns != p0_mtime_before:

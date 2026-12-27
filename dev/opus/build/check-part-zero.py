@@ -2,6 +2,7 @@
 import hashlib
 from pathlib import Path
 import runpy
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -52,6 +53,54 @@ class PartZero(unittest.TestCase):
                     self.assertFalse((self.ref / MARK).exists())
                 path.write_bytes(saved)
 
+    def test_device_outputs(self):
+        # A and B share a 4 KiB prefix. Only the final byte changes, never the size.
+        writer = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+mode = sys.argv[1]
+a, stub, b, gpu = sys.argv[sys.argv.index("-Xcicc") + 1].split(",")
+assert (a, b) == ("--stub_file_name", "--gen_device_file_name")
+Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"" if mode == "ptx" else b"ptx")
+Path(stub).write_bytes(b"" if mode == "empty" else b"stub")
+with open(gpu, "wb", buffering=0) as out:
+    out.write(b"x" * 4096 + b"?")
+    if mode == "launcher" and os.fork() == 0:
+        time.sleep(0.5)
+        out.write(b"late")
+        os._exit(0)
+    if mode in ("A", "B"):
+        # A handler can finish a buffered write. Default TERM must fail instead.
+        def finish(*_):
+            out.seek(4096)
+            out.write(mode.encode())
+            Path(stub).write_bytes(b"complete")
+        signal.signal(signal.SIGTERM, finish)
+        os.kill(os.getpid(), signal.SIGTERM)
+if mode == "missing":
+    Path(gpu).unlink()
+print(mode, flush=True)
+if mode == "term":
+    os.kill(os.getpid(), signal.SIGTERM)
+sys.exit(7 if mode == "exit" else 0)
+"""
+        log = self.child / "writer.log"
+        for mode in ("A", "B", "term", "exit", "empty", "missing", "ptx", "launcher"):
+            with self.subTest(mode=mode):
+                flags = [sys.executable, "-I", "-B", "-c", writer, mode]
+                outputs = split["device_outputs"](self.keep, flags, "sample.cu", log)
+                if mode in ("A", "B"):
+                    with outputs as (stub, gpu):
+                        self.assertEqual(stub.read_bytes(), b"complete")
+                        expected = b"x" * 4096 + mode.encode()
+                        self.assertEqual(split["normalized_gpu_sha256"](gpu), hashlib.sha256(expected).hexdigest())
+                else:
+                    with self.assertRaises(ValueError), outputs:
+                        self.fail("Incomplete output was accepted")
+                self.assertEqual(log.read_text().strip(), mode)
+                self.assertEqual(list(self.child.iterdir()), [log])
+
     def test_device_digest_batches(self):
         # A long line crosses the batch hint. Keep lone CR, CRLF and the unterminated tail.
         prefix = b"x" * (1 << 20) + b"_INTERNAL_deadbeef_42_src_0a12BCde\r"
@@ -71,7 +120,7 @@ class PartZero(unittest.TestCase):
     def test_reject_without_propagation(self):
         # The unpartitioned digest and both registration lists can still match.
         for folder in (self.ref, self.child):
-            (folder / "af3.gpu.sha256").write_text(DIGEST + "\n")
+            (folder / split["FULL_IR"]).write_text(DIGEST + "\n")
             (folder / STUB).write_bytes(self.stub.read_bytes())
         cases = [(bad, BODY) for bad in (None, "", DIGEST[:-1], DIGEST + "x", "g" * 64, "0" * 64)]
         cases += [(hashlib.sha256(b"").hexdigest(), b""), (DIGEST, BODY.replace(b"17u", b"29u"))]
