@@ -1,0 +1,58 @@
+
+toy:     file format elf64-x86-64
+
+
+Disassembly of section .init:
+
+Disassembly of section .plt:
+
+Disassembly of section .plt.got:
+
+Disassembly of section .text:
+
+0000000000009364 <submit_target>:
+    9364:	f3 0f 1e fa          	endbr64
+    9368:	53                   	push   %rbx
+    9369:	48 83 ec 20          	sub    $0x20,%rsp
+    936d:	48 89 fb             	mov    %rdi,%rbx
+    9370:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+    9378:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+    9380:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+    9388:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+    9390:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+    9398:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+    93a0:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+    93a6:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+    93ac:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+    93b1:	b9 01 00 00 00       	mov    $0x1,%ecx
+    93b6:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+    93bb:	be 01 00 00 00       	mov    $0x1,%esi
+    93c0:	e8 cb 37 01 00       	call   1cb90 <__cudaPushCallConfiguration>
+    93c5:	85 c0                	test   %eax,%eax
+    93c7:	74 5f                	je     9428 <submit_target+0xc4>
+    93c9:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+    93d1:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+    93d9:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+    93e1:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+    93e9:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+    93f1:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+    93f9:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+    93ff:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+    9405:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+    940a:	b9 01 00 00 00       	mov    $0x1,%ecx
+    940f:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+    9414:	be 01 00 00 00       	mov    $0x1,%esi
+    9419:	e8 72 37 01 00       	call   1cb90 <__cudaPushCallConfiguration>
+    941e:	85 c0                	test   %eax,%eax
+    9420:	74 11                	je     9433 <submit_target+0xcf>
+    9422:	48 83 c4 20          	add    $0x20,%rsp
+    9426:	5b                   	pop    %rbx
+    9427:	c3                   	ret
+    9428:	48 8d 7b 0c          	lea    0xc(%rbx),%rdi
+    942c:	e8 72 fb ff ff       	call   8fa3 <_Z28__device_stub__Z9mark_peerPjPj>
+    9431:	eb 96                	jmp    93c9 <submit_target+0x65>
+    9433:	48 8d 7b 08          	lea    0x8(%rbx),%rdi
+    9437:	e8 af f9 ff ff       	call   8deb <_Z27__device_stub__Z8mark_newPjPj>
+    943c:	eb e4                	jmp    9422 <submit_target+0xbe>
+
+Disassembly of section .fini:

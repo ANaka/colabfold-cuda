@@ -1,0 +1,38 @@
+
+toy:     file format elf64-x86-64
+
+
+Disassembly of section .init:
+
+Disassembly of section .plt:
+
+Disassembly of section .plt.got:
+
+Disassembly of section .text:
+
+0000000000008f3d <submit_new>:
+    8f3d:	f3 0f 1e fa          	endbr64
+    8f41:	53                   	push   %rbx
+    8f42:	48 83 ec 20          	sub    $0x20,%rsp
+    8f46:	48 89 fb             	mov    %rdi,%rbx
+    8f49:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+    8f51:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+    8f59:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+    8f61:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+    8f69:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+    8f6f:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+    8f75:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+    8f7a:	b9 01 00 00 00       	mov    $0x1,%ecx
+    8f7f:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+    8f84:	be 01 00 00 00       	mov    $0x1,%esi
+    8f89:	e8 72 3c 01 00       	call   1cc00 <__cudaPushCallConfiguration>
+    8f8e:	85 c0                	test   %eax,%eax
+    8f90:	74 06                	je     8f98 <submit_new+0x5b>
+    8f92:	48 83 c4 20          	add    $0x20,%rsp
+    8f96:	5b                   	pop    %rbx
+    8f97:	c3                   	ret
+    8f98:	48 8d 7b 04          	lea    0x4(%rbx),%rdi
+    8f9c:	e8 4a fe ff ff       	call   8deb <_Z27__device_stub__Z8mark_newPjPj>
+    8fa1:	eb ef                	jmp    8f92 <submit_new+0x55>
+
+Disassembly of section .fini:

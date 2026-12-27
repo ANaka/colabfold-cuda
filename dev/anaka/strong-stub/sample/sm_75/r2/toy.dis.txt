@@ -1,0 +1,514 @@
+
+toy.o:     file format elf64-x86-64
+
+
+Disassembly of section .text:
+
+0000000000000000 <_ZL5check9cudaError>:
+   0:	85 ff                	test   %edi,%edi
+   2:	75 01                	jne    5 <_ZL5check9cudaError+0x5>
+   4:	c3                   	ret
+   5:	48 83 ec 08          	sub    $0x8,%rsp
+   9:	e8 00 00 00 00       	call   e <_ZL5check9cudaError+0xe>
+   e:	48 89 c1             	mov    %rax,%rcx
+  11:	48 8d 15 00 00 00 00 	lea    0x0(%rip),%rdx        # 18 <_ZL5check9cudaError+0x18>
+  18:	be 02 00 00 00       	mov    $0x2,%esi
+  1d:	48 8b 3d 00 00 00 00 	mov    0x0(%rip),%rdi        # 24 <_ZL5check9cudaError+0x24>
+  24:	b8 00 00 00 00       	mov    $0x0,%eax
+  29:	e8 00 00 00 00       	call   2e <_ZL5check9cudaError+0x2e>
+  2e:	bf 02 00 00 00       	mov    $0x2,%edi
+  33:	e8 00 00 00 00       	call   38 <_ZL26__cudaUnregisterBinaryUtilv>
+
+0000000000000038 <_ZL26__cudaUnregisterBinaryUtilv>:
+  38:	f3 0f 1e fa          	endbr64
+  3c:	48 83 ec 08          	sub    $0x8,%rsp
+  40:	48 8b 3d 00 00 00 00 	mov    0x0(%rip),%rdi        # 47 <_ZL26__cudaUnregisterBinaryUtilv+0xf>
+  47:	e8 00 00 00 00       	call   4c <_ZL26__cudaUnregisterBinaryUtilv+0x14>
+  4c:	48 83 c4 08          	add    $0x8,%rsp
+  50:	c3                   	ret
+
+0000000000000051 <_Z27__device_stub__Z8mark_oldPjPj>:
+  51:	f3 0f 1e fa          	endbr64
+  55:	53                   	push   %rbx
+  56:	48 83 ec 60          	sub    $0x60,%rsp
+  5a:	48 89 7c 24 08       	mov    %rdi,0x8(%rsp)
+  5f:	64 48 8b 04 25 28 00 00 00 	mov    %fs:0x28,%rax
+  68:	48 89 44 24 58       	mov    %rax,0x58(%rsp)
+  6d:	31 c0                	xor    %eax,%eax
+  6f:	48 8d 44 24 08       	lea    0x8(%rsp),%rax
+  74:	48 89 44 24 50       	mov    %rax,0x50(%rsp)
+  79:	0f b6 05 00 00 00 00 	movzbl 0x0(%rip),%eax        # 80 <_Z27__device_stub__Z8mark_oldPjPj+0x2f>
+  80:	84 c0                	test   %al,%al
+  82:	75 10                	jne    94 <_Z27__device_stub__Z8mark_oldPjPj+0x43>
+  84:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 8b <_Z27__device_stub__Z8mark_oldPjPj+0x3a>
+  8b:	e8 00 00 00 00       	call   90 <_Z27__device_stub__Z8mark_oldPjPj+0x3f>
+  90:	85 c0                	test   %eax,%eax
+  92:	75 67                	jne    fb <_Z27__device_stub__Z8mark_oldPjPj+0xaa>
+  94:	c7 44 24 20 01 00 00 00 	movl   $0x1,0x20(%rsp)
+  9c:	c7 44 24 24 01 00 00 00 	movl   $0x1,0x24(%rsp)
+  a4:	c7 44 24 28 01 00 00 00 	movl   $0x1,0x28(%rsp)
+  ac:	c7 44 24 2c 01 00 00 00 	movl   $0x1,0x2c(%rsp)
+  b4:	c7 44 24 30 01 00 00 00 	movl   $0x1,0x30(%rsp)
+  bc:	c7 44 24 34 01 00 00 00 	movl   $0x1,0x34(%rsp)
+  c4:	48 8d 4c 24 18       	lea    0x18(%rsp),%rcx
+  c9:	48 8d 54 24 10       	lea    0x10(%rsp),%rdx
+  ce:	48 8d 74 24 2c       	lea    0x2c(%rsp),%rsi
+  d3:	48 8d 7c 24 20       	lea    0x20(%rsp),%rdi
+  d8:	e8 00 00 00 00       	call   dd <_Z27__device_stub__Z8mark_oldPjPj+0x8c>
+  dd:	85 c0                	test   %eax,%eax
+  df:	74 49                	je     12a <_Z27__device_stub__Z8mark_oldPjPj+0xd9>
+  e1:	48 8b 44 24 58       	mov    0x58(%rsp),%rax
+  e6:	64 48 2b 04 25 28 00 00 00 	sub    %fs:0x28,%rax
+  ef:	0f 85 97 00 00 00    	jne    18c <_Z27__device_stub__Z8mark_oldPjPj+0x13b>
+  f5:	48 83 c4 60          	add    $0x60,%rsp
+  f9:	5b                   	pop    %rbx
+  fa:	c3                   	ret
+  fb:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 102 <_Z27__device_stub__Z8mark_oldPjPj+0xb1>
+ 102:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 109 <_Z27__device_stub__Z8mark_oldPjPj+0xb8>
+ 109:	e8 00 00 00 00       	call   10e <_Z27__device_stub__Z8mark_oldPjPj+0xbd>
+ 10e:	85 c0                	test   %eax,%eax
+ 110:	0f 94 c0             	sete   %al
+ 113:	88 05 00 00 00 00    	mov    %al,0x0(%rip)        # 119 <_Z27__device_stub__Z8mark_oldPjPj+0xc8>
+ 119:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 120 <_Z27__device_stub__Z8mark_oldPjPj+0xcf>
+ 120:	e8 00 00 00 00       	call   125 <_Z27__device_stub__Z8mark_oldPjPj+0xd4>
+ 125:	e9 6a ff ff ff       	jmp    94 <_Z27__device_stub__Z8mark_oldPjPj+0x43>
+ 12a:	ff 74 24 18          	push   0x18(%rsp)
+ 12e:	ff 74 24 18          	push   0x18(%rsp)
+ 132:	4c 8d 4c 24 60       	lea    0x60(%rsp),%r9
+ 137:	48 8b 4c 24 3c       	mov    0x3c(%rsp),%rcx
+ 13c:	44 8b 44 24 44       	mov    0x44(%rsp),%r8d
+ 141:	48 8b 74 24 30       	mov    0x30(%rsp),%rsi
+ 146:	8b 54 24 38          	mov    0x38(%rsp),%edx
+ 14a:	48 8b 3d 00 00 00 00 	mov    0x0(%rip),%rdi        # 151 <_Z27__device_stub__Z8mark_oldPjPj+0x100>
+ 151:	e8 00 00 00 00       	call   156 <_Z27__device_stub__Z8mark_oldPjPj+0x105>
+ 156:	48 83 c4 10          	add    $0x10,%rsp
+ 15a:	eb 85                	jmp    e1 <_Z27__device_stub__Z8mark_oldPjPj+0x90>
+ 15c:	f3 0f 1e fa          	endbr64
+ 160:	48 89 c3             	mov    %rax,%rbx
+ 163:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 16a <_Z27__device_stub__Z8mark_oldPjPj+0x119>
+ 16a:	e8 00 00 00 00       	call   16f <_Z27__device_stub__Z8mark_oldPjPj+0x11e>
+ 16f:	48 8b 44 24 58       	mov    0x58(%rsp),%rax
+ 174:	64 48 2b 04 25 28 00 00 00 	sub    %fs:0x28,%rax
+ 17d:	74 05                	je     184 <_Z27__device_stub__Z8mark_oldPjPj+0x133>
+ 17f:	e8 00 00 00 00       	call   184 <_Z27__device_stub__Z8mark_oldPjPj+0x133>
+ 184:	48 89 df             	mov    %rbx,%rdi
+ 187:	e8 00 00 00 00       	call   18c <_Z27__device_stub__Z8mark_oldPjPj+0x13b>
+ 18c:	e8 00 00 00 00       	call   191 <mark_old>
+
+0000000000000191 <mark_old>:
+ 191:	f3 0f 1e fa          	endbr64
+ 195:	48 83 ec 08          	sub    $0x8,%rsp
+ 199:	e8 00 00 00 00       	call   19e <mark_old+0xd>
+ 19e:	48 83 c4 08          	add    $0x8,%rsp
+ 1a2:	c3                   	ret
+
+00000000000001a3 <submit_old>:
+ 1a3:	f3 0f 1e fa          	endbr64
+ 1a7:	53                   	push   %rbx
+ 1a8:	48 83 ec 20          	sub    $0x20,%rsp
+ 1ac:	48 89 fb             	mov    %rdi,%rbx
+ 1af:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+ 1b7:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+ 1bf:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+ 1c7:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+ 1cf:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+ 1d5:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+ 1db:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+ 1e0:	b9 01 00 00 00       	mov    $0x1,%ecx
+ 1e5:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 1ea:	be 01 00 00 00       	mov    $0x1,%esi
+ 1ef:	e8 00 00 00 00       	call   1f4 <submit_old+0x51>
+ 1f4:	85 c0                	test   %eax,%eax
+ 1f6:	74 06                	je     1fe <submit_old+0x5b>
+ 1f8:	48 83 c4 20          	add    $0x20,%rsp
+ 1fc:	5b                   	pop    %rbx
+ 1fd:	c3                   	ret
+ 1fe:	48 89 df             	mov    %rbx,%rdi
+ 201:	e8 00 00 00 00       	call   206 <submit_old+0x63>
+ 206:	eb f0                	jmp    1f8 <submit_old+0x55>
+
+0000000000000208 <_Z27__device_stub__Z8mark_newPjPj>:
+ 208:	f3 0f 1e fa          	endbr64
+ 20c:	53                   	push   %rbx
+ 20d:	48 83 ec 60          	sub    $0x60,%rsp
+ 211:	48 89 7c 24 08       	mov    %rdi,0x8(%rsp)
+ 216:	64 48 8b 04 25 28 00 00 00 	mov    %fs:0x28,%rax
+ 21f:	48 89 44 24 58       	mov    %rax,0x58(%rsp)
+ 224:	31 c0                	xor    %eax,%eax
+ 226:	48 8d 44 24 08       	lea    0x8(%rsp),%rax
+ 22b:	48 89 44 24 50       	mov    %rax,0x50(%rsp)
+ 230:	0f b6 05 00 00 00 00 	movzbl 0x0(%rip),%eax        # 237 <_Z27__device_stub__Z8mark_newPjPj+0x2f>
+ 237:	84 c0                	test   %al,%al
+ 239:	75 10                	jne    24b <_Z27__device_stub__Z8mark_newPjPj+0x43>
+ 23b:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 242 <_Z27__device_stub__Z8mark_newPjPj+0x3a>
+ 242:	e8 00 00 00 00       	call   247 <_Z27__device_stub__Z8mark_newPjPj+0x3f>
+ 247:	85 c0                	test   %eax,%eax
+ 249:	75 67                	jne    2b2 <_Z27__device_stub__Z8mark_newPjPj+0xaa>
+ 24b:	c7 44 24 20 01 00 00 00 	movl   $0x1,0x20(%rsp)
+ 253:	c7 44 24 24 01 00 00 00 	movl   $0x1,0x24(%rsp)
+ 25b:	c7 44 24 28 01 00 00 00 	movl   $0x1,0x28(%rsp)
+ 263:	c7 44 24 2c 01 00 00 00 	movl   $0x1,0x2c(%rsp)
+ 26b:	c7 44 24 30 01 00 00 00 	movl   $0x1,0x30(%rsp)
+ 273:	c7 44 24 34 01 00 00 00 	movl   $0x1,0x34(%rsp)
+ 27b:	48 8d 4c 24 18       	lea    0x18(%rsp),%rcx
+ 280:	48 8d 54 24 10       	lea    0x10(%rsp),%rdx
+ 285:	48 8d 74 24 2c       	lea    0x2c(%rsp),%rsi
+ 28a:	48 8d 7c 24 20       	lea    0x20(%rsp),%rdi
+ 28f:	e8 00 00 00 00       	call   294 <_Z27__device_stub__Z8mark_newPjPj+0x8c>
+ 294:	85 c0                	test   %eax,%eax
+ 296:	74 49                	je     2e1 <_Z27__device_stub__Z8mark_newPjPj+0xd9>
+ 298:	48 8b 44 24 58       	mov    0x58(%rsp),%rax
+ 29d:	64 48 2b 04 25 28 00 00 00 	sub    %fs:0x28,%rax
+ 2a6:	0f 85 97 00 00 00    	jne    343 <_Z27__device_stub__Z8mark_newPjPj+0x13b>
+ 2ac:	48 83 c4 60          	add    $0x60,%rsp
+ 2b0:	5b                   	pop    %rbx
+ 2b1:	c3                   	ret
+ 2b2:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 2b9 <_Z27__device_stub__Z8mark_newPjPj+0xb1>
+ 2b9:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 2c0 <_Z27__device_stub__Z8mark_newPjPj+0xb8>
+ 2c0:	e8 00 00 00 00       	call   2c5 <_Z27__device_stub__Z8mark_newPjPj+0xbd>
+ 2c5:	85 c0                	test   %eax,%eax
+ 2c7:	0f 94 c0             	sete   %al
+ 2ca:	88 05 00 00 00 00    	mov    %al,0x0(%rip)        # 2d0 <_Z27__device_stub__Z8mark_newPjPj+0xc8>
+ 2d0:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 2d7 <_Z27__device_stub__Z8mark_newPjPj+0xcf>
+ 2d7:	e8 00 00 00 00       	call   2dc <_Z27__device_stub__Z8mark_newPjPj+0xd4>
+ 2dc:	e9 6a ff ff ff       	jmp    24b <_Z27__device_stub__Z8mark_newPjPj+0x43>
+ 2e1:	ff 74 24 18          	push   0x18(%rsp)
+ 2e5:	ff 74 24 18          	push   0x18(%rsp)
+ 2e9:	4c 8d 4c 24 60       	lea    0x60(%rsp),%r9
+ 2ee:	48 8b 4c 24 3c       	mov    0x3c(%rsp),%rcx
+ 2f3:	44 8b 44 24 44       	mov    0x44(%rsp),%r8d
+ 2f8:	48 8b 74 24 30       	mov    0x30(%rsp),%rsi
+ 2fd:	8b 54 24 38          	mov    0x38(%rsp),%edx
+ 301:	48 8b 3d 00 00 00 00 	mov    0x0(%rip),%rdi        # 308 <_Z27__device_stub__Z8mark_newPjPj+0x100>
+ 308:	e8 00 00 00 00       	call   30d <_Z27__device_stub__Z8mark_newPjPj+0x105>
+ 30d:	48 83 c4 10          	add    $0x10,%rsp
+ 311:	eb 85                	jmp    298 <_Z27__device_stub__Z8mark_newPjPj+0x90>
+ 313:	f3 0f 1e fa          	endbr64
+ 317:	48 89 c3             	mov    %rax,%rbx
+ 31a:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 321 <_Z27__device_stub__Z8mark_newPjPj+0x119>
+ 321:	e8 00 00 00 00       	call   326 <_Z27__device_stub__Z8mark_newPjPj+0x11e>
+ 326:	48 8b 44 24 58       	mov    0x58(%rsp),%rax
+ 32b:	64 48 2b 04 25 28 00 00 00 	sub    %fs:0x28,%rax
+ 334:	74 05                	je     33b <_Z27__device_stub__Z8mark_newPjPj+0x133>
+ 336:	e8 00 00 00 00       	call   33b <_Z27__device_stub__Z8mark_newPjPj+0x133>
+ 33b:	48 89 df             	mov    %rbx,%rdi
+ 33e:	e8 00 00 00 00       	call   343 <_Z27__device_stub__Z8mark_newPjPj+0x13b>
+ 343:	e8 00 00 00 00       	call   348 <mark_new>
+
+0000000000000348 <mark_new>:
+ 348:	f3 0f 1e fa          	endbr64
+ 34c:	48 83 ec 08          	sub    $0x8,%rsp
+ 350:	e8 00 00 00 00       	call   355 <mark_new+0xd>
+ 355:	48 83 c4 08          	add    $0x8,%rsp
+ 359:	c3                   	ret
+
+000000000000035a <submit_new>:
+ 35a:	f3 0f 1e fa          	endbr64
+ 35e:	53                   	push   %rbx
+ 35f:	48 83 ec 20          	sub    $0x20,%rsp
+ 363:	48 89 fb             	mov    %rdi,%rbx
+ 366:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+ 36e:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+ 376:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+ 37e:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+ 386:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+ 38c:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+ 392:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+ 397:	b9 01 00 00 00       	mov    $0x1,%ecx
+ 39c:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 3a1:	be 01 00 00 00       	mov    $0x1,%esi
+ 3a6:	e8 00 00 00 00       	call   3ab <submit_new+0x51>
+ 3ab:	85 c0                	test   %eax,%eax
+ 3ad:	74 06                	je     3b5 <submit_new+0x5b>
+ 3af:	48 83 c4 20          	add    $0x20,%rsp
+ 3b3:	5b                   	pop    %rbx
+ 3b4:	c3                   	ret
+ 3b5:	48 8d 7b 04          	lea    0x4(%rbx),%rdi
+ 3b9:	e8 00 00 00 00       	call   3be <submit_new+0x64>
+ 3be:	eb ef                	jmp    3af <submit_new+0x55>
+
+00000000000003c0 <_Z28__device_stub__Z9mark_peerPjPj>:
+ 3c0:	f3 0f 1e fa          	endbr64
+ 3c4:	53                   	push   %rbx
+ 3c5:	48 83 ec 60          	sub    $0x60,%rsp
+ 3c9:	48 89 7c 24 08       	mov    %rdi,0x8(%rsp)
+ 3ce:	64 48 8b 04 25 28 00 00 00 	mov    %fs:0x28,%rax
+ 3d7:	48 89 44 24 58       	mov    %rax,0x58(%rsp)
+ 3dc:	31 c0                	xor    %eax,%eax
+ 3de:	48 8d 44 24 08       	lea    0x8(%rsp),%rax
+ 3e3:	48 89 44 24 50       	mov    %rax,0x50(%rsp)
+ 3e8:	0f b6 05 00 00 00 00 	movzbl 0x0(%rip),%eax        # 3ef <_Z28__device_stub__Z9mark_peerPjPj+0x2f>
+ 3ef:	84 c0                	test   %al,%al
+ 3f1:	75 10                	jne    403 <_Z28__device_stub__Z9mark_peerPjPj+0x43>
+ 3f3:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 3fa <_Z28__device_stub__Z9mark_peerPjPj+0x3a>
+ 3fa:	e8 00 00 00 00       	call   3ff <_Z28__device_stub__Z9mark_peerPjPj+0x3f>
+ 3ff:	85 c0                	test   %eax,%eax
+ 401:	75 67                	jne    46a <_Z28__device_stub__Z9mark_peerPjPj+0xaa>
+ 403:	c7 44 24 20 01 00 00 00 	movl   $0x1,0x20(%rsp)
+ 40b:	c7 44 24 24 01 00 00 00 	movl   $0x1,0x24(%rsp)
+ 413:	c7 44 24 28 01 00 00 00 	movl   $0x1,0x28(%rsp)
+ 41b:	c7 44 24 2c 01 00 00 00 	movl   $0x1,0x2c(%rsp)
+ 423:	c7 44 24 30 01 00 00 00 	movl   $0x1,0x30(%rsp)
+ 42b:	c7 44 24 34 01 00 00 00 	movl   $0x1,0x34(%rsp)
+ 433:	48 8d 4c 24 18       	lea    0x18(%rsp),%rcx
+ 438:	48 8d 54 24 10       	lea    0x10(%rsp),%rdx
+ 43d:	48 8d 74 24 2c       	lea    0x2c(%rsp),%rsi
+ 442:	48 8d 7c 24 20       	lea    0x20(%rsp),%rdi
+ 447:	e8 00 00 00 00       	call   44c <_Z28__device_stub__Z9mark_peerPjPj+0x8c>
+ 44c:	85 c0                	test   %eax,%eax
+ 44e:	74 49                	je     499 <_Z28__device_stub__Z9mark_peerPjPj+0xd9>
+ 450:	48 8b 44 24 58       	mov    0x58(%rsp),%rax
+ 455:	64 48 2b 04 25 28 00 00 00 	sub    %fs:0x28,%rax
+ 45e:	0f 85 97 00 00 00    	jne    4fb <_Z28__device_stub__Z9mark_peerPjPj+0x13b>
+ 464:	48 83 c4 60          	add    $0x60,%rsp
+ 468:	5b                   	pop    %rbx
+ 469:	c3                   	ret
+ 46a:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 471 <_Z28__device_stub__Z9mark_peerPjPj+0xb1>
+ 471:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 478 <_Z28__device_stub__Z9mark_peerPjPj+0xb8>
+ 478:	e8 00 00 00 00       	call   47d <_Z28__device_stub__Z9mark_peerPjPj+0xbd>
+ 47d:	85 c0                	test   %eax,%eax
+ 47f:	0f 94 c0             	sete   %al
+ 482:	88 05 00 00 00 00    	mov    %al,0x0(%rip)        # 488 <_Z28__device_stub__Z9mark_peerPjPj+0xc8>
+ 488:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 48f <_Z28__device_stub__Z9mark_peerPjPj+0xcf>
+ 48f:	e8 00 00 00 00       	call   494 <_Z28__device_stub__Z9mark_peerPjPj+0xd4>
+ 494:	e9 6a ff ff ff       	jmp    403 <_Z28__device_stub__Z9mark_peerPjPj+0x43>
+ 499:	ff 74 24 18          	push   0x18(%rsp)
+ 49d:	ff 74 24 18          	push   0x18(%rsp)
+ 4a1:	4c 8d 4c 24 60       	lea    0x60(%rsp),%r9
+ 4a6:	48 8b 4c 24 3c       	mov    0x3c(%rsp),%rcx
+ 4ab:	44 8b 44 24 44       	mov    0x44(%rsp),%r8d
+ 4b0:	48 8b 74 24 30       	mov    0x30(%rsp),%rsi
+ 4b5:	8b 54 24 38          	mov    0x38(%rsp),%edx
+ 4b9:	48 8b 3d 00 00 00 00 	mov    0x0(%rip),%rdi        # 4c0 <_Z28__device_stub__Z9mark_peerPjPj+0x100>
+ 4c0:	e8 00 00 00 00       	call   4c5 <_Z28__device_stub__Z9mark_peerPjPj+0x105>
+ 4c5:	48 83 c4 10          	add    $0x10,%rsp
+ 4c9:	eb 85                	jmp    450 <_Z28__device_stub__Z9mark_peerPjPj+0x90>
+ 4cb:	f3 0f 1e fa          	endbr64
+ 4cf:	48 89 c3             	mov    %rax,%rbx
+ 4d2:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 4d9 <_Z28__device_stub__Z9mark_peerPjPj+0x119>
+ 4d9:	e8 00 00 00 00       	call   4de <_Z28__device_stub__Z9mark_peerPjPj+0x11e>
+ 4de:	48 8b 44 24 58       	mov    0x58(%rsp),%rax
+ 4e3:	64 48 2b 04 25 28 00 00 00 	sub    %fs:0x28,%rax
+ 4ec:	74 05                	je     4f3 <_Z28__device_stub__Z9mark_peerPjPj+0x133>
+ 4ee:	e8 00 00 00 00       	call   4f3 <_Z28__device_stub__Z9mark_peerPjPj+0x133>
+ 4f3:	48 89 df             	mov    %rbx,%rdi
+ 4f6:	e8 00 00 00 00       	call   4fb <_Z28__device_stub__Z9mark_peerPjPj+0x13b>
+ 4fb:	e8 00 00 00 00       	call   500 <mark_peer>
+
+0000000000000500 <mark_peer>:
+ 500:	f3 0f 1e fa          	endbr64
+ 504:	48 83 ec 08          	sub    $0x8,%rsp
+ 508:	e8 00 00 00 00       	call   50d <mark_peer+0xd>
+ 50d:	48 83 c4 08          	add    $0x8,%rsp
+ 511:	c3                   	ret
+
+0000000000000512 <main>:
+ 512:	f3 0f 1e fa          	endbr64
+ 516:	53                   	push   %rbx
+ 517:	48 81 ec c0 00 00 00 	sub    $0xc0,%rsp
+ 51e:	64 48 8b 04 25 28 00 00 00 	mov    %fs:0x28,%rax
+ 527:	48 89 84 24 b8 00 00 00 	mov    %rax,0xb8(%rsp)
+ 52f:	31 c0                	xor    %eax,%eax
+ 531:	48 c7 44 24 10 00 00 00 00 	movq   $0x0,0x10(%rsp)
+ 53a:	48 c7 44 24 18 00 00 00 00 	movq   $0x0,0x18(%rsp)
+ 543:	48 8d 7c 24 20       	lea    0x20(%rsp),%rdi
+ 548:	b9 12 00 00 00       	mov    $0x12,%ecx
+ 54d:	f3 48 ab             	rep stos %rax,%es:(%rdi)
+ 550:	48 8d 5c 24 20       	lea    0x20(%rsp),%rbx
+ 555:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 55c <main+0x4a>
+ 55c:	48 89 df             	mov    %rbx,%rdi
+ 55f:	e8 00 00 00 00       	call   564 <main+0x52>
+ 564:	89 c7                	mov    %eax,%edi
+ 566:	e8 95 fa ff ff       	call   0 <_ZL5check9cudaError>
+ 56b:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 572 <main+0x60>
+ 572:	48 89 df             	mov    %rbx,%rdi
+ 575:	e8 00 00 00 00       	call   57a <main+0x68>
+ 57a:	89 c7                	mov    %eax,%edi
+ 57c:	e8 7f fa ff ff       	call   0 <_ZL5check9cudaError>
+ 581:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 588 <main+0x76>
+ 588:	48 89 df             	mov    %rbx,%rdi
+ 58b:	e8 00 00 00 00       	call   590 <main+0x7e>
+ 590:	89 c7                	mov    %eax,%edi
+ 592:	e8 69 fa ff ff       	call   0 <_ZL5check9cudaError>
+ 597:	48 8d 7c 24 08       	lea    0x8(%rsp),%rdi
+ 59c:	be 10 00 00 00       	mov    $0x10,%esi
+ 5a1:	e8 00 00 00 00       	call   5a6 <main+0x94>
+ 5a6:	89 c7                	mov    %eax,%edi
+ 5a8:	e8 53 fa ff ff       	call   0 <_ZL5check9cudaError>
+ 5ad:	ba 10 00 00 00       	mov    $0x10,%edx
+ 5b2:	be 00 00 00 00       	mov    $0x0,%esi
+ 5b7:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 5bc:	e8 00 00 00 00       	call   5c1 <main+0xaf>
+ 5c1:	89 c7                	mov    %eax,%edi
+ 5c3:	e8 38 fa ff ff       	call   0 <_ZL5check9cudaError>
+ 5c8:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 5cd:	e8 00 00 00 00       	call   5d2 <main+0xc0>
+ 5d2:	e8 00 00 00 00       	call   5d7 <main+0xc5>
+ 5d7:	89 c7                	mov    %eax,%edi
+ 5d9:	e8 22 fa ff ff       	call   0 <_ZL5check9cudaError>
+ 5de:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 5e3:	e8 00 00 00 00       	call   5e8 <main+0xd6>
+ 5e8:	e8 00 00 00 00       	call   5ed <main+0xdb>
+ 5ed:	89 c7                	mov    %eax,%edi
+ 5ef:	e8 0c fa ff ff       	call   0 <_ZL5check9cudaError>
+ 5f4:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 5f9:	e8 00 00 00 00       	call   5fe <main+0xec>
+ 5fe:	e8 00 00 00 00       	call   603 <main+0xf1>
+ 603:	89 c7                	mov    %eax,%edi
+ 605:	e8 f6 f9 ff ff       	call   0 <_ZL5check9cudaError>
+ 60a:	48 8d 7c 24 10       	lea    0x10(%rsp),%rdi
+ 60f:	b9 02 00 00 00       	mov    $0x2,%ecx
+ 614:	ba 10 00 00 00       	mov    $0x10,%edx
+ 619:	48 8b 74 24 08       	mov    0x8(%rsp),%rsi
+ 61e:	e8 00 00 00 00       	call   623 <main+0x111>
+ 623:	89 c7                	mov    %eax,%edi
+ 625:	e8 d6 f9 ff ff       	call   0 <_ZL5check9cudaError>
+ 62a:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 62f:	e8 00 00 00 00       	call   634 <main+0x122>
+ 634:	89 c7                	mov    %eax,%edi
+ 636:	e8 c5 f9 ff ff       	call   0 <_ZL5check9cudaError>
+ 63b:	48 83 ec 08          	sub    $0x8,%rsp
+ 63f:	8b 44 24 24          	mov    0x24(%rsp),%eax
+ 643:	50                   	push   %rax
+ 644:	44 8b 4c 24 28       	mov    0x28(%rsp),%r9d
+ 649:	44 8b 44 24 24       	mov    0x24(%rsp),%r8d
+ 64e:	8b 4c 24 20          	mov    0x20(%rsp),%ecx
+ 652:	ba 02 00 00 00       	mov    $0x2,%edx
+ 657:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 65e <main+0x14c>
+ 65e:	bf 02 00 00 00       	mov    $0x2,%edi
+ 663:	b8 00 00 00 00       	mov    $0x0,%eax
+ 668:	e8 00 00 00 00       	call   66d <main+0x15b>
+ 66d:	48 83 c4 10          	add    $0x10,%rsp
+ 671:	b8 01 00 00 00       	mov    $0x1,%eax
+ 676:	83 7c 24 1c 2b       	cmpl   $0x2b,0x1c(%rsp)
+ 67b:	74 1f                	je     69c <main+0x18a>
+ 67d:	0f b6 c0             	movzbl %al,%eax
+ 680:	48 8b 94 24 b8 00 00 00 	mov    0xb8(%rsp),%rdx
+ 688:	64 48 2b 14 25 28 00 00 00 	sub    %fs:0x28,%rdx
+ 691:	75 21                	jne    6b4 <main+0x1a2>
+ 693:	48 81 c4 c0 00 00 00 	add    $0xc0,%rsp
+ 69a:	5b                   	pop    %rbx
+ 69b:	c3                   	ret
+ 69c:	83 7c 24 10 11       	cmpl   $0x11,0x10(%rsp)
+ 6a1:	75 da                	jne    67d <main+0x16b>
+ 6a3:	83 7c 24 14 1d       	cmpl   $0x1d,0x14(%rsp)
+ 6a8:	75 d3                	jne    67d <main+0x16b>
+ 6aa:	83 7c 24 18 1d       	cmpl   $0x1d,0x18(%rsp)
+ 6af:	0f 95 c0             	setne  %al
+ 6b2:	eb c9                	jmp    67d <main+0x16b>
+ 6b4:	e8 00 00 00 00       	call   6b9 <_ZL24__sti____cudaRegisterAllv>
+
+00000000000006b9 <_ZL24__sti____cudaRegisterAllv>:
+ 6b9:	f3 0f 1e fa          	endbr64
+ 6bd:	53                   	push   %rbx
+ 6be:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 6c5 <_ZL24__sti____cudaRegisterAllv+0xc>
+ 6c5:	e8 00 00 00 00       	call   6ca <_ZL24__sti____cudaRegisterAllv+0x11>
+ 6ca:	48 89 c3             	mov    %rax,%rbx
+ 6cd:	48 89 05 00 00 00 00 	mov    %rax,0x0(%rip)        # 6d4 <_ZL24__sti____cudaRegisterAllv+0x1b>
+ 6d4:	6a 00                	push   $0x0
+ 6d6:	6a 00                	push   $0x0
+ 6d8:	6a 00                	push   $0x0
+ 6da:	6a 00                	push   $0x0
+ 6dc:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+ 6e2:	41 b8 ff ff ff ff    	mov    $0xffffffff,%r8d
+ 6e8:	48 8d 15 00 00 00 00 	lea    0x0(%rip),%rdx        # 6ef <_ZL24__sti____cudaRegisterAllv+0x36>
+ 6ef:	48 89 d1             	mov    %rdx,%rcx
+ 6f2:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 6f9 <_ZL24__sti____cudaRegisterAllv+0x40>
+ 6f9:	48 89 c7             	mov    %rax,%rdi
+ 6fc:	e8 00 00 00 00       	call   701 <_ZL24__sti____cudaRegisterAllv+0x48>
+ 701:	48 83 c4 20          	add    $0x20,%rsp
+ 705:	6a 00                	push   $0x0
+ 707:	6a 00                	push   $0x0
+ 709:	6a 00                	push   $0x0
+ 70b:	6a 00                	push   $0x0
+ 70d:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+ 713:	41 b8 ff ff ff ff    	mov    $0xffffffff,%r8d
+ 719:	48 8d 15 00 00 00 00 	lea    0x0(%rip),%rdx        # 720 <_ZL24__sti____cudaRegisterAllv+0x67>
+ 720:	48 89 d1             	mov    %rdx,%rcx
+ 723:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 72a <_ZL24__sti____cudaRegisterAllv+0x71>
+ 72a:	48 89 df             	mov    %rbx,%rdi
+ 72d:	e8 00 00 00 00       	call   732 <_ZL24__sti____cudaRegisterAllv+0x79>
+ 732:	48 83 c4 20          	add    $0x20,%rsp
+ 736:	6a 00                	push   $0x0
+ 738:	6a 00                	push   $0x0
+ 73a:	6a 00                	push   $0x0
+ 73c:	6a 00                	push   $0x0
+ 73e:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+ 744:	41 b8 ff ff ff ff    	mov    $0xffffffff,%r8d
+ 74a:	48 8d 15 00 00 00 00 	lea    0x0(%rip),%rdx        # 751 <_ZL24__sti____cudaRegisterAllv+0x98>
+ 751:	48 89 d1             	mov    %rdx,%rcx
+ 754:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 75b <_ZL24__sti____cudaRegisterAllv+0xa2>
+ 75b:	48 89 df             	mov    %rbx,%rdi
+ 75e:	e8 00 00 00 00       	call   763 <_ZL24__sti____cudaRegisterAllv+0xaa>
+ 763:	48 83 c4 20          	add    $0x20,%rsp
+ 767:	48 8b 3d 00 00 00 00 	mov    0x0(%rip),%rdi        # 76e <_ZL24__sti____cudaRegisterAllv+0xb5>
+ 76e:	e8 00 00 00 00       	call   773 <_ZL24__sti____cudaRegisterAllv+0xba>
+ 773:	48 8d 3d be f8 ff ff 	lea    -0x742(%rip),%rdi        # 38 <_ZL26__cudaUnregisterBinaryUtilv>
+ 77a:	e8 00 00 00 00       	call   77f <_ZL24__sti____cudaRegisterAllv+0xc6>
+ 77f:	5b                   	pop    %rbx
+ 780:	c3                   	ret
+
+Disassembly of section .text.fixture:
+
+0000000000000000 <submit_target>:
+   0:	f3 0f 1e fa          	endbr64
+   4:	53                   	push   %rbx
+   5:	48 83 ec 20          	sub    $0x20,%rsp
+   9:	48 89 fb             	mov    %rdi,%rbx
+   c:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+  14:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+  1c:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+  24:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+  2c:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+  34:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+  3c:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+  42:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+  48:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+  4d:	b9 01 00 00 00       	mov    $0x1,%ecx
+  52:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+  57:	be 01 00 00 00       	mov    $0x1,%esi
+  5c:	e8 00 00 00 00       	call   61 <submit_target+0x61>
+  61:	85 c0                	test   %eax,%eax
+  63:	0f 84 b8 00 00 00    	je     121 <submit_target+0x121>
+  69:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+  71:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+  79:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+  81:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+  89:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+  91:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+  99:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+  9f:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+  a5:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+  aa:	b9 01 00 00 00       	mov    $0x1,%ecx
+  af:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+  b4:	be 01 00 00 00       	mov    $0x1,%esi
+  b9:	e8 00 00 00 00       	call   be <submit_target+0xbe>
+  be:	85 c0                	test   %eax,%eax
+  c0:	74 6d                	je     12f <submit_target+0x12f>
+  c2:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+  ca:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+  d2:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+  da:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+  e2:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+  ea:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+  f2:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+  f8:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+  fe:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+ 103:	b9 01 00 00 00       	mov    $0x1,%ecx
+ 108:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+ 10d:	be 01 00 00 00       	mov    $0x1,%esi
+ 112:	e8 00 00 00 00       	call   117 <submit_target+0x117>
+ 117:	85 c0                	test   %eax,%eax
+ 119:	74 1f                	je     13a <submit_target+0x13a>
+ 11b:	48 83 c4 20          	add    $0x20,%rsp
+ 11f:	5b                   	pop    %rbx
+ 120:	c3                   	ret
+ 121:	48 8d 7b 0c          	lea    0xc(%rbx),%rdi
+ 125:	e8 00 00 00 00       	call   12a <submit_target+0x12a>
+ 12a:	e9 3a ff ff ff       	jmp    69 <submit_target+0x69>
+ 12f:	48 8d 7b 08          	lea    0x8(%rbx),%rdi
+ 133:	e8 00 00 00 00       	call   138 <submit_target+0x138>
+ 138:	eb 88                	jmp    c2 <submit_target+0xc2>
+ 13a:	48 8d 7b 08          	lea    0x8(%rbx),%rdi
+ 13e:	e8 00 00 00 00       	call   143 <submit_target+0x143>
+ 143:	eb d6                	jmp    11b <submit_target+0x11b>

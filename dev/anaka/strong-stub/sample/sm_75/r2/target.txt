@@ -1,0 +1,76 @@
+
+toy:     file format elf64-x86-64
+
+
+Disassembly of section .init:
+
+Disassembly of section .plt:
+
+Disassembly of section .plt.got:
+
+Disassembly of section .text:
+
+0000000000009364 <submit_target>:
+    9364:	f3 0f 1e fa          	endbr64
+    9368:	53                   	push   %rbx
+    9369:	48 83 ec 20          	sub    $0x20,%rsp
+    936d:	48 89 fb             	mov    %rdi,%rbx
+    9370:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+    9378:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+    9380:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+    9388:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+    9390:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+    9398:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+    93a0:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+    93a6:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+    93ac:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+    93b1:	b9 01 00 00 00       	mov    $0x1,%ecx
+    93b6:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+    93bb:	be 01 00 00 00       	mov    $0x1,%esi
+    93c0:	e8 3b 38 01 00       	call   1cc00 <__cudaPushCallConfiguration>
+    93c5:	85 c0                	test   %eax,%eax
+    93c7:	0f 84 b8 00 00 00    	je     9485 <submit_target+0x121>
+    93cd:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+    93d5:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+    93dd:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+    93e5:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+    93ed:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+    93f5:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+    93fd:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+    9403:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+    9409:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+    940e:	b9 01 00 00 00       	mov    $0x1,%ecx
+    9413:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+    9418:	be 01 00 00 00       	mov    $0x1,%esi
+    941d:	e8 de 37 01 00       	call   1cc00 <__cudaPushCallConfiguration>
+    9422:	85 c0                	test   %eax,%eax
+    9424:	74 6d                	je     9493 <submit_target+0x12f>
+    9426:	c7 44 24 14 01 00 00 00 	movl   $0x1,0x14(%rsp)
+    942e:	c7 44 24 18 01 00 00 00 	movl   $0x1,0x18(%rsp)
+    9436:	c7 44 24 1c 01 00 00 00 	movl   $0x1,0x1c(%rsp)
+    943e:	c7 44 24 08 01 00 00 00 	movl   $0x1,0x8(%rsp)
+    9446:	c7 44 24 0c 01 00 00 00 	movl   $0x1,0xc(%rsp)
+    944e:	c7 44 24 10 01 00 00 00 	movl   $0x1,0x10(%rsp)
+    9456:	41 b9 00 00 00 00    	mov    $0x0,%r9d
+    945c:	41 b8 00 00 00 00    	mov    $0x0,%r8d
+    9462:	48 8b 54 24 14       	mov    0x14(%rsp),%rdx
+    9467:	b9 01 00 00 00       	mov    $0x1,%ecx
+    946c:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+    9471:	be 01 00 00 00       	mov    $0x1,%esi
+    9476:	e8 85 37 01 00       	call   1cc00 <__cudaPushCallConfiguration>
+    947b:	85 c0                	test   %eax,%eax
+    947d:	74 1f                	je     949e <submit_target+0x13a>
+    947f:	48 83 c4 20          	add    $0x20,%rsp
+    9483:	5b                   	pop    %rbx
+    9484:	c3                   	ret
+    9485:	48 8d 7b 0c          	lea    0xc(%rbx),%rdi
+    9489:	e8 15 fb ff ff       	call   8fa3 <_Z28__device_stub__Z9mark_peerPjPj>
+    948e:	e9 3a ff ff ff       	jmp    93cd <submit_target+0x69>
+    9493:	48 8d 7b 08          	lea    0x8(%rbx),%rdi
+    9497:	e8 98 f7 ff ff       	call   8c34 <_Z27__device_stub__Z8mark_oldPjPj>
+    949c:	eb 88                	jmp    9426 <submit_target+0xc2>
+    949e:	48 8d 7b 08          	lea    0x8(%rbx),%rdi
+    94a2:	e8 44 f9 ff ff       	call   8deb <_Z27__device_stub__Z8mark_newPjPj>
+    94a7:	eb d6                	jmp    947f <submit_target+0x11b>
+
+Disassembly of section .fini:

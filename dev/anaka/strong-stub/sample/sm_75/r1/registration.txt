@@ -1,0 +1,36 @@
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wcast-qual"
+#define __NV_CUBIN_HANDLE_STORAGE__ static
+#if !defined(__CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__)
+#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__
+#endif
+#include "crt/host_runtime.h"
+#include "toy.fatbin.c"
+extern __attribute__((visibility("hidden"))) void __device_stub__Z8mark_oldPj(unsigned *);
+extern __attribute__((visibility("hidden"))) void __device_stub__Z8mark_newPj(unsigned *);
+extern __attribute__((visibility("hidden"))) void __device_stub__Z9mark_peerPj(unsigned *);
+static void __nv_cudaEntityRegisterCallback(void **);
+static void __sti____cudaRegisterAll(void) __attribute__((__constructor__));
+__attribute__((visibility("hidden"))) void __device_stub__Z8mark_oldPj(unsigned *__par0){__cudaLaunchPrologue(1);__cudaSetupArgSimple(__par0, 0UL);__cudaLaunch(((char *)((void ( *)(unsigned *))mark_old)), 0U);}
+# 11 "toy.cu"
+void mark_old( unsigned *__cuda_0)
+# 11 "toy.cu"
+{__device_stub__Z8mark_oldPj( __cuda_0); }
+# 1 "keep/toy.cudafe1.stub.c"
+__attribute__((visibility("hidden"))) void __device_stub__Z8mark_newPj( unsigned *__par0) {  __cudaLaunchPrologue(1); __cudaSetupArgSimple(__par0, 0UL); __cudaLaunch(((char *)((void ( *)(unsigned *))mark_new)), 0U); }
+# 12 "toy.cu"
+void mark_new( unsigned *__cuda_0)
+# 12 "toy.cu"
+{__device_stub__Z8mark_newPj( __cuda_0); }
+# 1 "keep/toy.cudafe1.stub.c"
+__attribute__((visibility("hidden"))) void __device_stub__Z9mark_peerPj( unsigned *__par0) {  __cudaLaunchPrologue(1); __cudaSetupArgSimple(__par0, 0UL); __cudaLaunch(((char *)((void ( *)(unsigned *))mark_peer)), 0U); }
+# 14 "toy.cu"
+void mark_peer( unsigned *__cuda_0)
+# 14 "toy.cu"
+{__device_stub__Z9mark_peerPj( __cuda_0); }
+# 1 "keep/toy.cudafe1.stub.c"
+static void __nv_cudaEntityRegisterCallback( void **__T8) {  __nv_dummy_param_ref(__T8); __nv_save_fatbinhandle_for_managed_rt(__T8); __cudaRegisterEntry(__T8, ((void ( *)(unsigned *))mark_peer), mark_peer, (-1)); __cudaRegisterEntry(__T8, ((void ( *)(unsigned *))mark_new), mark_new, (-1)); __cudaRegisterEntry(__T8, ((void ( *)(unsigned *))mark_old), mark_old, (-1)); }
+static void __sti____cudaRegisterAll(void) {  __cudaRegisterBinary(__nv_cudaEntityRegisterCallback);  }
+
+#pragma GCC diagnostic pop
