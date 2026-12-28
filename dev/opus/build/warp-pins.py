@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Read-only preflight for Fable-style CUDA splits. Emits supplemental symbol names on stdout."""
+"""Read-only preflight and pin review for Fable-style CUDA splits."""
 
 import argparse
+from contextlib import redirect_stdout
 import hashlib
+import json
 from pathlib import Path
 import re
+import runpy
+import shutil
 import sys
+import tempfile
 
 
 def ensure(b, text):
@@ -173,6 +178,46 @@ def audit(root, stage):
     print(
         f"{stage} checked {len(current)} front-end names, {len(templates)} template assignments, {len(owners[0])} live pins in {len(pins)} list entries, {parts} side parts"
     )
+    return folder, owners[0], pins
+
+
+def review_main(root, output):
+    """Inspect a trusted, completed slot. Never change its pins or scan reports."""
+    with redirect_stdout(sys.stderr):
+        folder, active, pins = audit(root, "final")
+    obj = folder / "p0.o"
+    ensure(not folder.is_symlink() and not obj.is_symlink(), "Symlinked main object or folder")
+    direct = set()
+    if active:
+        # The existing scanner writes its reports next to its inputs. Use a private
+        # copy of the final object, even if a raw object remains in the slot.
+        scan = runpy.run_path(str(Path(__file__).resolve().with_name("warp-split.py")))["scan"]
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            shutil.copyfile(obj, scratch / "p0.raw.o")
+            (scratch / "part0.syms").write_text("".join(k + "\n" for k in sorted(active)))
+            try:
+                direct = scan(scratch, 0)
+            except IndexError as e:
+                raise ValueError("Malformed main disassembly") from e
+    candidates = active - direct
+    noun = "pin" if len(candidates) == 1 else "pins"
+    print(
+        f"{len(candidates)} main {noun} without a direct marker. Hints only. "
+        "Keep the side scans and re-pin retry enabled.",
+        file=sys.stderr,
+    )
+    if output == "report":
+        report = {
+            "active": len(active),
+            "direct": len(direct),
+            "unmatched": len(pins - active),
+            "no_direct_marker": sorted(candidates),
+        }
+        print(json.dumps(report))
+    else:
+        for name in sorted(pins - candidates):
+            print(name)
 
 
 def main():
@@ -191,11 +236,19 @@ def main():
         choices=["front", "final"],
         help="Check the assignment or the completed scan and print a summary.",
     )
+    parser.add_argument(
+        "--review-main", choices=["report", "hints"],
+        help="Audit a completed split. Print JSON about main pins lacking a direct device-global "
+        "marker or print candidate --pin-hints including unmatched names. Save stdout separately "
+        "and check for success. A valid list can be empty.",
+    )
     a = parser.parse_args()
-    if bool(a.stub) == bool(a.stage) or (a.include_existing and not a.stub):
-        parser.error("Choose either --stub or --stage. --include-existing needs --stub.")
+    if sum(map(bool, (a.stub, a.stage, a.review_main))) != 1 or (a.include_existing and not a.stub):
+        parser.error("Choose one of --stub, --stage and --review-main. --include-existing needs --stub.")
     try:
-        if a.stage:
+        if a.review_main:
+            review_main(a.root, a.review_main)
+        elif a.stage:
             audit(a.root, a.stage)
         else:
             for name in sorted(preflight(a.root, a.stub, a.include_existing)):

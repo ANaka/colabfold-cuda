@@ -2,6 +2,7 @@
 """Exercise the split and pinning logic with tiny CUDA sources. Built executables are never launched."""
 
 from pathlib import Path
+import json
 import runpy
 import tempfile
 import sys
@@ -596,10 +597,23 @@ void launch(Param a) {
         if "13 template declarations" not in call("--replay", changed):
             raise RuntimeError("New specialization was skipped")
 
+        # Preflight pinned the new demo<12> conservatively. Only demo<3> uses the
+        # device global here. In the next edit both will need it again.
+        before = (changed / ".sp-pin").read_bytes()
+        review = [sys.executable, "-B", here / "warp-pins.py", changed, "--review-main"]
+        report = json.loads(sp.check_output([*review, "report"]))
+        if report["no_direct_marker"] != [k for k in before.decode().split() if "demoILi12E" in k]:
+            raise RuntimeError("Expected only the new specialization in the main-pin report")
+        suggested = sp.check_output([*review, "hints"])
+        if not report["no_direct_marker"] or suggested != exported:
+            raise RuntimeError("Expected the main-pin hints to retain the original pin")
+        if (changed / ".sp-pin").read_bytes() != before:
+            raise RuntimeError("Main-pin review modified the original split")
+
         # demo<3> was pinned. Its new sibling demo<12> also uses the device global.
         added = (p / "af3.cu").read_text().replace("C==3", "C==3 || C==12")
         (p / "af3.cu").write_text(added)
-        hints.write_bytes(exported)
+        hints.write_bytes(suggested)
         family = tmp / "family.json"
         family.write_bytes(sp.check_output([sys.executable, "-B", here / "export-family.py", base]))
         reference = None
