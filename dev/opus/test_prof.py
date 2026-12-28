@@ -62,6 +62,13 @@ class OrderTest(unittest.TestCase):
         # A missing ID between otherwise consecutive rows must break the run.
         self.assertNotIn("warning", self.audit(rows[:18] + [(7, 0, 1, 2, 75, 76, 0, 0)]))
 
+    def test_equal_real_stream_id_breaks_chain(self):
+        # SQLite and groupby keep 2.0 beside 2. Check every row in the group.
+        rows = [list(row) for row in self.run_rows(27)]
+        rows[13][3] = 2.0
+        for pid in (False, True):
+            self.assertIn("2 runs, 26 flagged launches", self.audit(rows, pid=pid))
+
     def test_empty_and_conflicting_options(self):
         with self.assertRaises(subprocess.CalledProcessError) as exc:
             self.audit([])

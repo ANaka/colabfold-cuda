@@ -78,9 +78,10 @@ def descending_runs(rows):
     # Keep broken chains in the scan. Filtering out zero or missing IDs
     # in SQL could connect unrelated launches across a non-graph kernel.
     count = 0
+    integers = itertools.repeat(int)
     for row in rows:
         start, end, node, grid = row[-4:]
-        valid = all(isinstance(x, int) for x in row) and end >= start and node != 0 and grid != 0
+        valid = node != 0 and grid != 0 and all(map(isinstance, row, integers)) and end >= start
         if count and valid and start > prev and node == prev_node - 1 and grid == prev_grid - 1:
             count += 1
             hi = max(hi, end)
