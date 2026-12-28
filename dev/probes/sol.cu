@@ -1,7 +1,7 @@
 // sol.cu - this card's speed of light, MEASURED: what bounds a kernel here.
 //   1. the tensor cores' rate with nothing else in the way (operands resident in shared memory): f16 and e4m3, MAC/s
 //   2. global memory: read and write bandwidth over a buffer far past L2
-//   3. L2 -> shared memory by TMA, a block an SM: bytes/s an SM and summed
+//   3. requested TMA payload into shared memory, per block and summed
 //   4. a launch: an empty kernel after another, us
 // nvcc -O2 -std=c++17 -gencode=arch=compute_90a,code=sm_90a dev/probes/sol.cu -o sol -lcuda && ./sol
 #include <cuda.h>
@@ -74,7 +74,7 @@ __global__ void writeK(uint4* __restrict__ a, size_t n) {
 DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 DEVI void barExpect(uint64_t* b, uint32_t bytes) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" :: "r"(su(b)), "r"(bytes) : "memory"); }
 DEVI void barWait(uint64_t* b, uint32_t phase) { uint32_t ok = 0; while (!ok) asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n" : "=r"(ok) : "r"(su(b)), "r"(phase) : "memory"); }
-// a block an SM streaming `iters` x 128 KB of an L2-resident buffer into shared memory by TMA
+// Each block requests 128 KiB per iteration. Source tiles can overlap across blocks and iterations.
 // Keep the fixed buffer size visible to the compiler so each tile avoids a runtime 64-bit remainder.
 template <int rowsTotal>
 __global__ void __launch_bounds__(128, 1) tmaK(const __grid_constant__ CUtensorMap m, int iters) {
@@ -135,7 +135,7 @@ int main() {
     CK(cudaFuncSetAttribute(tmaK<rows>, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072 + 64));
     for (int g : {1, sms / 4, sms}) { const int iters = 4000; tmaK<rows><<<g, 128, 131072 + 64>>>(m, 10);
       const double s = secs([&] { tmaK<rows><<<g, 128, 131072 + 64>>>(m, iters); });
-      printf("  L2 -> shared memory by TMA, %3d block(s): %.0f GB/s an SM, %.2f TB/s summed\n", g, 131072.0 * iters / s / 1e9, 131072.0 * iters * g / s / 1e12); } }
+      printf("  requested TMA payload, %3d block(s): %.0f GB/s per block, %.2f TB/s summed\n", g, 131072.0 * iters / s / 1e9, 131072.0 * iters * g / s / 1e12); } }
   // 4. a launch
   { const int n = 20000; emptyK<<<sms, 128>>>(); const double s = secs([&] { for (int i = 0; i < n; ++i) emptyK<<<sms, 128>>>(); });
     printf("  an empty kernel after another (%d blocks): %.2f us\n", sms, s / n * 1e6);
