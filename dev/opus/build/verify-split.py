@@ -506,7 +506,11 @@ void launch(Param a) {
         if (new / ".sp/pass1.p0.csv").exists():
             raise RuntimeError("Unexpected second compilation")
         call(*opts, "--slot", tmp / "missing", "--overlap-front-end", expected=False)
-        fast = [*opts, "--previous", base, "--overlap-front-end"]
+
+        def overlap(source):
+            return ["--src", source, "--parts", "2", "--previous", base, "--overlap-front-end"]
+
+        fast = overlap(src)
         same = tmp / "same"
         out = call(*fast, "--slot", same, "--jobs", "2", "--prepare-host-only")
         if (same / ".sp" / mark).read_bytes() == (base / ".sp" / mark).read_bytes():
@@ -616,6 +620,28 @@ void launch(Param a) {
             "bodies differ from the original build.",
         )
         print(finish_check(rename, log) if parallel else check_overlap_names(tmp, src, registered))
+
+        # CRC32 assigns demo<8> and <9> to one part and <10> to the other.
+        retries = [
+            ("same-name", (8,), 2),
+            ("one-side", (8, 9), 2),
+            ("two-sides", (8, 10), 3),
+        ]
+
+        def retry_source(added):
+            condition = " || ".join(f"C=={k}" for k in (3, *added))
+            return code.replace("C==3", condition)
+
+        def prebuild(case):
+            label, added, _ = case
+            (fixtures / "af3/src/af3.cu").write_text(retry_source(added))
+            return call(*overlap(fixtures), "--slot", tmp / label, "--jobs", "2", log=log)
+
+        # Prepare just one independent retry at a time. Keep replays, settled
+        # builds and the instruction cache on the main thread.
+        if parallel:
+            retry = worker.submit(prebuild, retries[0])
+
         changed = tmp / "new-kernel"
         (p / "af3.cu").write_text(code.replace("}\nint main()", " demo<12><<<1,32>>>(a);\n}\nint main()"))
         out = call(*fast, "--slot", changed, "--jobs", "2")
@@ -668,16 +694,10 @@ void launch(Param a) {
             reference = image
         print("Family hints avoided a retry. All three replays and 13 linked instruction sequences match.")
 
-        # CRC32 assigns demo<8> and <9> to one part and <10> to the other.
-        for label, added, expected in [
-            ("same-name", (8,), 2),
-            ("one-side", (8, 9), 2),
-            ("two-sides", (8, 10), 3),
-        ]:
-            condition = " || ".join(f"C=={k}" for k in (3, *added))
-            (p / "af3.cu").write_text(code.replace("C==3", condition))
+        for j, (label, added, expected) in enumerate(retries):
+            (p / "af3.cu").write_text(retry_source(added))
             extra = tmp / label
-            out = call(*fast, "--slot", extra, "--jobs", "2")
+            out = finish_check(retry, log) if parallel else call(*fast, "--slot", extra, "--jobs", "2")
             print(out)
             if "Overlapped inventory verified" not in out or out.count("Repeating with") != 1:
                 raise RuntimeError("Expected one retry after an unchanged assignment")
@@ -694,6 +714,8 @@ void launch(Param a) {
             rebuilt = {i for i in range(3) if (extra / f".sp/pass1.p{i}.csv").exists()}
             if len(changed_parts) != expected or rebuilt != changed_parts or out.count("Compiled part") != 3 + expected:
                 raise RuntimeError(f"Retry changed {changed_parts} but recompiled {rebuilt}")
+            if parallel and j + 1 < len(retries):
+                retry = worker.submit(prebuild, retries[j + 1])
             # With the settled pins a new slot builds all three parts in a single pass.
             control = tmp / (label + "-settled")
             print(call(*opts, "--slot", control, "--previous", extra))
