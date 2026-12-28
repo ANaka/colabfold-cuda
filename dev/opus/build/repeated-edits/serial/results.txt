@@ -1,0 +1,16 @@
+Initial setup M/G s (11.447405006, 11.809862297) (11.346973006, 11.723461172)
+pair image hits/total and hit bytes/total (2, 27, 5184, 301736) (27, 28, 220408, 304320)
+MM paired saved %, 4 guest/order medians, threshold % 0.004 -0.045 -0.067 0.060 0.093 5.000 control
+MG paired saved %, 4 guest/order medians, threshold % 93.964 93.960 93.975 93.958 93.977 5.000 pass
+M stage/compile/link/check/total s 0.0006 6.2852 0.0341 4.4723 10.7965
+G stage/compile/link/check/total s 0.0005 0.3989 0.0341 0.2180 0.6518
+single image hits/total and hit bytes/total (26, 27, 289920, 301736) (27, 28, 220408, 304320)
+MM paired saved %, 4 guest/order medians, threshold % -0.154 0.418 -0.190 -0.175 -0.347 5.000 control
+MG paired saved %, 4 guest/order medians, threshold % -32.334 -34.377 -32.340 -31.799 -33.376 5.000 slower
+M stage/compile/link/check/total s 0.0005 0.2506 0.0340 0.2082 0.4929
+G stage/compile/link/check/total s 0.0006 0.3996 0.0342 0.2178 0.6521
+cold image hits/total and hit bytes/total (26, 27, 289920, 301736) (27, 28, 295752, 304320)
+MM paired saved %, 4 guest/order medians, threshold % -0.250 -0.200 -0.591 -0.382 -0.181 5.000 control
+MG paired saved %, 4 guest/order medians, threshold % 1.467 1.120 1.758 1.588 1.267 5.000 unclear
+M stage/compile/link/check/total s 0.0005 0.2505 0.0341 0.2078 0.4926
+G stage/compile/link/check/total s 0.0005 0.2437 0.0341 0.2071 0.4857

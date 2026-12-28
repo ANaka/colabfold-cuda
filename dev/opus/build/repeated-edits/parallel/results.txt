@@ -1,0 +1,32 @@
+run01a quota no cpu.max
+run01a M initial setup 3.3446 s
+run01a G initial setup 3.2541 s
+run01a Q initial setup 3.7189 s
+run01a controls -0.3245 0.0016 0.1296 -0.2728 0.3348 0.2937
+run01b quota no cpu.max
+run01b Q initial setup 3.783 s
+run01b G initial setup 3.2481 s
+run01b M initial setup 3.2964 s
+run01b controls -0.3335 -0.1454 0.2722 -0.2753 0.3057 0.0992
+gate % 5
+pair staging,compile,link,audit,total median s and image hit count, total, hit bytes, all bytes
+M 0.00070 1.89697 0.03485 1.34384 3.27705 (2, 27, 5184, 301736)
+G 0.00057 0.41123 0.03450 0.21850 0.66412 (27, 28, 220408, 304320)
+Q 0.00063 0.29964 0.03543 0.22002 0.55511 (27, 31, 220408, 310536)
+M to G paired %, both guest medians, min, max, wins of 12 79.716 79.716 79.719 79.570 79.949 12 faster
+M to Q paired %, both guest medians, min, max, wins of 12 83.053 83.046 83.059 82.622 83.222 12 faster
+G to Q paired %, both guest medians, min, max, wins of 12 16.175 16.137 16.210 14.399 17.082 12 faster
+single staging,compile,link,audit,total median s and image hit count, total, hit bytes, all bytes
+M 0.00057 0.25715 0.03446 0.20832 0.50039 (26, 27, 289920, 301736)
+G 0.00056 0.41087 0.03446 0.21785 0.66302 (27, 28, 220408, 304320)
+Q 0.00062 0.28486 0.03468 0.21021 0.53044 (30, 31, 285600, 310536)
+M to G paired %, both guest medians, min, max, wins of 12 -32.501 -31.949 -32.941 -33.450 -28.629 0 slower
+M to Q paired %, both guest medians, min, max, wins of 12 -6.005 -5.323 -6.281 -6.924 -3.701 0 slower
+G to Q paired %, both guest medians, min, max, wins of 12 20.000 19.852 20.000 19.380 21.213 12 faster
+cold staging,compile,link,audit,total median s and image hit count, total, hit bytes, all bytes
+M 0.00056 0.25685 0.03461 0.20772 0.50013 (26, 27, 289920, 301736)
+G 0.00056 0.25010 0.03451 0.20680 0.49241 (27, 28, 295752, 304320)
+Q 0.00060 0.25025 0.03472 0.20755 0.49303 (30, 31, 301968, 310536)
+M to G paired %, both guest medians, min, max, wins of 12 1.444 1.576 1.118 -0.165 2.515 10 unclear
+M to Q paired %, both guest medians, min, max, wins of 12 1.462 1.571 1.462 -0.529 2.383 11 unclear
+G to Q paired %, both guest medians, min, max, wins of 12 -0.096 -0.213 0.220 -1.884 1.876 5 unclear
