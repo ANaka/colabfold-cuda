@@ -1,0 +1,7 @@
+# Does the optional review still benefit from more than four workers?
+
+Measure the four-reader deadline revision against five, six, and eight readers on the same isolated eight-vCPU guest. The only changes relative to 8e6fe04e are the two input bounds. Leave all bytes, markers, active selection, deadlines and tool commands unchanged. Do not change the shipped setting based on a single example.
+
+Use the old 31,034,240-byte text fixture with 1,074 generated arithmetic entries, 1,939,640 instructions and 407 selected owners. Validate the entire direct instruction stream against every partition before measuring. The target code never runs. Pilot run00b records RSS, PSS and sampling gaps separately. Then take two fresh runs run01a and run01b. Four blocks in each, 4586, 5648, 6854, 8465 and the reverse block order for the second run. Every reader count occurs once at each position and every distinct directed pair of readers occurs in sequence once. Include two four-reader A/A quartets per guest with opposing orders. Measure the review function with extraction, disassembly, parsing and cleanup, excluding the copy and audit. Use process plus waited child CPU time separately.
+
+Primary comparison is four versus eight. Secondary comparisons are four versus five, four versus six and all incremental steps. Require all eight paired elapsed wins and both guest medians above max(5%, largest absolute observed four-reader A/A). Always report absolute CPU and sampled proportional memory cost. No inference for smaller CPU quotas or different inputs.

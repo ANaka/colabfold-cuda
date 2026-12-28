@@ -1,0 +1,13 @@
+run04a small sum RSS sample peaks MiB 119.4 119.4
+run04a uniform sum RSS sample peaks MiB 450.9 774.1
+run04a uneven sum RSS sample peaks MiB 480.7 806.0
+run04a compiler suite passed 37.35
+run04b uneven sum RSS sample peaks MiB 480.7 805.8
+run04b uniform sum RSS sample peaks MiB 450.8 774.2
+run04b small sum RSS sample peaks MiB 119.3 119.4
+run04b compiler suite passed 37.29
+All signatures match. Per input per guest 20 checks, two RSS calls. 48 timed commands on each non-small input.
+uniform elapsed A B s, paired %, min, max, peak absolute A/A, guest a/b, report/hints, ABBA/BAAB, wins 0.5986 0.4946 17.3740 16.3644 18.1815 1.8809 17.1390 17.3998 17.2565 17.3740 17.0090 17.6718 16 pass
+uniform cpu A B s, paired %, min, max, peak absolute A/A, guest a/b, report/hints, ABBA/BAAB, wins 2.0172 2.9906 -48.7780 -51.1146 -46.1472 1.0980 -48.7780 -48.8809 -48.8665 -48.5734 -49.2774 -48.1112 0 descriptive
+uneven elapsed A B s, paired %, min, max, peak absolute A/A, guest a/b, report/hints, ABBA/BAAB, wins 0.6948 0.5611 19.1799 18.6093 21.1562 1.6028 19.1256 19.3408 19.3408 19.0535 19.1534 19.3131 16 pass
+uneven cpu A B s, paired %, min, max, peak absolute A/A, guest a/b, report/hints, ABBA/BAAB, wins 2.3150 3.3141 -42.9758 -45.4295 -39.9033 2.0276 -42.7821 -42.9758 -42.7748 -42.9831 -42.9834 -42.6384 0 descriptive
