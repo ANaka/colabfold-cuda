@@ -1,0 +1,27 @@
+three
+A peak RSS MiB, PSS MiB, paired-process samples
+739.17 782.77 756.55 772.13 median 764.34
+694.37 737.75 711.54 727.14 median 719.34
+0.00 0.00 0.00 0.00 median 0.0
+B peak RSS MiB, PSS MiB, paired-process samples
+759.38 786.59 785.64 782.84 median 784.24
+714.42 741.55 740.60 737.87 median 739.24
+13.00 13.00 11.00 11.00 median 12.0
+seven
+A peak RSS MiB, PSS MiB, paired-process samples
+783.01 770.93 786.77 777.46 median 780.23
+738.01 725.93 742.13 732.56 median 735.29
+0.00 0.00 0.00 0.00 median 0.0
+B peak RSS MiB, PSS MiB, paired-process samples
+786.76 752.70 784.98 785.62 median 785.3
+741.65 707.70 740.01 740.69 median 740.35
+29.00 31.00 30.00 29.00 median 29.5
+balanced
+A peak RSS MiB, PSS MiB, paired-process samples
+748.78 785.98 777.51 782.21 median 779.86
+703.78 740.94 732.54 737.29 median 734.92
+0.00 0.00 0.00 0.00 median 0.0
+B peak RSS MiB, PSS MiB, paired-process samples
+779.24 765.86 775.92 784.60 median 777.58
+734.30 720.86 730.91 739.69 median 732.61
+7.00 6.00 6.00 5.00 median 6.0

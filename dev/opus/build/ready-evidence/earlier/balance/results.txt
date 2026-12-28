@@ -1,0 +1,15 @@
+elapsed run01a ABBA A/B % 1.7363 -0.2791 -0.833 -0.3274 median -0.3033 max absolute A/A 0.8438
+elapsed run01a BAAB A/B % 0.3139 0.1855 0.6594 -0.1324 median 0.2497 max absolute A/A 0.713
+elapsed run01b ABBA A/B % -0.4176 0.3959 -0.2142 -0.204 median -0.2091 max absolute A/A 1.0908
+elapsed run01b BAAB A/B % 0.1145 -0.3674 0.678 -0.8096 median -0.1264 max absolute A/A 1.7775
+elapsed pooled paired median % -0.1682
+cpu run01a ABBA A/B % 0.8815 -0.1807 0.1515 -0.0554 median 0.048 max absolute A/A 0.3855
+cpu run01a BAAB A/B % -0.1672 -0.1111 0.1156 0.2723 median 0.0022 max absolute A/A 0.3432
+cpu run01b ABBA A/B % -0.3042 0.15 0.2296 -0.3356 median -0.0771 max absolute A/A 1.1389
+cpu run01b BAAB A/B % 0.2313 -0.0064 0.6906 0.1456 median 0.1884 max absolute A/A 0.545
+cpu pooled paired median % 0.1306
+replay run01a ABBA A/B % -0.3979 -2.126 -0.1423 -0.2995 median -0.3487 max absolute A/A 1.341
+replay run01a BAAB A/B % 0.5917 0.328 -0.4045 0.8093 median 0.4598 max absolute A/A 1.0383
+replay run01b ABBA A/B % -2.1911 -1.8685 -0.5894 -1.7706 median -1.8195 max absolute A/A 4.3622
+replay run01b BAAB A/B % 0.1777 -0.4931 0.0701 -1.0432 median -0.2115 max absolute A/A 0.6701
+replay pooled paired median % -0.4012

@@ -1,0 +1,5 @@
+# Follow-up on balanced work
+
+In stage29 the balanced control lost 0.38% overall and 2.64% in one guest-by-order cell. Keep that result. Here repeat only that exact synthetic integer case, keeping compilation work, seed, side checks, unfused host link, inspector, 4 vCPUs and command fixed. Both builds must emit the exact original owner, instruction, resource and side-report signatures.
+
+Use two new guests. Each guest runs eight A/B and eight A/A quartets. Cross ABBA and BAAB with placing A/A before or after A/B, reversing first order on guest b. Publish all points. Report median paired percent changes by guest and order plus worst absolute A/A and pooled changes in elapsed time, child CPU and outside-timer replay. Flag a repeated adverse signal if the overall elapsed median or any guest-by-order median is at least 1% slower, and report whether it exceeds the matching control spread. No post-hoc pooling with the first run. This is a check for repeatability, with no equivalence guarantee.
