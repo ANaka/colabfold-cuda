@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the split and pinning logic with tiny CUDA sources. Built executables are never launched."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+import argparse
 import json
+import shutil
 import runpy
 import tempfile
 import sys
@@ -266,10 +270,10 @@ def check_registration_tail(base, tmp):
     print("Registration tail, pin, declarations and malformed wrapper checks passed.")
 
 
-def call(*args, expected=True):
+def call(*args, expected=True, log=None):
     proc = sp.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True)
     if bool(proc.returncode) == expected:
-        print(proc.stdout, proc.stderr)
+        print(proc.stdout, proc.stderr, file=log)
         raise RuntimeError(f"Unexpected result from {args}")
     return proc.stdout
 
@@ -310,7 +314,7 @@ def reject_unprepared(src, slot, base):
         raise RuntimeError(f"Unprepared reference reached staging or lacked guidance: {result.stderr}")
 
 
-def check_cluster_relink(tmp, src, code):
+def check_cluster_relink(tmp, src, code, log=None):
     """Changing only the cluster width can leave both .gpu dumps unchanged."""
     cu = src / "af3/src/af3.cu"
     base, host, fresh = (tmp / name for name in ("cluster-2", "cluster-host", "cluster-4"))
@@ -333,7 +337,7 @@ void launch(Param a) {
             raise RuntimeError("Changed cluster dimensions reached the host-only link")
 
     def attributes(slot, width):
-        text = sp.check_output(["cuobjdump", "-elf", slot / "cf-af3-sp"], text=True)
+        text = sp.check_output(["cuobjdump", "-elf", slot / "cf-af3-sp"], text=True, stderr=log)
         sections = re.findall(r"(?ms)^[ \t]*\.nv\.info\._Z9clusteredPi[ \t]*\n(.*?)(?=^[ \t]*\.|\Z)", text)
         if not sections:
             raise RuntimeError(f"No clustered kernel metadata in {slot}")
@@ -345,15 +349,15 @@ void launch(Param a) {
 
     try:
         cu.write_text(clustered)
-        call(*opts, "--slot", base, "--prepare-host-only")
+        call(*opts, "--slot", base, "--prepare-host-only", log=log)
         cu.write_text(clustered + 'extern "C" int host_only_sentinel_1(){return 1;}\n')
-        call("--src", src, "--slot", host, "--previous", base, "--host-only")
-        symbols = sp.check_output(["nm", host / "cf-af3-sp"], text=True)
+        call("--src", src, "--slot", host, "--previous", base, "--host-only", log=log)
+        symbols = sp.check_output(["nm", host / "cf-af3-sp"], text=True, stderr=log)
         if not re.search(r"(?m)^[0-9a-fA-F]+\s+T\s+host_only_sentinel_1$", symbols):
             raise RuntimeError("Missing host symbol in clustered relink")
         cu.write_text(clustered.replace(kernel, wider))
         reject(tmp / "cluster-relink", "Device")
-        call(*opts, "--slot", fresh)
+        call(*opts, "--slot", fresh, log=log)
         if not all((slot / "cf-af3-sp").is_file() for slot in (base, host, fresh)):
             raise RuntimeError("Missing cluster control binary")
         # Keep the standalone width at 2. Only the split wrapper sees 4.
@@ -362,11 +366,11 @@ void launch(Param a) {
     finally:
         cu.write_text(code)
     copies = attributes(base, 2), attributes(host, 2), attributes(fresh, 4)
-    print(f"Cluster checks passed. Widths 2x1x1, 2x1x1, 4x1x1 (base, host, fresh), copies {copies}. "
-          "Host symbol present. Device and Part 0 PTX changes rejected.")
+    return (f"Cluster checks passed. Widths 2x1x1, 2x1x1, 4x1x1 (base, host, fresh), copies {copies}. "
+            "Host symbol present. Device and Part 0 PTX changes rejected.")
 
 
-def check_overlap_names(tmp, src):
+def check_overlap_names(tmp, src, registered, log=None):
     """An ordinary rename keeps the layout. A by-value cast can change just one include."""
     cu = src / "af3/src/af3.cu"
     code = """#include <cuda_runtime.h>
@@ -382,7 +386,7 @@ int main() { return 0; }
     hints = tmp / "one-pin"
     hints.write_text("_Z1kILi1EEvi\n")
     cu.write_text(code)
-    call(*opts, "--slot", old, "--pin-hints", hints)
+    call(*opts, "--slot", old, "--pin-hints", hints, log=log)
 
     def changed(a, b):
         files = ("part0.inc", "part1.inc", "part0.syms", "part1.syms")
@@ -390,12 +394,11 @@ int main() { return 0; }
 
     renamed = code.replace("first", "fresh")
     cu.write_text(renamed)
-    out = call(*opts, "--slot", new, "--previous", old, "--overlap-front-end")
+    out = call(*opts, "--slot", new, "--previous", old, "--overlap-front-end", log=log)
     if "2 registration changes outside template assignments" not in out:
         raise RuntimeError("Expected the ordinary registration changes to be reported")
     if "Overlapped inventory verified" not in out or out.count("Compiled part") != 2:
         raise RuntimeError("Ordinary rename should keep both current compiles")
-    registered = runpy.run_path(str(script))["pins"]["registered"]
     before, after = (registered(slot / ".sp/stub.c") for slot in (old, new))
     if before - after != {"_Z5firstPi"} or after - before != {"_Z5freshPi"}:
         raise RuntimeError("Expected one ordinary kernel rename")
@@ -403,28 +406,42 @@ int main() { return 0; }
     if changed(old, new) or (new / ".sp/discarded").exists() or "_Z5freshPi" not in pins:
         raise RuntimeError("Unexpected assignment, discard or missing new pin after rename")
     for i in range(2):
-        text = sp.check_output(["cuobjdump", "-sass", new / f".sp/p{i}.o"], text=True)
+        text = sp.check_output(["cuobjdump", "-sass", new / f".sp/p{i}.o"], text=True, stderr=log)
         functions = re.findall(r"Function :\s+(\w+)", text)
         if "_Z5freshPi" not in functions or "_Z5firstPi" in functions:
             raise RuntimeError(f"Part {i} did not compile the renamed kernel")
-    call("--replay", new)
+    call("--replay", new, log=log)
 
     # KITE's control: changing the cast keeps the same mangled name and owners.
     cu.write_text(renamed.replace("k(int x)", "k(const __grid_constant__ int x)"))
-    out = call(*opts, "--slot", cast, "--previous", new, "--overlap-front-end")
+    out = call(*opts, "--slot", cast, "--previous", new, "--overlap-front-end", log=log)
     if after != registered(cast / ".sp/stub.c") or changed(new, cast) != {"part1.inc"}:
         raise RuntimeError("Expected only part1.inc to change")
     if "Assignment changed" not in out or not (cast / ".sp/discarded").is_dir():
         raise RuntimeError("Declaration change should discard the provisional objects")
-    call("--replay", cast)
-    print("Ordinary kernel rename and include-only change checks passed.")
+    call("--replay", cast, log=log)
+    return "Ordinary kernel rename and include-only change checks passed."
 
 
-def test():
+def finish_check(future, log):
+    """Only publish worker diagnostics when we reach its check in the serial order."""
+    try:
+        return future.result()
+    finally:
+        if future.done():
+            log.seek(0)
+            shutil.copyfileobj(log, sys.stderr)
+            log.seek(0)
+            log.truncate()
+
+
+def test(*, parallel=False):
     check_flash_tags()
     check_token_epilogues()
     check_quick_helpers()
-    with tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp:
+    diagnostics = tempfile.TemporaryFile(mode="w+", errors="replace") if parallel else nullcontext()
+    pool = ThreadPoolExecutor(max_workers=1) if parallel else nullcontext()
+    with diagnostics as log, tempfile.TemporaryDirectory(prefix="warp-smoke-") as tmp, pool as worker:
         tmp = Path(tmp)
         check_header_order(tmp.resolve())
         check_scan(tmp)
@@ -459,10 +476,21 @@ void launch(Param a) {
             call(*opts, flag, value, "--slot", invalid_slot, expected=False)
             if invalid_slot.exists():
                 raise RuntimeError(f"Bad {flag} reached staging")
+        if parallel:
+            # These checks replace their source. Keep one private copy and
+            # drain its worker before cleaning up the temporary directory.
+            other = tmp / "independent"
+            fixtures = shutil.copytree(src, other / "input")
+            cluster = worker.submit(check_cluster_relink, other, fixtures, code, log)
         print(call(*opts, "--slot", base, "--prepare-host-only"))
         print(call("--replay", base))
         check_registration_tail(base, tmp)
-        check_cluster_relink(tmp, src, code)
+        print(finish_check(cluster, log) if parallel else check_cluster_relink(tmp, src, code))
+        # Load on the main thread. runpy temporarily changes interpreter state.
+        tools = runpy.run_path(str(script))
+        registered = tools["pins"]["registered"]
+        if parallel:
+            rename = worker.submit(check_overlap_names, other, fixtures, registered, log)
         pins = (base / ".sp-pin").read_text().splitlines()
         if not any("demoILi3E" in k for k in pins):
             raise RuntimeError("The kernel writing the device global was not pinned on this toolkit")
@@ -471,7 +499,7 @@ void launch(Param a) {
         (p / "af3.cu").write_text(code.replace("a.p[threadIdx.x]=C;", "a.p[threadIdx.x]=C+1;"))
         print(call(*opts, "--slot", new, "--previous", base))
         print(call("--replay", new))
-        mark = runpy.run_path(str(script))["FULL_IR"]
+        mark = tools["FULL_IR"]
         if (new / ".sp" / mark).exists() or not (new / ".sp/p0.gpu.sha256").is_file():
             raise RuntimeError("Ordinary split must retain only the part-zero digest")
         reject_unprepared(src, tmp / "unprepared", new)
@@ -587,7 +615,7 @@ void launch(Param a) {
             sum(candidate[k] != v for k, v in instructions(base).items()),
             "bodies differ from the original build.",
         )
-        check_overlap_names(tmp, src)
+        print(finish_check(rename, log) if parallel else check_overlap_names(tmp, src, registered))
         changed = tmp / "new-kernel"
         (p / "af3.cu").write_text(code.replace("}\nint main()", " demo<12><<<1,32>>>(a);\n}\nint main()"))
         out = call(*fast, "--slot", changed, "--jobs", "2")
@@ -773,4 +801,6 @@ void update(int s, const int* t) {
 
 
 if __name__ == "__main__":
-    test()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--parallel", action="store_true", help="Run a second independent test build at a time")
+    test(parallel=parser.parse_args().parallel)
