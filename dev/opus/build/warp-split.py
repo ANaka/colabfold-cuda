@@ -576,6 +576,18 @@ def split_build(
     pair = folder / "fp8pair.o"
     ids = range(n + 1)
 
+    measure_tail = os.environ.get("WARP_SCAN_TAIL") == "1"
+    finished = {}
+    scans = {}
+
+    def check_side(i):
+        if not measure_tail:
+            return scan(folder, i)
+        before = time.monotonic_ns()
+        result = scan(folder, i)
+        scans[i] = (before, time.monotonic_ns())
+        return result
+
     def compile_part(i, stop=None, *, probe=False):
         out = folder / "discovery" if probe else folder
         inc = out / f"part{i}.inc"
@@ -606,10 +618,14 @@ def split_build(
                     if stop.wait(0.1):
                         return
                 ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
+        if measure_tail and not probe:
+            returned = time.monotonic_ns()
         if keep_dir is not None:
             save_part_zero(keep_dir, folder, prepare_host_only=prepare_host_only)
             shutil.rmtree(keep_dir, ignore_errors=True)
         print("Probed part" if probe else "Compiled part", i, flush=True)
+        if measure_tail and not probe:
+            finished[i] = (returned, time.monotonic_ns())
 
     def build_extra():
         run([*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log")
@@ -670,7 +686,11 @@ def split_build(
     clean = {}
     producer = {i: 1 for i in ids}
     for attempt in range(1, 4):
+        scans.clear()
+        provisional = ready
         if not ready:
+            # Drop previous attempts and any discarded provisional objects.
+            finished.clear()
             assign(folder / "stub.c", folder, n, keep, families if attempt == 1 else None)
             if hints is not None and attempt == 1:
                 # Freeze actual main ownership for retries, dropping stale hints.
@@ -692,8 +712,18 @@ def split_build(
                             (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
                         producer[i] = attempt
             ready = False
-            results = compile_and_scan(pool, rebuild, range(1, n + 1), compile_part, lambda i: scan(folder, i))
+            results = compile_and_scan(pool, rebuild, range(1, n + 1), compile_part, check_side)
+        joined = time.monotonic_ns() if measure_tail else None
         new = set().union(*results)
+        if measure_tail:
+            # Split parts only. The overlapped front end polls for exit every 100 ms.
+            returned = max(t[0] for t in finished.values())
+            last_check = max(t[1] for t in scans.values())
+            print("WARP_SCAN_TAIL", json.dumps({
+                "attempt": attempt, "ready": provisional, "new_pins": len(new),
+                "compile_ns": finished, "scan_ns": scans, "joined_ns": joined,
+                "tail_ms": max(0, last_check - returned) / 1e6,
+            }, sort_keys=True), flush=True)
         (folder / "newpin").write_text("".join(k + "\n" for k in sorted(new)))
         if not new:
             break
