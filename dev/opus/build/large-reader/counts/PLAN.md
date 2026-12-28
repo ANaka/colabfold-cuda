@@ -1,0 +1,7 @@
+# Selecting a reader count under a memory and CPU constraint
+
+Use the 31,034,240 byte generated arithmetic image, same setup, native disassembler options and complete checks as large32. Vary only the existing reader count, 1 direct and 2–4 indexed. Pilot run00b samples whole-process-tree PSS and RSS on each path. The original large32 pilot covers only counts 1 and 4. Retain each sample and observed time gaps, and never combine instrumented intervals into the timing set.
+
+Use two fresh four-vCPU guests run01a and run01b, with the four distinct orders 1243, 2314, 3421 and 4132. Each arm appears once in each position. Each ordered transition between different arms occurs once as well. Reverse the order of the four blocks in guest b. Use two additional four-reader same-build control quartets per guest, reversing ABBA and BAAB. Keep the warming calls for validation only. Each test measures review_references on the same generated file. Include all four methods in each scored block and measure both elapsed and process tree CPU. Check exact word and marker digests and the verified 407-member owner result.
+
+Report distributions, including ranges by guest. Compare adjacent worker counts and each to the direct reference. Only recommend exchanging CPU for time if all eight blocks improve, both guest medians exceed max(5%, max absolute same-build control), and the operator has the resources. PSS is descriptive. The experiment cannot show the same winner or resource bounds on another host.

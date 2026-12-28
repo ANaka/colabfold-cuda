@@ -1,0 +1,21 @@
+pilot 4 RSS / PSS MiB 2221.6 2211.2 max sample gap ms 339.36
+pilot 3 RSS / PSS MiB 2077.0 2069.4 max sample gap ms 249.99
+pilot 2 RSS / PSS MiB 1932.7 1927.9 max sample gap ms 114.98
+pilot 1 RSS / PSS MiB 1653.8 1650.4 max sample gap ms 52.11
+A/A four-reader wall % -2.003 0.642 0.742 0.32
+readers 1 median wall and CPU s 12.6713 12.7657
+readers 2 median wall and CPU s 8.2655 15.9665
+readers 3 median wall and CPU s 6.2903 16.5556
+readers 4 median wall and CPU s 5.2811 16.8444
+1 2 wall paired % range, guests 34.505 31.729 37.253 35.933 33.574 pass
+1 2 cpu paired % range, guests -24.668 -29.192 -22.814 -24.23 -26.003 cost
+1 3 wall paired % range, guests 50.174 49.239 51.356 50.071 50.868 pass
+1 3 cpu paired % range, guests -30.055 -32.462 -26.723 -30.286 -28.532 cost
+1 4 wall paired % range, guests 58.081 57.39 58.932 58.459 57.948 pass
+1 4 cpu paired % range, guests -32.072 -34.976 -30.439 -31.707 -32.188 cost
+2 3 wall paired % range, guests 23.916 20.712 26.968 22.049 25.697 pass
+2 3 cpu paired % range, guests -3.153 -5.09 -1.733 -4.875 -2.148 cost
+3 4 wall paired % range, guests 15.958 13.244 17.453 16.798 14.888 pass
+3 4 cpu paired % range, guests -1.685 -4.022 -0.228 -1.268 -3.334 cost
+2 4 wall paired % range, guests 36.323 33.669 37.703 35.577 36.323 pass
+2 4 cpu paired % range, guests -5.645 -6.453 -4.01 -5.897 -5.554 cost
