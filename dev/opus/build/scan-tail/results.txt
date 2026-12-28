@@ -1,0 +1,21 @@
+callbacks three A 4 0 4 3 attempts 1 last reused sides [] tail ms 217.584
+callbacks three B 4 3 4 3 attempts 1 last reused sides [] tail ms 0.0
+callbacks seven A 4 0 8 7 attempts 1 last reused sides [] tail ms 397.111
+callbacks seven B 4 7 8 7 attempts 1 last reused sides [] tail ms 0.0
+callbacks serial A 1 0 4 3 attempts 1 last reused sides [] tail ms 611.735
+callbacks serial B 1 0 4 3 attempts 1 last reused sides [] tail ms 614.479
+callbacks retry A 4 0 6 6 attempts 2 last reused sides [1, 3] tail ms 282.632
+callbacks retry B 4 5 6 6 attempts 2 last reused sides [1, 3] tail ms 155.613
+callbacks discovery A 4 0 7 6 attempts 1 last reused sides [] tail ms 287.101
+callbacks discovery B 4 4 7 6 attempts 1 last reused sides [] tail ms 271.512
+callbacks ready A 3 0 4 3 attempts 1 last reused sides [] tail ms 614.965
+callbacks ready B 3 0 4 3 attempts 1 last reused sides [] tail ms 593.409
+callbacks discard A 4 0 8 3 attempts 1 last reused sides [] tail ms 281.925
+callbacks discard B 4 3 8 3 attempts 1 last reused sides [] tail ms 267.635
+Medians in ms. Wall, elapsed tail, active, gaps, callback tail, join residual, zeros out of eight
+three A 3658.350 214.353 213.547 0.812 213.620 0.124 0
+three B 3448.092 0.000 0.000 0.000 0.000 0.159 8
+seven A 3874.953 395.745 394.827 0.900 394.932 0.131 0
+seven B 3488.035 0.000 0.000 0.000 0.000 0.157 8
+balanced A 2981.956 265.901 265.823 0.079 265.892 0.127 0
+balanced B 2970.494 263.203 263.203 0.000 263.195 0.129 0
