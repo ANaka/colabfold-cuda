@@ -1,0 +1,5 @@
+run03a matrix [1074, 1231, 156, 137, {'1': 118, '2': 19}] instructions and markers [1939640, 280, 283] owners [767, 561, 407]
+run03b matrix [1074, 1231, 156, 137, {'1': 118, '2': 19}] instructions and markers [1939640, 280, 283] owners [767, 561, 407]
+Metric, A/B s, paired saving %, range, worst absolute A/A, a/ABBA a/BAAB b/ABBA b/BAAB, wins
+wall 5.2689 5.0827 3.7579 3.1979 5.6058 1.8933 4.5274 3.9850 3.7922 3.7579 8 pass
+cpu 16.8711 16.7012 1.1913 0.0046 2.2160 1.4221 1.5244 1.1913 0.8908 1.1202 8 unclear
