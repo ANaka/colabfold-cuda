@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import as_completed, ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -60,7 +61,7 @@ def validate_family(seed):
     return keep, (side, mixed)
 
 
-def assign(stub, out, n, keep, families=None):
+def template_rows(stub, n, keep, families):
     """Fable's extern-template partition. Keep CUDA's by-value const attribute."""
     ready, recovered = pins["entries"](stub)
     if recovered:
@@ -71,6 +72,21 @@ def assign(stub, out, n, keep, families=None):
         ["c++filt", "--no-strip-underscore"], input="\n".join(names) + "\n", check=True, capture_output=True, text=True
     ).stdout.splitlines()
     ensure(len(plain) == len(names), "Demangler count differs")
+
+    # Template specializations often share both the demangled parameters and
+    # the original cast. Reuse the rendered string only within this assignment.
+    @lru_cache(maxsize=256)
+    def parameters(types, sig):
+        args, original = split_args(types), split_args(sig)
+        if len(args) != len(original):
+            return None
+        ps = [
+            ("const __grid_constant__ " if s.startswith("const ") and "*" not in s and "&" not in s else "")
+            + p
+            for p, s in zip(args, original)
+        ]
+        return ", ".join(ps)
+
     rows = []
     seen = set()
     for (sig, _, name), desc in zip(matches, plain):
@@ -80,15 +96,10 @@ def assign(stub, out, n, keep, families=None):
         m = re.fullmatch(r"void ([^(]*<.*>)\((.*)\)", desc)
         if not m:
             continue
-        args, original = split_args(m[2]), split_args(sig)
-        if len(args) != len(original):
+        ps = parameters(m[2], sig)
+        if ps is None:
             continue
-        ps = [
-            ("const __grid_constant__ " if s.startswith("const ") and "*" not in s and "&" not in s else "")
-            + p
-            for p, s in zip(args, original)
-        ]
-        decl = "extern template __global__ void " + m[1] + "(" + ", ".join(ps) + ");\n"
+        decl = "extern template __global__ void " + m[1] + "(" + ps + ");\n"
         pin = name in keep
         if families is not None:
             # New specializations go to main unless their entire family previously lived on the side.
@@ -97,16 +108,32 @@ def assign(stub, out, n, keep, families=None):
             pin |= name not in mixed and m[1].partition("<")[0] not in side
         rows.append((decl, name, 0 if pin else 1 + zlib.crc32(name.encode()) % n))
     ensure(rows, "No template declarations")
+    return len(names), rows
+
+
+def assign(stub, out, n, keep, families=None):
+    # Release the demangler output and parameter cache before building includes.
+    registrations, rows = template_rows(stub, n, keep, families)
     rows.sort(key=lambda t: t[0])
-    for idx in range(n + 1):
-        (out / f"part{idx}.inc").write_text("".join(d for d, _, owner in rows if owner != idx))
-        (out / f"part{idx}.syms").write_text("".join(v + "\n" for _, v, owner in rows if owner == idx))
+    # Group indices once in declaration order. Each include omits its own
+    # definitions, while its symbol file lists just those definitions.
+    owned = [[] for _ in range(n + 1)]
+    declarations = []
+    for idx, (decl, _, owner) in enumerate(rows):
+        owned[owner].append(idx)
+        declarations.append(decl)
+    for part, indices in enumerate(owned):
+        lines = declarations.copy()
+        for idx in indices:
+            lines[idx] = ""
+        (out / f"part{part}.inc").write_text("".join(lines))
+        (out / f"part{part}.syms").write_text("".join(rows[idx][1] + "\n" for idx in indices))
     print(
-        len(names),
+        registrations,
         "registrations,",
         len(rows),
         "template declarations,",
-        sum(not owner for _, _, owner in rows),
+        len(owned[0]),
         "assigned to main",
         flush=True,
     )
