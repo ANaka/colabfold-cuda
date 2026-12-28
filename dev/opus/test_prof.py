@@ -533,8 +533,15 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("kernel range [0.0, 10) ns", out)
 
     def test_timestamp_errors(self):
+        # M is outside the sequence display, but an infinite prefix would
+        # silently reduce the added time for A, B and T to zero.
+        hidden = [(0, float("inf"), "M"), (1, 2, "A"), (2, 3, "B"), (3, 4, "T")]
         for view, rows in [
             ([], [(0, None, "A")]),
+            ([], [(float("-inf"), 1, "A")]),
+            (["--joint", "M", "A"], hidden),
+            (["--seq", "T", "1"], hidden),
+            (["--last-from", "M", "--seq", "T", "1"], hidden),
             (["--window-ns", "0", "10"], [(2, 1, "B"), (3, "unknown", "A")]),
         ]:
             with self.assertRaises(subprocess.CalledProcessError) as err:

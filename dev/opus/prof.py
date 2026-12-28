@@ -47,6 +47,7 @@ import collections
 import itertools
 import sqlite3
 import sys
+from math import isfinite
 from pathlib import Path
 
 
@@ -209,7 +210,9 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                     bad_source = i
                     break
         missing = missing or row[2] is None
-        if bad_time or start is None or stop is None:
+        if (bad_time or start is None or stop is None
+                or type(start) is float and not isfinite(start)
+                or type(stop) is float and not isfinite(stop)):
             bad_time = True
             continue  # Finish checking sources and names before reporting bad times.
         if sequence is not None:
