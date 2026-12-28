@@ -93,12 +93,16 @@ def entries(p):
     return ready, order[len(ready) :]
 
 
-def registered(p):
+def _registration_names(p):
     ready, recovered = entries(p)
-    return {name for _, _, name in ready + recovered}
+    return {name for _, _, name in ready + recovered}, {name for _, _, name in recovered}
 
 
-def inventory(root):
+def registered(p):
+    return _registration_names(p)[0]
+
+
+def _inventory_with_tail(root):
     folder = root / ".sp"
     parts = sorted(folder.glob("part*.syms"))
     count = len(parts) - 1
@@ -109,15 +113,20 @@ def inventory(root):
     owned = [names(folder / f"part{k}.syms") for k in range(count + 1)]
     templates = set.union(*owned)
     ensure(len(templates) == sum(map(len, owned)), "Template assigned to multiple parts")
-    allregs = registered(folder / "stub.c")
+    allregs, tail = _registration_names(folder / "stub.c")
     ensure(templates <= allregs, "Part symbols disagree with front-end registrations")
     pins = names(root / ".sp-pin")
     ensure(pins & templates == owned[0], "Main object does not contain exactly the active pins")
-    return folder, owned, templates, allregs, pins
+    return (folder, owned, templates, allregs, pins), tail
+
+
+def inventory(root):
+    return _inventory_with_tail(root)[0]
 
 
 def preflight(root, stub, include):
-    folder, owners, templates, known, pins = inventory(root)
+    # Keep the recovered tail from the same parse as the previous assignments.
+    (folder, owners, templates, known, pins), tail = _inventory_with_tail(root)
     ensure(not text(folder / "newpin").strip(), "The reference split has unresolved pins")
     ensure(
         (root / "cf-af3-sp").is_file() and (root / "cf-af3-sp").stat().st_size > 0,
@@ -125,8 +134,7 @@ def preflight(root, stub, include):
     )
     current = registered(stub)
     safe_previously = templates - owners[0]
-    _, tail = entries(folder / "stub.c")
-    unassigned = {k for _, _, k in tail} - templates
+    unassigned = tail - templates
     extra = (current - (known - unassigned)) - pins
     print(
         f"{len(current)} registrations. {len(pins)} old pins. {len(safe_previously & current)} previous side entries. {len(extra)} new names to pin conservatively.",
