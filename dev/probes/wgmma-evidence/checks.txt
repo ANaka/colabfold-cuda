@@ -1,0 +1,305 @@
+Cuda compilation tools, release 13.0, V13.0.88
+source A d8b9c5581fd2d9e0537aff82f2d65479fa1a80bd4327389d8d03cf0b78f1560c
+image A 2 2 _Z11tensorWalkKILi2EEviPf 710bbd1bb0fafbb38281436f4876154279490846ad3c1f2b7ba949d933c8d2e2 16 1
+image A 2 1 _Z11tensorWalkKILi1EEviPf 710bbd1bb0fafbb38281436f4876154279490846ad3c1f2b7ba949d933c8d2e2 16 1
+image A 1 4 _Z7tensorKILi1ELi4EEviPf 9228a3f6de97a3ab22b542661c9fbd1f9a86d9a53ada9de6143e72b1adcc976c 80 5
+image A 1 2 _Z7tensorKILi1ELi2EEviPf 9228a3f6de97a3ab22b542661c9fbd1f9a86d9a53ada9de6143e72b1adcc976c 80 5
+image A 1 1 _Z7tensorKILi1ELi1EEviPf 9228a3f6de97a3ab22b542661c9fbd1f9a86d9a53ada9de6143e72b1adcc976c 80 5
+image A 0 4 _Z7tensorKILi0ELi4EEviPf b2ff603d5ff7bbd7a5aa5309385f3107ed1d766bd2504449ba533fbb3c15e151 80 5
+image A 0 2 _Z7tensorKILi0ELi2EEviPf b2ff603d5ff7bbd7a5aa5309385f3107ed1d766bd2504449ba533fbb3c15e151 80 5
+image A 0 1 _Z7tensorKILi0ELi1EEviPf b2ff603d5ff7bbd7a5aa5309385f3107ed1d766bd2504449ba533fbb3c15e151 80 5
+source B b4ccec3c5d0db319884c7d73a746f1c069e6d274c70336bbf2624461c74455ae
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 3858 by compiler to allow use of registers in GMMA in function '_Z11tensorWalkKILi1EEviPf'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 2153 by compiler to allow use of registers in GMMA in function '_Z7tensorKILi1ELi1EEviPf'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 2466 by compiler to allow use of registers in GMMA in function '_Z7tensorKILi1ELi1EEviPf'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 521 by compiler to allow use of registers in GMMA in function '_Z7tensorKILi0ELi1EEviPf'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 834 by compiler to allow use of registers in GMMA in function '_Z7tensorKILi0ELi1EEviPf'
+image B 2 2 _Z11tensorWalkKILi2EEviPf 710bbd1bb0fafbb38281436f4876154279490846ad3c1f2b7ba949d933c8d2e2 16 1
+image B 2 1 _Z11tensorWalkKILi1EEviPf 1334a2d8d5cd07c87bc8ff36d721bd5c3d69987b17070960596e0af7dc9c370f 16 2
+image B 1 4 _Z7tensorKILi1ELi4EEviPf 9228a3f6de97a3ab22b542661c9fbd1f9a86d9a53ada9de6143e72b1adcc976c 80 5
+image B 1 2 _Z7tensorKILi1ELi2EEviPf 9228a3f6de97a3ab22b542661c9fbd1f9a86d9a53ada9de6143e72b1adcc976c 80 5
+image B 1 1 _Z7tensorKILi1ELi1EEviPf 48b09e2d7c228af73a1e5bff2656700b0afe6ef2eae2f80fc14cdf97395037a4 80 6
+image B 0 4 _Z7tensorKILi0ELi4EEviPf b2ff603d5ff7bbd7a5aa5309385f3107ed1d766bd2504449ba533fbb3c15e151 80 5
+image B 0 2 _Z7tensorKILi0ELi2EEviPf b2ff603d5ff7bbd7a5aa5309385f3107ed1d766bd2504449ba533fbb3c15e151 80 5
+image B 0 1 _Z7tensorKILi0ELi1EEviPf 97949ddedbffad8be810ca983a82b68506510b2ddda067b29e3cba1ad71e4b93 80 6
+source check b3442eeba83410b9251122a54b4a4c0a6713693fdd12207bfbeb3ef7c95a1e05
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 9433 by compiler to allow use of registers in GMMA in function '_Z12changedWalkKILi1EEviPfi'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 5353 by compiler to allow use of registers in GMMA in function '_Z8changedKILi1ELi1EEviPfi'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 5666 by compiler to allow use of registers in GMMA in function '_Z8changedKILi1ELi1EEviPfi'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 999 by compiler to allow use of registers in GMMA in function '_Z8changedKILi0ELi1EEviPfi'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 1312 by compiler to allow use of registers in GMMA in function '_Z8changedKILi0ELi1EEviPfi'
+unchanged (0, 1) False
+unchanged (0, 2) True
+unchanged (0, 4) True
+unchanged (1, 1) False
+unchanged (1, 2) True
+unchanged (1, 4) True
+unchanged (2, 1) False
+unchanged (2, 2) True
+NVIDIA H100 80GB HBM3, 9.0, 700.00 W, 620.70.10, 345 MHz, 32.06
+drain,0,1,1,1,256,256
+drain,0,1,1,2,512,512
+drain,0,1,1,3,768,768
+drain,0,1,1,16,4096,4096
+drain,0,1,1,30,7680,7680
+drain,0,1,1,31,7936,7936
+drain,0,1,1,32,8192,8192
+drain,0,1,1,33,8448,8448
+drain,0,1,1,34,8704,8704
+drain,0,1,1,40,10240,10240
+drain,0,1,1,48,12288,12288
+drain,0,1,1,64,16384,16384
+drain,0,1,1,128,32768,32768
+drain,0,1,1,512,131072,131072
+drain,0,1,1,2048,524288,524288
+drain,0,1,1,20000,5120000,5120000
+drain,0,1,2,1,64,64
+drain,0,1,2,2,128,128
+drain,0,1,2,3,192,192
+drain,0,1,2,16,1024,1024
+drain,0,1,2,30,1920,1920
+drain,0,1,2,31,1984,1984
+drain,0,1,2,32,2048,2048
+drain,0,1,2,33,2112,2112
+drain,0,1,2,34,2176,2176
+drain,0,1,2,40,2560,2560
+drain,0,1,2,48,3072,3072
+drain,0,1,2,64,4096,4096
+drain,0,1,2,128,8192,8192
+drain,0,1,2,512,32768,32768
+drain,0,1,2,2048,131072,131072
+drain,0,1,2,20000,1280000,1280000
+checked,0,1,2654208
+drain,0,2,1,1,256,256
+drain,0,2,1,2,512,512
+drain,0,2,1,3,768,768
+drain,0,2,1,16,4096,4096
+drain,0,2,1,30,7680,7680
+drain,0,2,1,31,7936,7936
+drain,0,2,1,32,8192,8192
+drain,0,2,1,33,8448,8448
+drain,0,2,1,34,8704,8704
+drain,0,2,1,40,10240,10240
+drain,0,2,1,48,12288,12288
+drain,0,2,1,64,16384,16384
+drain,0,2,1,128,32768,32768
+drain,0,2,1,512,131072,131072
+drain,0,2,1,2048,524288,524288
+drain,0,2,1,20000,5120000,5120000
+drain,0,2,2,1,64,64
+drain,0,2,2,2,128,128
+drain,0,2,2,3,192,192
+drain,0,2,2,16,1024,1024
+drain,0,2,2,30,1920,1920
+drain,0,2,2,31,1984,1984
+drain,0,2,2,32,2048,2048
+drain,0,2,2,33,2112,2112
+drain,0,2,2,34,2176,2176
+drain,0,2,2,40,2560,2560
+drain,0,2,2,48,3072,3072
+drain,0,2,2,64,4096,4096
+drain,0,2,2,128,8192,8192
+drain,0,2,2,512,32768,32768
+drain,0,2,2,2048,131072,131072
+drain,0,2,2,20000,1280000,1280000
+checked,0,2,5308416
+drain,0,4,1,1,256,256
+drain,0,4,1,2,512,512
+drain,0,4,1,3,768,768
+drain,0,4,1,16,4096,4096
+drain,0,4,1,30,7680,7680
+drain,0,4,1,31,7936,7936
+drain,0,4,1,32,8192,8192
+drain,0,4,1,33,8448,8448
+drain,0,4,1,34,8704,8704
+drain,0,4,1,40,10240,10240
+drain,0,4,1,48,12288,12288
+drain,0,4,1,64,16384,16384
+drain,0,4,1,128,32768,32768
+drain,0,4,1,512,131072,131072
+drain,0,4,1,2048,524288,524288
+drain,0,4,1,20000,5120000,5120000
+drain,0,4,2,1,64,64
+drain,0,4,2,2,128,128
+drain,0,4,2,3,192,192
+drain,0,4,2,16,1024,1024
+drain,0,4,2,30,1920,1920
+drain,0,4,2,31,1984,1984
+drain,0,4,2,32,2048,2048
+drain,0,4,2,33,2112,2112
+drain,0,4,2,34,2176,2176
+drain,0,4,2,40,2560,2560
+drain,0,4,2,48,3072,3072
+drain,0,4,2,64,4096,4096
+drain,0,4,2,128,8192,8192
+drain,0,4,2,512,32768,32768
+drain,0,4,2,2048,131072,131072
+drain,0,4,2,20000,1280000,1280000
+checked,0,4,10616832
+drain,1,1,1,1,512,512
+drain,1,1,1,2,1024,1024
+drain,1,1,1,3,1536,1536
+drain,1,1,1,16,8192,8192
+drain,1,1,1,30,15360,15360
+drain,1,1,1,31,15872,15872
+drain,1,1,1,32,16384,16384
+drain,1,1,1,33,16384,16384
+drain,1,1,1,34,16384,16384
+drain,1,1,1,40,16384,16384
+drain,1,1,1,48,16384,16384
+drain,1,1,1,64,16384,16384
+drain,1,1,1,128,16384,16384
+drain,1,1,1,512,16384,16384
+drain,1,1,1,2048,16384,16384
+drain,1,1,1,20000,16384,16384
+drain,1,1,2,1,128,128
+drain,1,1,2,2,256,256
+drain,1,1,2,3,384,384
+drain,1,1,2,16,2048,2048
+drain,1,1,2,30,3840,3840
+drain,1,1,2,31,3968,3968
+drain,1,1,2,32,4096,4096
+drain,1,1,2,33,4224,4224
+drain,1,1,2,34,4352,4352
+drain,1,1,2,40,5120,5120
+drain,1,1,2,48,6144,6144
+drain,1,1,2,64,8192,8192
+drain,1,1,2,128,16384,16384
+drain,1,1,2,512,16384,16384
+drain,1,1,2,2048,16384,16384
+drain,1,1,2,20000,16384,16384
+checked,1,1,2654208
+drain,1,2,1,1,512,512
+drain,1,2,1,2,1024,1024
+drain,1,2,1,3,1536,1536
+drain,1,2,1,16,8192,8192
+drain,1,2,1,30,15360,15360
+drain,1,2,1,31,15872,15872
+drain,1,2,1,32,16384,16384
+drain,1,2,1,33,16384,16384
+drain,1,2,1,34,16384,16384
+drain,1,2,1,40,16384,16384
+drain,1,2,1,48,16384,16384
+drain,1,2,1,64,16384,16384
+drain,1,2,1,128,16384,16384
+drain,1,2,1,512,16384,16384
+drain,1,2,1,2048,16384,16384
+drain,1,2,1,20000,16384,16384
+drain,1,2,2,1,128,128
+drain,1,2,2,2,256,256
+drain,1,2,2,3,384,384
+drain,1,2,2,16,2048,2048
+drain,1,2,2,30,3840,3840
+drain,1,2,2,31,3968,3968
+drain,1,2,2,32,4096,4096
+drain,1,2,2,33,4224,4224
+drain,1,2,2,34,4352,4352
+drain,1,2,2,40,5120,5120
+drain,1,2,2,48,6144,6144
+drain,1,2,2,64,8192,8192
+drain,1,2,2,128,16384,16384
+drain,1,2,2,512,16384,16384
+drain,1,2,2,2048,16384,16384
+drain,1,2,2,20000,16384,16384
+checked,1,2,5308416
+drain,1,4,1,1,512,512
+drain,1,4,1,2,1024,1024
+drain,1,4,1,3,1536,1536
+drain,1,4,1,16,8192,8192
+drain,1,4,1,30,15360,15360
+drain,1,4,1,31,15872,15872
+drain,1,4,1,32,16384,16384
+drain,1,4,1,33,16384,16384
+drain,1,4,1,34,16384,16384
+drain,1,4,1,40,16384,16384
+drain,1,4,1,48,16384,16384
+drain,1,4,1,64,16384,16384
+drain,1,4,1,128,16384,16384
+drain,1,4,1,512,16384,16384
+drain,1,4,1,2048,16384,16384
+drain,1,4,1,20000,16384,16384
+drain,1,4,2,1,128,128
+drain,1,4,2,2,256,256
+drain,1,4,2,3,384,384
+drain,1,4,2,16,2048,2048
+drain,1,4,2,30,3840,3840
+drain,1,4,2,31,3968,3968
+drain,1,4,2,32,4096,4096
+drain,1,4,2,33,4224,4224
+drain,1,4,2,34,4352,4352
+drain,1,4,2,40,5120,5120
+drain,1,4,2,48,6144,6144
+drain,1,4,2,64,8192,8192
+drain,1,4,2,128,16384,16384
+drain,1,4,2,512,16384,16384
+drain,1,4,2,2048,16384,16384
+drain,1,4,2,20000,16384,16384
+checked,1,4,10616832
+drain,2,1,1,1,512,512
+drain,2,1,1,2,1024,1024
+drain,2,1,1,3,1536,1536
+drain,2,1,1,16,8192,8192
+drain,2,1,1,30,15360,15360
+drain,2,1,1,31,15872,15872
+drain,2,1,1,32,16384,16384
+drain,2,1,1,33,16384,16384
+drain,2,1,1,34,16384,16384
+drain,2,1,1,40,16384,16384
+drain,2,1,1,48,16384,16384
+drain,2,1,1,64,16384,16384
+drain,2,1,1,128,16384,16384
+drain,2,1,1,512,16384,16384
+drain,2,1,1,2048,16384,16384
+drain,2,1,1,20000,16384,16384
+drain,2,1,2,1,96,96
+drain,2,1,2,2,192,192
+drain,2,1,2,3,288,288
+drain,2,1,2,16,1536,1536
+drain,2,1,2,30,2880,2880
+drain,2,1,2,31,2976,2976
+drain,2,1,2,32,3072,3072
+drain,2,1,2,33,3168,3168
+drain,2,1,2,34,3264,3264
+drain,2,1,2,40,3840,3840
+drain,2,1,2,48,4608,4608
+drain,2,1,2,64,6144,6144
+drain,2,1,2,128,12288,12288
+drain,2,1,2,512,16384,16384
+drain,2,1,2,2048,16384,16384
+drain,2,1,2,20000,16384,16384
+checked,2,1,2654208
+drain,2,2,1,1,512,512
+drain,2,2,1,2,1024,1024
+drain,2,2,1,3,1536,1536
+drain,2,2,1,16,8192,8192
+drain,2,2,1,30,15360,15360
+drain,2,2,1,31,15872,15872
+drain,2,2,1,32,16384,16384
+drain,2,2,1,33,16384,16384
+drain,2,2,1,34,16384,16384
+drain,2,2,1,40,16384,16384
+drain,2,2,1,48,16384,16384
+drain,2,2,1,64,16384,16384
+drain,2,2,1,128,16384,16384
+drain,2,2,1,512,16384,16384
+drain,2,2,1,2048,16384,16384
+drain,2,2,1,20000,16384,16384
+drain,2,2,2,1,96,-96
+drain,2,2,2,2,192,-192
+drain,2,2,2,3,288,-288
+drain,2,2,2,16,1536,-1536
+drain,2,2,2,30,2880,-2880
+drain,2,2,2,31,2976,-2976
+drain,2,2,2,32,3072,-3072
+drain,2,2,2,33,3168,-3168
+drain,2,2,2,34,3264,-3264
+drain,2,2,2,40,3840,-3840
+drain,2,2,2,48,4608,-4608
+drain,2,2,2,64,6144,-6144
+drain,2,2,2,128,12288,-12288
+drain,2,2,2,512,16384,-16384
+drain,2,2,2,2048,16384,-16384
+drain,2,2,2,20000,16384,-16384
+checked,2,2,5308416
+NVIDIA H100 80GB HBM3, 9.0, 700.00 W, 620.70.10, 1965 MHz, 37.41
+verified h100
