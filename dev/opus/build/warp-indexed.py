@@ -144,8 +144,10 @@ def parse(lines, expected):
             require(current and word and int(word[1], 16) == offset and offset < size
                     and SECOND.fullmatch(next(lines, b"").strip()), "incomplete instruction")
             offset += 16
-            if b"c[0x3]" in row or b"c[0x4]" in row:
-                refs.add(current)
+            # Validate all words, but stop searching a section after its first hit.
+            if current not in refs and row.find(b"[") >= 0:
+                if row.find(b"c[0x3]") >= 0 or row.find(b"c[0x4]") >= 0:
+                    refs.add(current)
         else:
             require((not row or row.startswith((b".", b"//")) or row.endswith(b":"))
                     and b"/*" not in row and b"c[0x3]" not in row and b"c[0x4]" not in row
