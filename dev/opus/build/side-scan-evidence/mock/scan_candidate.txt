@@ -1,0 +1,31 @@
+def scan(folder, i, probe=False):
+    raw = folder / (f"p{i}.cubin" if probe else f"p{i}.raw.o")
+    refs = set()
+    seen = set()
+    count = 0
+    current = None
+    with (
+        (folder / f"p{i}.sasserr").open("wb") as log,
+        sp.Popen(["cuobjdump", "-sass", str(raw)], stdout=sp.PIPE, stderr=log) as proc,
+    ):
+        for line in proc.stdout:
+            # Cheap single-byte misses avoid full substring searches on most SASS lines.
+            if line.find(b":") >= 0 and line.find(b"Function :") >= 0:
+                current = line.split()[2].rstrip(b":").decode()
+                seen.add(current)
+                count += 1
+            # sm_90a can read __constant__ data directly from bank 3.
+            # Pin these readers too so host updates reach the same module.
+            if line.find(b"[") >= 0 and (line.find(b"c[0x4]") >= 0 or line.find(b"c[0x3]") >= 0):
+                ensure(current, "Unattributed device-global reference")
+                refs.add(current)
+        ensure(proc.wait() == 0 and count > 0, f"Failed disassembly scan of part {i}")
+    # Other entries in the image can hide a missing template in the count.
+    owners = pins["names"](folder / f"part{i}.syms")
+    missing = owners - seen
+    if missing:
+        image = "discovery image" if probe else "object disassembly"
+        raise ValueError(f"Incomplete {image} for part {i}. Missing assigned name {min(missing)}")
+    report = [f"#functions {count}", pins["owner_tag"](owners), *sorted(refs)]
+    (folder / f"p{i}.gl").write_text("\n".join(report) + "\n")
+    return refs & owners
