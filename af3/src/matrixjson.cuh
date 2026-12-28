@@ -19,6 +19,9 @@
 #include <unistd.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 // The confidence files use fixed two-place decimals. Store the separator
 // with each field so every common value needs one seven-byte copy.
@@ -34,10 +37,83 @@ struct Fields {
   }
 };
 
+inline bool fastRenderOn() {
+  static const bool on = !(getenv("AF3_MJ_FAST") && !atoi(getenv("AF3_MJ_FAST")));
+  return on;
+}
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("O3"), target("avx512f")))
+inline void appendRowsAvx512(std::string& json, const float* values, int n, int i0, int i1) {
+  static const Fields fields;
+  const size_t base = json.size();
+  json.resize(base + (size_t)(i1 - i0) * ((size_t)n * 7 + 8));
+  char* out = json.data() + base;
+  char* end = json.data() + json.size();
+  const __m512d v100 = _mm512_set1_pd(100.0);
+  const __m256 vMax = _mm256_set1_ps(99.99f);
+  const __m256i vSign = _mm256_set1_epi32(0x80000000);
+  auto ensureCap = [&](size_t need) {
+    if (__builtin_expect((size_t)(end - out) < need, 0)) {
+      const size_t pos = (size_t)(out - json.data());
+      json.resize(json.size() + std::max<size_t>(need + 4096, 4096));
+      out = json.data() + pos;
+      end = json.data() + json.size();
+    }
+  };
+  auto putScalar = [&](float v) {
+    if (v >= 0 && v < 99.99f && !std::signbit(v)) {
+      double x = (double)v * 100;
+      unsigned q = (unsigned)(x + 0.5);
+      q -= (q - x == 0.5) & (q & 1);
+      unsigned skip = q < 1000;
+      std::memcpy(out, fields.text[q] + skip, 7);
+      out += 7 - skip;
+    } else {
+      ensureCap(72 + (size_t)n * 7);
+      out = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2).ptr;
+      *out++ = ','; *out++ = ' ';
+    }
+  };
+  for (int i = i0; i < i1; ++i) {
+    ensureCap((size_t)n * 7 + 16);
+    if (i) { std::memcpy(out, ",\n  [", 5); out += 5; } else { *out++ = '['; }
+    const float* row = values + (size_t)i * n;
+    int k = 0;
+    for (; k + 8 <= n; k += 8) {
+      __m256 vf = _mm256_loadu_ps(row + k);
+      __m256i vi = _mm256_castps_si256(vf);
+      int anyNeg = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_and_si256(vi, vSign)));
+      int allIn = _mm256_movemask_ps(_mm256_cmp_ps(vf, vMax, _CMP_LT_OQ));
+      if (__builtin_expect(anyNeg == 0 && allIn == 0xff, 1)) {
+        __m512d vd = _mm512_mul_pd(_mm512_cvtps_pd(vf), v100);
+        __m256i vq = _mm512_cvt_roundpd_epi32(vd, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        alignas(32) uint32_t q[8];
+        _mm256_store_si256((__m256i*)q, vq);
+        for (int j = 0; j < 8; ++j) {
+          unsigned u = q[j];
+          unsigned skip = u < 1000;
+          std::memcpy(out, fields.text[u] + skip, 7);
+          out += 7 - skip;
+        }
+      } else {
+        for (int j = 0; j < 8; ++j) putScalar(row[k + j]);
+      }
+    }
+    for (; k < n; ++k) putScalar(row[k]);
+    if (n > 0) out -= 2;
+    *out++ = ']';
+  }
+  json.resize((size_t)(out - json.data()));
+}
+#endif
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3")))
 #endif
 inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+  static const bool useAvx512 = fastRenderOn() && __builtin_cpu_supports("avx512f");
+  if (useAvx512 && n >= 1100) { appendRowsAvx512(json, values, n, i0, i1); return; }
+#endif
   static const Fields fields;
   char buf[8192];
   for (int i = i0; i < i1; ++i) {
@@ -74,9 +150,10 @@ inline void append(std::string& json, const std::vector<float>& values, int n) {
 // renders it, so the pieces together are the same bytes
 // (how many threads a host loop over `work` items is cut across: one a `grain`, at most 8 and half the machine's.
 // AF3_HOST_PAR=0: one)
-inline int hostThreads(size_t work, size_t grain) {
+inline int hostThreads(size_t work, size_t grain, int maxCap = 8) {
   static const bool on = !(getenv("AF3_HOST_PAR") && !atoi(getenv("AF3_HOST_PAR")));
-  static const size_t cap = (size_t)std::max(1, std::min(8, (int)std::thread::hardware_concurrency() / 2));
+  static const int halfHw = std::max(1, (int)std::thread::hardware_concurrency() / 2);
+  const size_t cap = (size_t)std::max(1, std::min(maxCap, halfHw));
   return on ? (int)std::max<size_t>(1, std::min(cap, work / grain)) : 1;
 }
 // (fable #705) The host tail's workers. A thread's start is ~100 us in this process, and the last sample's host work - on
@@ -220,11 +297,23 @@ inline void forRanges(int n, int parts, Fn&& fn) {
     if (job->err) std::rethrow_exception(job->err);
     return;
   }
-  std::vector<std::thread> th;
-  th.reserve(parts - 1);
-  for (int k = 1; k < parts; ++k) th.emplace_back([&fn, n, parts, k] { fn(k, (int)((long long)n * k / parts), (int)((long long)n * (k + 1) / parts)); });
-  fn(0, 0, (int)((long long)n / parts));
-  for (auto& t : th) t.join();
+  std::mutex m;
+  std::exception_ptr err;
+  auto run = [&](int k) {
+    try { fn(k, (int)((long long)n * k / parts), (int)((long long)n * (k + 1) / parts)); }
+    catch (...) { std::lock_guard<std::mutex> g(m); if (!err) err = std::current_exception(); }
+  };
+  {
+    // Join before reading err, also if starting a later thread fails.
+    struct Joined {
+      std::vector<std::thread> th;
+      ~Joined() { for (auto& t : th) if (t.joinable()) t.join(); }
+    } workers;
+    workers.th.reserve(parts - 1);
+    for (int k = 1; k < parts; ++k) workers.th.emplace_back(run, k);
+    run(0);
+  }
+  if (err) std::rethrow_exception(err);
 }
 inline std::vector<std::string> renderParts(const float* values, int n, int parts) {
   parts = std::max(1, std::min(parts, std::max(n, 1)));

@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "matrixjson.cuh"     // (the host pool: forRanges)
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -498,6 +499,7 @@ AF3_HOST_O3 inline std::vector<int> dsspAccessibilityFast(const std::vector<Scor
   const float cellW = 2 * (1.87f + kWater);
   std::vector<float> surface(n, 0.f);
   const int nt = std::max(1, std::min(maxThreads, n / 256 + 1));
+  static const bool scanPool = !(getenv("AF3_SCAN_POOL") && !atoi(getenv("AF3_SCAN_POOL")));
   struct Joined {                              // (the threads are joined on every way out, a throw between two starts too)
     std::vector<std::thread> th;
     ~Joined() { for (auto& t : th) if (t.joinable()) t.join(); }
@@ -516,11 +518,19 @@ AF3_HOST_O3 inline std::vector<int> dsspAccessibilityFast(const std::vector<Scor
       if (nt <= 1 || n < 512) {
         dsspRangeGrid(&grid, width, 0, n, surface.data());
       } else {
-        Joined j;
-        j.th.reserve(nt - 1);
-        for (int t = 1; t < nt; ++t)
-          j.th.emplace_back(dsspRangeGrid, &grid, width, (int)((long)n * t / nt), (int)((long)n * (t + 1) / nt), surface.data());
-        dsspRangeGrid(&grid, width, 0, n / nt, surface.data());
+        // (fable: the ranges go to the host pool's sleeping workers instead of nt - 1 new threads a sample - ten thread
+        // starts a five-sample fold from 15 cores up, beside the files' threads. The same ranges and the same calls
+        // (range k = [n k / nt, n (k + 1) / nt), range 0 on this thread), each atom's surface written once: the same
+        // bytes. AF3_SCAN_POOL=0: the threads as they were; AF3_HOST_POOL=0 gives forRanges' own threads)
+        if (scanPool) {
+          matrixjson::forRanges(n, nt, [&](int, int lo, int hi) { dsspRangeGrid(&grid, width, lo, hi, surface.data()); });
+        } else {
+          Joined j;
+          j.th.reserve(nt - 1);
+          for (int t = 1; t < nt; ++t)
+            j.th.emplace_back(dsspRangeGrid, &grid, width, (int)((long)n * t / nt), (int)((long)n * (t + 1) / nt), surface.data());
+          dsspRangeGrid(&grid, width, 0, n / nt, surface.data());
+        }
       }
       return sums();
     }
@@ -543,12 +553,18 @@ AF3_HOST_O3 inline std::vector<int> dsspAccessibilityFast(const std::vector<Scor
   if (nt <= 1 || n < 512) {
     dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, 0, n, surface.data());
   } else {
-    Joined j;
-    j.th.reserve(nt - 1);
-    for (int t = 1; t < nt; ++t)
-      j.th.emplace_back(dsspRange, pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW,
-                        n * t / nt, n * (t + 1) / nt, surface.data());
-    dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, 0, n / nt, surface.data());
+    if (scanPool) {     // (as above; these ranges were cut in int: n * k stays far below 2^31 for any chain)
+      matrixjson::forRanges(n, nt, [&](int, int lo, int hi) {
+        dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, lo, hi, surface.data());
+      });
+    } else {
+      Joined j;
+      j.th.reserve(nt - 1);
+      for (int t = 1; t < nt; ++t)
+        j.th.emplace_back(dsspRange, pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW,
+                          n * t / nt, n * (t + 1) / nt, surface.data());
+      dsspRange(pts.data(), cellKey.data(), head.data(), next.data(), hMask, cellW, 0, n / nt, surface.data());
+    }
   }
   return sums();
 }

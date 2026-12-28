@@ -209,13 +209,19 @@ inline void processSettings(int& argc, char** argv) {
 // -1 = unmanaged (legacy ports such as AF2/EF2 until ported; preserves their existing behavior, denies new opt-ins)
 //  0 = managed plain (native CUDA math at the selected precision; no software function replacements or env overrides)
 //  1 = managed --approx / --approx=1 (explicit opt-in for software function approximations such as fast attention exp2)
-//  2 = managed --approx=2 (experimental opt-in approximations; inherits level 1, orthogonal to --no-fp8)
+//  2 = managed --approx=2 (experimental opt-in approximations; inherits level 1, orthogonal to --no-fp8; full MSA + unmerged trunk)
+//  3 = managed --approx=3 (research-only workload reductions such as late MSA row reduction and trunk key merging; inherits level 2)
 namespace lfmath {
 inline LF_TLS int APPROX_MODE = -1;
+inline LF_TLS bool TOMA_OPT = false;   // (--toma: explicit opt-in for token/atom/confidence merging; requires --approx >= 2)
 inline bool approxManaged() { return APPROX_MODE >= 0; }
 inline int approxLevel() { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
 inline bool allowApprox() { return APPROX_MODE > 0; }
 inline bool allowApprox2() { return APPROX_MODE >= 2; }
+inline bool allowReducedWork() { return APPROX_MODE >= 3; }
+inline void setToma(bool on) { TOMA_OPT = on; }
+inline bool tomaRequested() { return TOMA_OPT; }
+inline bool allowToma() { return APPROX_MODE >= 2 && TOMA_OPT; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
@@ -224,7 +230,7 @@ inline LF_TLS bool TRUNK_COARSE = false;   // (#1131: the denoising step now lau
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
-inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 2 ? 2 : lv); }
+inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 3 ? 3 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
 namespace fl90 {
@@ -554,15 +560,34 @@ inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attent
   }
   return need <= cap[slot] ? buf[slot] : nullptr;
 }
-// (#1223b: early-pass TRUNK_COARSE TriangleAttention key-axis merging; AF3_TRIA_KG: 0=off, 1=1:1 identity self-test, 2=2:1, 4=4:1 [default under --approx=2])
+// (#1223b: early-pass TRUNK_COARSE TriangleAttention key-axis merging; restricted to --approx=3 research via allowReducedWork();
+//  AF3_TRIA_KG: 0=off, 1=1:1 identity self-test, 2=2:1, 4=4:1, 8=8:1 [default under --approx=3; strictly 0 at levels 0..2])
 // Prior credit: PLUMB issue #2 (2:1 neighboring-k pooling proposal/offline test), AZ-AGY #841 (pooled-Z k weighting), @hat8 #866 a77065a4 (segLen>=2 keepEnds).
 inline bool triKeyExplicitEnv() {
   static const bool v = getenv("AF3_TRIA_KG") != nullptr;
   return v;
 }
-inline int triKeyGroupEnv() {
-  static const int v = getenv("AF3_TRIA_KG") ? std::clamp(atoi(getenv("AF3_TRIA_KG")), 0, 4) : 4;
+inline int triKeyGroupEnvRaw() {
+  static const int v = [] {
+    const char* s = getenv("AF3_TRIA_KG");
+    if (!s || !*s) return -1;
+    const int a = atoi(s);
+    if (a <= 0) return 0;
+    if (a == 1) return 1;
+    if (a == 2) return 2;
+    if (a >= 8) return 8;
+    return 4;
+  }();
   return v;
+}
+inline int triKeyGroupEnv() {
+  return (lfmath::allowReducedWork() && lfmath::allowToma()) ? triKeyGroupEnvRaw() : 0;
+}
+inline int triKeyGroupFor(int n) {
+  if (!lfmath::allowReducedWork() || !lfmath::allowToma()) return 0;
+  const int e = triKeyGroupEnvRaw();
+  if (e >= 0) return e;
+  return (n >= 768) ? 8 : 4;
 }
 inline uint8_t* triKeyScratch(int slot, size_t need) {   // (slot 0: pooled K/V, slot 1: pooled bias)
   static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };
@@ -581,15 +606,42 @@ inline uint8_t* triKeyScratch(int slot, size_t need) {   // (slot 0: pooled K/V,
   }
   return need <= cap[slot] ? buf[slot] : nullptr;
 }
+inline bool triKeyFuseEnv() {
+  static const bool v = !(getenv("AF3_TRIA_FUSE") && !atoi(getenv("AF3_TRIA_FUSE")));
+  return v;
+}
 struct TriKeyPlan {
   bool ready = false;
   int n = 0, km = 0, kg = 0;
   int* d_m0 = nullptr;
   int* d_m1 = nullptr;
   size_t cap = 0;
+  // (#1223b Stage 2: fused XOR4/XOR8 producer in toutGin90K & goutgGin90K; ChatGPT 04:50 out(x) V8T trick)
+  bool fusedReady = false;
+  int nReg = 0, nIrreg = 0, tM = 0, kmFused = 0;
+  int* d_tileSlot = nullptr;   // [T]: >=0 => regIdx (0..nReg-1); <0 => -1 - irregIdx (0..nIrreg-1)
+  int* d_fm0 = nullptr;        // [kmFused]: permuted original key ranges for bias pooling
+  int* d_fm1 = nullptr;
+  int* d_irregM0 = nullptr;    // [kmFused]: remapped key ranges inside nIrreg-tile side buffer for g >= 16*nReg
+  int* d_irregM1 = nullptr;
+  size_t tileCap = 0;
+  size_t fCap = 0;
 };
 inline LF_TLS TriKeyPlan TRI_KEY_PLAN;
+inline LF_TLS bool TRI_KEY_PASS = false;
 inline LF_TLS unsigned TRI_KEY_CALLS = 0;
+inline LF_TLS const uint8_t* TRI_KEY_FUSED_IRREG = nullptr;
+inline LF_TLS int TRI_KEY_FUSED_NIRREG = 0;
+inline std::pair<int, int> triKeyRangeEnv() {
+  static const std::pair<int, int> r = []() -> std::pair<int, int> {
+    const char* s = getenv("AF3_TRIA_RANGE");
+    if (!s || !*s) return { 0, 10 };
+    int a = 0, b = 0;
+    if (sscanf(s, "%d:%d", &a, &b) == 2 && a >= 0 && b >= a) return { a, b };
+    return { 0, 10 };
+  }();
+  return r;
+}
 }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
@@ -2987,17 +3039,19 @@ __device__ __forceinline__ uint32_t pTrim16FxC(uint8_t bits) {
 }
 // (#1174v2, ChatGPT 1-FMA exact-zero/symmetric-endpoint s8 bit-trimming for 8a2 tci8 contraction):
 // T=2^t (t=2/3/4 -> 6/5/4-bit s8), A=256-2T, B=1536-A/2, OR disjoint (dS>>(4*m))&[0..T-1] into B,
-// single fma.rn.f16x2(r, A, dc) + & ~((1<<t)-1). Active only where tci8::site is live (L >= 609); AF3_I8_TRIM=0 off.
+// single fma.rn.f16x2(r, A, dc) + & ~((1<<t)-1). Active only where tci8::site is live (L >= 609).
+// Default OFF since C338 (AF3_I8_TRIM=2 AF3_TRUNK_COARSE_I8=4 restores prior schedule): AZ-AGY Stage 5B + Claude natural screen
+// showed T=4/T=2 trimming drove ~74-78% pass-4 / ~36-43% pass-9 TriMult residual error and +0.0728 DockQ recovery on 4 affected interfaces.
 inline int i8TrimMode() {
   if (!lfmath::allowApprox2()) return 0;
   static const int m = [] {
     const char* e = getenv("AF3_I8_TRIM");
-    int v = e ? atoi(e) : 2;   // (2 since 12-27: T = 3 lost .002 lDDT on natural 1,400-token inputs, T = 2 half of that at +.1..2 pct of the trunk)
+    int v = (e && *e) ? atoi(e) : 0;
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   static const int mc = [] {
     const char* e = getenv("AF3_TRUNK_COARSE_I8");
-    int v = (e && *e) ? atoi(e) : 4;
+    int v = (e && *e) ? atoi(e) : 0;
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   return lfmath::TRUNK_COARSE ? mc : m;
@@ -3356,12 +3410,24 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
-// fable #1222 (opt-in AF3_CONF_TOMA=g): the confidence head's pair blocks on merged tokens. A second pair length inside one
-// process: the zero-once padding caches (tin90 / tout90) forget whenever the length changes. Off (default): nothing runs.
+// fable #1222: the confidence head's pair blocks on merged tokens, active within --approx=2 --toma (2 below 577, 3 from 577;
+// AF3_CONF_TOMA=g overrides at all lengths, 0 off). A second pair length inside one process forgets zero-once padding caches.
 inline LF_TLS std::vector<std::function<void()>> GEOM_HOOKS;
 inline LF_TLS int GEOM_N = 0;
 inline void geomEnter(int n) { if (GEOM_N != n) { for (auto& f : GEOM_HOOKS) f(); GEOM_N = n; } }
-inline int confTomaGroup() { static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2; return v; }
+inline int confTomaGroup() {
+  if (!lfmath::allowToma()) return 0;
+  static const int v = getenv("AF3_CONF_TOMA") ? atoi(getenv("AF3_CONF_TOMA")) : 2;
+  return v;
+}
+// (fable #1222, group by length: from 577 tokens the head runs on groups of three - the head's time falls by a further third to a half there,
+// agreement with the full head is one notch looser than with groups of two, coordinates are unchanged. Below 577 groups of two: at 400 tokens
+// three buys no time. AF3_CONF_TOMA=g: that group at every length.)
+inline int confTomaGroupFor(int n) {
+  const int g = confTomaGroup();
+  if (g <= 1 || getenv("AF3_CONF_TOMA")) return g;
+  return n >= 577 ? 3 : 2;
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

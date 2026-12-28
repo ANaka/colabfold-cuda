@@ -1389,46 +1389,90 @@ def check_parameter_bank(label, old, new):
 
 
 def resource_values(line):
-    # cuobjdump may print e.g. CONSTANT[2]:12 before CONSTANT[0]:1408.
-    # Place the five fields used by the ABI / resource checks first, preserving
-    # every other field for the object-to-executable consistency check.
-    fields = re.findall(r"(\S+?):(\d+)(?=\s|$)", line)
-    values = dict(fields)
+    # The last colon separates the decimal value. Keep extra fields in dump order.
+    fields = line.split()
+    values = {}
+    for field in fields:
+        key, _, value = field.rpartition(":")
+        if key and value.isdecimal():
+            values[key] = value
     keys = ("REG", "STACK", "SHARED", "LOCAL", "CONSTANT[0]")
     require(
-        len(fields) == len(values) == len(line.split()) and all(k in values for k in keys),
+        len(values) == len(fields) and all(k in values for k in keys),
         "Incomplete or ambiguous cuobjdump resource row: " + line[:240],
     )
-    return tuple(int(values[k]) for k in keys) + tuple(int(v) for k, v in fields if k not in keys)
+    # Put the ABI and resource fields first, even if CONSTANT[2] precedes CONSTANT[0].
+    fixed = tuple(int(values.pop(k)) for k in keys)
+    return fixed + tuple(map(int, values.values()))
 
 
 def resource_table(path):
     text = capture(["cuobjdump", "-res-usage", str(path)])
     rows = re.findall(r"Function ([^:\s]+):\s+([^\n]+)", text)
     parse = resource_values
-    # Only cache within this dump if the first cache-sized sample shows reuse.
+    # Shorter objects can also repeat resource rows. Skip tiny or all-distinct samples.
     capacity = 1024
-    if len(rows) >= capacity and len({v for _, v in rows[:capacity]}) < capacity:
+    sample = min(len(rows), capacity)
+    if sample >= 32 and len({v for _, v in rows[:sample]}) < sample:
         parse = functools.lru_cache(maxsize=capacity)(parse)
     return {k: parse(v) for k, v in rows}
 
 
-def inspect_linked(exe, objects, expected, bound):
-    rows = resource_table(exe)
+def inspect_linked(exe, objects, expected, bound, jobs=1):
+    def symbol_counts():
+        symbols = capture(["cuobjdump", "-symbols", str(exe)])
+        counts = dict.fromkeys(("qb_ptr", "LF_FL_PVOVF", "TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"), 0)
+        for line in symbols.splitlines():
+            if "STT_OBJECT" in line:
+                for name in counts:
+                    counts[name] += name in line
+        return counts
+
+    # Read both reports before the object pool. Delay symbol errors until after
+    # object validation and keep only the four counts from a successful read.
+    pending_symbols = None
+    if jobs and jobs > 1:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_symbols = pool.submit(symbol_counts)
+            rows = resource_table(exe)
+    else:
+        rows = resource_table(exe)
     found = {}
-    for path in objects:
-        for k, res in resource_table(path).items():
+
+    def check(table):
+        for k, res in table.items():
             if k.startswith("_Z") and any(n in k for n in expected):
                 require(k not in found, "Duplicate active kernel " + k)
                 require(rows.get(k) == res, "Linked kernel missing or changed: " + k)
                 found[k] = res
+
+    # A completed future can hold a large table. Bound all outstanding results,
+    # not just active processes, and validate in the original object order.
+    workers = min(jobs or 1, 4)
+    if workers <= 1 or not isinstance(objects, (list, tuple)) or len(objects) < 2:
+        for path in objects:
+            check(resource_table(path))
+    else:
+        pending = []
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            for path in objects:
+                if len(pending) == workers:
+                    check(pending.pop(0).result())
+                if any(f.done() and f.exception() is not None for f in pending):
+                    break  # Surface the failure in order below. Do not refill.
+                pending.append(pool.submit(resource_table, path))
+            while pending:
+                check(pending.pop(0).result())
+        finally:
+            pending.clear()
+            pool.shutdown(wait=True, cancel_futures=True)
     require(len(found) == sum(expected.values()), "Wrong linked kernel count")
-    symbols = capture(["cuobjdump", "-symbols", str(exe)])
-    count = sum("STT_OBJECT" in x and "qb_ptr" in x for x in symbols.splitlines())
+    counts = pending_symbols.result() if pending_symbols is not None else symbol_counts()
+    count = counts.pop("qb_ptr")
     require(count == bound, f"Expected {bound} flag pointer tables, saw {count}")
-    for flag in ("LF_FL_PVOVF", "TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"):
-        hits = [x for x in symbols.splitlines() if "STT_OBJECT" in x and flag in x]
-        require(len(hits) == 1, f"{flag} must have one definition, found {len(hits)}")
+    for flag, hits in counts.items():
+        require(hits == 1, f"{flag} must have one definition, found {hits}")
     log(f"Checked {len(found)} linked kernels and a single definition of each overflow flag")
 
 
@@ -1597,7 +1641,11 @@ def build(args):
     link, ld = link_objects(cache, tc, parts, cold_files, out)
     if args.verify or args.init:
         inspect_linked(
-            link, parts[:-1], {k: len(v) for k, v in specs.items()}, sum(bool(x) for x in tags.values())
+            link,
+            parts[:-1],
+            {k: len(v) for k, v in specs.items()},
+            sum(bool(x) for x in tags.values()),
+            jobs=args.jobs,
         )
     require(fp(snapshot(src)) == fp(inp), "Source changed during build. Result has not been published.")
     report = {
@@ -2150,6 +2198,20 @@ def level2_guard(common):
     return "\nnamespace lfmath {\n" + allow2 + "\n}\n"
 
 
+def trunk_coarse_support(common, code):
+    """Declare shared TRUNK_COARSE state and helper when inlined selectors reference them."""
+    out = ""
+    if "lfmath::TRUNK_COARSE" in code:
+        decl_line = "inline LF_TLS bool TRUNK_COARSE = false;"
+        require(common.count(decl_line) == 1, "Missing or ambiguous TRUNK_COARSE state")
+        out += "\nnamespace lfmath {\nextern LF_TLS bool TRUNK_COARSE;\n}\n"
+    if "trunkCoarseEnv(" in code:
+        sig = "inline int trunkCoarseEnv(const char* name, int fallback, int lo, int hi) {"
+        require(common.count(sig) == 1, "Missing or ambiguous trunkCoarseEnv helper")
+        out += block(common, sig, "\n}")
+    return out
+
+
 def shared_zy_floor(s):
     """Retain the shared ZeroY row threshold in the base fingerprint and emit its pinned value."""
     if not re.search(r"\bZY_LO\b", s):
@@ -2546,6 +2608,9 @@ extern std::vector<std::function<void()>> FORGET_HOOKS;
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     src += block(c, "inline bool capturingNow(", "\n}")
+    if "PackStreamScope" in block(s, MIX_BM_HEAD if MIX_BM_HEAD in s else MIX_ORIG_HEAD, "\n}"):
+        require(c.count("struct PackStreamScope {") == 1, "Missing or ambiguous PackStreamScope")
+        src += block(c, "struct PackStreamScope {")
     src += "\nnamespace dgemm90 {\n" + block(s, "struct MixP {")
     i = s.index("inline void makeMap2D(")
     src += s[i : s.index("{", i)].removeprefix("inline ").rstrip() + ";\n"
@@ -3869,6 +3934,7 @@ size_t smemLimit();
         bits = block(c, "inline uint8_t pTrim16Bits(", "\n}")
         if "lfmath::allowApprox2" in bits:
             host += level2_guard(c)
+        host += trunk_coarse_support(c, bits)
         host += bits
     if lntr:
         host += section(c, "inline bool lnTrim16On(", "{").removeprefix("inline ").rstrip() + ";\n"
@@ -3987,6 +4053,10 @@ def tin_list(base, inp, p0, exe, args, flags, wd, bank):
         trim = {"_ZZ11pTrim16BitsiE1t", "_ZGVZ11pTrim16BitsiE1t"}
         require(trim <= names(obj, "u") and trim <= names(p0, "u"),
                 "Missing shared PTRIM16 bit selector state")
+    if "lfmath::TRUNK_COARSE" in host:
+        shared_p0 = names(p0, "u") | names(p0, "V")
+        require("_ZN6lfmath12TRUNK_COARSEE" in names(obj, "U") and "_ZN6lfmath12TRUNK_COARSEE" in shared_p0,
+                "Missing shared TRUNK_COARSE state")
     if lntr:
         require("_Z10lnTrim16Oni" in names(obj, "U") and "_Z10lnTrim16Oni" in names(p0, "W"),
                 "Missing original LNTRIM16 gate")
@@ -4083,15 +4153,18 @@ int h90TriMin();
     if "lnTrim16On(" in s:
         host += decl(c, "inline bool lnTrim16On(")
     bits = block(c, "inline uint8_t pTrim16Bits(", "\n}") if "pTrim16Bits(" in s else ""
-    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in bits:
-        host += level2_guard(c)
-    host += bits
-    host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
+    i8 = ""
     if "i8TrimMode(" in s:
         # This selector may be inlined. Reuse the definition and static in common.cuh.
         require(s.count("i8TrimMode(") == 1 and c.count("inline int i8TrimMode()") == 1,
                 "Missing or ambiguous tin s8 selector")
-        host += block(c, "inline int i8TrimMode()", "\n}")
+        i8 = block(c, "inline int i8TrimMode()", "\n}")
+    if "lfmath::allowApprox2" in s or "lfmath::allowApprox2" in bits or "lfmath::allowApprox2" in i8:
+        host += level2_guard(c)
+    host += trunk_coarse_support(c, bits + i8)
+    host += bits
+    host+="namespace tc5a {\n"+decl(get(files,"flash_tc5"),"inline CUtensorMap map3(")+"}\n"
+    host += i8
     host+="namespace tin90 {\n"+part(s,"constexpr int C = 128, KS = C / 16,", "#if LF_GIN90")
     host+=block(s,"struct EdgeParams : Params {")
     # The 8-bit projection can hand planes to the integer contraction through driver-owned state.
@@ -4131,9 +4204,9 @@ def tin90_state(driver, base):
         row[2] for line in capture(["nm", "--defined-only", str(base)]).splitlines()
         if len(row := line.split()) == 3 and row[1] in ("u", "V")
     }
-    i8 = "_ZN5tin905I8OUTE"
-    if i8 in shared or i8 in uses:
-        symbols.add(i8)
+    for sym in ("_ZN5tin905I8OUTE", "_ZN6lfmath12TRUNK_COARSEE"):
+        if sym in shared or sym in uses:
+            symbols.add(sym)
     require(symbols <= uses and symbols <= shared, "Missing shared tin job state or unsupported storage model")
 
 
@@ -5501,7 +5574,7 @@ def main():
         "-j",
         type=int,
         default=min(8, os.cpu_count() or 1),
-        help="Maximum concurrent compilations, default 8",
+        help="Maximum concurrent compilations (up to 8 by default) and object inspections (capped at 4)",
     )
     ap.add_argument(
         "--focus",

@@ -3,6 +3,7 @@
 #pragma once
 #include <charconv>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1058,7 +1059,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; TOMA_ACTIVE = false; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1090,36 +1091,55 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
   const bool tomaReady = dfOpt && dfOpt->toma.ready && tomaCut > 1;
   auto isToma = [&](int step) -> bool { return tomaReady && step < tomaCut; };
+  // Independent Atom-ToMA step cut on levels[step-1] >= atom_toma::sigma() (does NOT assume ToMA is active or shares sigma).
+  int atomTomaCut = 1;
+  bool monoAtomToma = true;
+  if (dfOpt && dfOpt->atoma.ready) {
+    const double aSig = atom_toma::sigma();
+    atomTomaCut = steps + 1;
+    for (int step = 1; step <= steps; ++step) {
+      if (levels[step - 1] < aSig) { atomTomaCut = step; break; }
+    }
+    for (int step = atomTomaCut; step <= steps; ++step) {
+      if (levels[step - 1] >= aSig) { monoAtomToma = false; break; }
+    }
+    if (!monoAtomToma || atomTomaCut <= 1) atomTomaCut = 1;
+  }
+  const bool atomTomaReady = dfOpt && dfOpt->atoma.ready && atomTomaCut > 1;
+  auto isAtomToma = [&](int step) -> bool { return atomTomaReady && step < atomTomaCut; };
   int *dTomaTrace = nullptr, *dTomaNm = nullptr;
-  if (tomaTraceOn()) {
+  const bool anyTrace = tomaTraceOn() || atom_toma::traceOn();
+  if (anyTrace) {
     dTomaTrace = scratch<int>("toma.trace", steps);
     dTomaNm = scratch<int>("toma.traceNm", steps);
     CK(cudaMemsetAsync(dTomaTrace, 0, (size_t)steps * sizeof(int), STREAM));
     CK(cudaMemsetAsync(dTomaNm, 0, (size_t)steps * sizeof(int), STREAM));
   }
-  auto traceModeId = [&]() -> int { return (TOMA_ACTIVE ? 2 : 1) | (lfmath::DIFF_LATE_1A ? 4 : 0); };
+  auto traceModeId = [&]() -> int { return (TOMA_ACTIVE ? 2 : 1) | (lfmath::DIFF_LATE_1A ? 4 : 0) | (ATOM_TOMA_ACTIVE ? 8 : 0); };
   auto dumpTomaTrace = [&](int usedLoop, int usedUnroll) {
     if (!dTomaTrace) return;
     std::vector<int> hM(steps, 0), hNm(steps, 0);
     CK(cudaMemcpy(hM.data(), dTomaTrace, (size_t)steps * sizeof(int), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hNm.data(), dTomaNm, (size_t)steps * sizeof(int), cudaMemcpyDeviceToHost));
-    int nMerged = 0, nLate = 0;
+    int nMerged = 0, nLate = 0, nAtomC = 0;
     for (int i = 0; i < steps; ++i) {
       if ((hM[i] & 3) == 2) ++nMerged;
       if (hM[i] & 4) ++nLate;
+      if (hM[i] & 8) ++nAtomC;
     }
     auto atM = [&](int st) { return (st >= 1 && st <= steps) ? (hM[st - 1] & 3) : -1; };
     auto atL = [&](int st) { return (st >= 1 && st <= steps) ? ((hM[st - 1] >> 2) & 1) : -1; };
+    auto atA = [&](int st) { return (st >= 1 && st <= steps) ? ((hM[st - 1] >> 3) & 1) : -1; };
     auto atN = [&](int st) { return (st >= 1 && st <= steps) ? hNm[st - 1] : -1; };
     fprintf(stderr,
-            "[TOMA_TRACE] loop=%d unroll=%d steps=%d n=%d nm=%d tomaCut=%d merged=%d/%d late=%d/%d "
-            "s1=%d(%d) s2=%d(%d) s12=%d(%d) s13=%d(%d) s36=%d(%d) s37=%d(%d) s200=%d(%d) "
-            "ml160=%d/%d ml161=%d/%d ml162=%d/%d ml172=%d/%d ml173=%d/%d\n",
+            "[TOMA_TRACE] loop=%d unroll=%d steps=%d n=%d nm=%d tomaCut=%d atomCut=%d merged=%d/%d atomCoarse=%d/%d late=%d/%d "
+            "s1=%d(%d,a%d) s2=%d(%d,a%d) s36=%d(%d,a%d) s37=%d(%d,a%d) s200=%d(%d,a%d) "
+            "ml160=%d/%d ml172=%d/%d ml173=%d/%d\n",
             usedLoop, usedUnroll, steps, dfOpt ? dfOpt->n : 0, tomaReady ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0),
-            tomaCut, nMerged, steps, nLate, steps,
-            atM(1), atN(1), atM(2), atN(2), atM(12), atN(12), atM(13), atN(13),
-            atM(36), atN(36), atM(37), atN(37), atM(200), atN(200),
-            atM(160), atL(160), atM(161), atL(161), atM(162), atL(162), atM(172), atL(172), atM(173), atL(173));
+            tomaCut, atomTomaCut, nMerged, steps, nAtomC, steps, nLate, steps,
+            atM(1), atN(1), atA(1), atM(2), atN(2), atA(2),
+            atM(36), atN(36), atA(36), atM(37), atN(37), atA(37), atM(200), atN(200), atA(200),
+            atM(160), atL(160), atM(172), atL(172), atM(173), atL(173));
   };
   // (#1131: the first step of the finer operand rounding; levels fall, so the first below the bound is the cut)
   int trimCut = steps + 1;
@@ -1143,6 +1163,26 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
   const int loopSteps = steps - 1;
   const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
+  if (atomTomaReady && atom_toma::align4() && !atom_toma::identity() && unroll > 1 && atomTomaCut > 2 && atomTomaCut <= steps) {
+    const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
+    const int c2 = (lateEligible && cutStep > 2 && cutStep <= steps) ? cutStep : (steps + 1);
+    const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
+    const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
+    int prevCut = 0, nextCut = steps + 1;
+    for (int c : {c0, c1, c2, steps + 1}) {
+      if (c > 2 && c < atomTomaCut) prevCut = std::max(prevCut, c);
+      if (c >= atomTomaCut && c <= steps + 1) nextCut = std::min(nextCut, c);
+    }
+    const bool gridOk = (prevCut > 0) ? (((nextCut - prevCut) % unroll) == 0) : true;
+    if (gridOk) {
+      const int rem = (atomTomaCut - (prevCut > 0 ? prevCut : nextCut)) % unroll;
+      const int remPos = (rem + unroll) % unroll;
+      if (remPos > 0) {
+        const int aligned = atomTomaCut - remPos;
+        if (aligned > 1 && (prevCut == 0 || aligned >= prevCut)) atomTomaCut = aligned;
+      }
+    }
+  }
   if (dfOpt) dfOpt->preWinWant = loopPath ? unroll : 0;
 #else
   if (dfOpt) dfOpt->preWinWant = 0;
@@ -1165,12 +1205,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     lfmath::DIFF_LATE_1A = isLate(1);
     lfmath::DTRIM_LATE = trimCut <= 1;
     TOMA_ACTIVE = isToma(1);
+    ATOM_TOMA_ACTIVE = isAtomToma(1);
     lfmath::ATOM_E8_USED = false;
     lfmath::ATOM_FFN_E8_USED = false;
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, 0, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : dfOpt->n, steps);
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
     TOMA_ACTIVE = false;
+    ATOM_TOMA_ACTIVE = false;
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
     }
@@ -1198,9 +1240,54 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // three of four step boundaries are then ordinary edges. The steps that do not fill a body, and two bodies' worth more,
       // run first through a one-step loop that is launched before the long body is captured, so the capture of the long
       // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
+      // When Step 1 ran Atom-ToMA coarse, pre-size full-resolution atom scratch buffers AND warm full-res AtomEnc+Dec
+      // weight packs / cudaFuncSetAttribute / ATOM_E8_USED flags ONCE per max fullQ1 outside graph capture (0 ms on warm folds!).
+      if (atomTomaReady && isAtomToma(1) && atomTomaCut <= steps) {
+        const size_t fullQ1 = (size_t)atomShape().subsets * (size_t)atomShape().queries;
+        const size_t fqR = fullQ1 * (size_t)ns;
+        const int Cenc = dfOpt->enc.C, Cpt = dfOpt->enc.perToken, Wd = dfOpt->enc.heads * dfOpt->enc.D;
+        (void)scratch<float>("diffusion.encoder.act", fqR * Cenc);
+        (void)scratch<half>("enc.aggr.x16", fqR * Cenc);
+        (void)scratch<half>("enc.aggr16", fqR * Cpt);
+        (void)scratch<float>("dec.act", fqR * Cenc);
+        (void)scratch<float>("dec.upd", fqR * 3);
+        (void)scratch<float>("dec.out", atoms * (size_t)ns * 3);
+        (void)scratch<half>("ab.xqk", 2 * fqR * Cenc);
+        (void)scratch<half>("ab.qgkv", 2 * fqR * 2 * Wd);
+        (void)scratch<half>("ab.projected", fqR * Cenc);
+        (void)scratch<half>("ab.gathered", fqR * Wd);
+        (void)scratch<__nv_bfloat16>("ab.act16", fqR * Cenc);
+        (void)scratch<float>("atoma.scaledC", atoms * (size_t)ns * 3);
+        // (once per (atom rows, samples), not per new maximum: a smaller job can take an atom feed-forward / attention form whose weights
+        //  no larger job has packed, and a pack inside the capture allocates: "operation not permitted when stream is capturing")
+        struct AtomFullWarm { std::set<std::pair<size_t, int>> rows; bool e8 = false, ffnE8 = false; };
+        static LF_TLS AtomFullWarm afw;
+        static LF_TLS bool afwHooked = false;
+        if (!afwHooked) {
+          FORGET_HOOKS.push_back([] { afw = AtomFullWarm{}; });
+          afwHooked = true;
+        }
+        if (!afw.rows.count({ fullQ1, ns })) {
+          const bool savedLate = lfmath::DIFF_LATE_1A;
+          lfmath::DIFF_LATE_1A = false;
+          float* warmScaled = scratch<float>("dn.scaled", (size_t)ns * atoms * 3);
+          ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_ACT32_SKIP_ARM = false;
+          ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
+          DEC_RAW_UPD = false; DEC_FUSE_LN = DecFuseLnInfo{};
+          encoderStep("diffusion.encoder", dfOpt->enc, warmScaled, dnSnProj);
+          (void)atomDecoder(dfOpt->enc.tokenAct, dfOpt->enc, dfOpt->dec, nullptr);
+          ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false; ENC_ACT32_SKIPPED = false;
+          lfmath::DIFF_LATE_1A = savedLate;
+          afw.rows.insert({ fullQ1, ns });
+          afw.e8 = afw.e8 || lfmath::ATOM_E8_USED;
+          afw.ffnE8 = afw.ffnE8 || lfmath::ATOM_FFN_E8_USED;
+        }
+        if (afw.e8) lfmath::ATOM_E8_USED = true;
+        if (afw.ffnE8) lfmath::ATOM_FFN_E8_USED = true;
+      }
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
-      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, bool tomaActive = false) {
+      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) {
       const size_t nS4 = nSingle >> 2, nP4 = nSnProj >> 2, mx4 = std::max(nS4, nP4);
       const unsigned augPerSample = (unsigned)((atoms + 255) / 256);
       const unsigned augBlocks = augPerSample * (unsigned)ns;
@@ -1227,6 +1314,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       TOMA_ACTIVE = tomaActive && tomaReady;
+      ATOM_TOMA_ACTIVE = atomaActive && atomTomaReady;
+      const Gather q2tUse = ATOM_TOMA_ACTIVE ? dfOpt->atoma.ovr.q2tBcast : q2t;
+      const size_t q1Use = ATOM_TOMA_ACTIVE ? dfOpt->atoma.q1C : q1;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
       DT_LN_CAPTURE = true;
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
@@ -1263,18 +1353,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         if (bridgeOn) {
           pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
-              q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
+              q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH);
         } else {
           pdlLaunch(eulerMaskLnStepK<false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
-              q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
+              q2tUse.idx, q2tUse.mask, predMask, dMask, dC, dPartial,
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1Use, condH);
         }
       } else if (fuseStep) {
         eulerConvertDenoiseStepK<<<ns, 1024, 0, STREAM>>>(
-            dX, dNoisy, dOut, q2t.idx, q2t.mask, predMask, dMask, dC,
-            noiseParams, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, q1, condH);
+            dX, dNoisy, dOut, q2tUse.idx, q2tUse.mask, predMask, dMask, dC,
+            noiseParams, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, q1Use, condH);
       } else {
         eulerCentroidStepK<true><<<ns, 1024, 0, STREAM>>>(
             dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, 0.f, condH);
@@ -1282,6 +1372,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       DT_LN_CAPTURE = false;
       TOMA_ACTIVE = false;
+      ATOM_TOMA_ACTIVE = false;
       static const int forceOvfPhase = getenv("AF3_LOOP_FORCE_OVF_PHASE") ? atoi(getenv("AF3_LOOP_FORCE_OVF_PHASE")) : 0;
       if (forceOvfPhase && !fl90::PV_HACC_OFF && forceOvfPhase == (lfmath::DIFF_LATE_1A ? 2 : 1)) {
         fl90::PV_HACC_USED = true;
@@ -1289,7 +1380,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       };
-      auto buildLoop = [&](int stopAt, int bodySteps, bool tomaActive = false) -> cudaGraphExec_t {
+      auto buildLoop = [&](int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) -> cudaGraphExec_t {
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         cudaGraphConditionalHandle condH{};
@@ -1305,7 +1396,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
         CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
 #endif
-        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive);
+        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive);
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1353,29 +1444,30 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // Multi-phase joined WHILE graph for ToMA (explicit tomaActive per phase, zero mid-run stall):
       // Splits [2..steps] at the sorted union of active boundaries {tomaCut, trimCut, cutStep} so
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
-      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for short workloads (rows <= 3200 8-bit / 2240 16-bit),
-      // finish steps 2..36 in the one-step ToMA head while the host captures the unmerged phases (37..200) (#839).
-      if (tomaReady && tomaCut > 1) {
-        const int c0 = std::min(tomaCut, steps + 1);
+      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for workloads up to AF3_TOMA_HEAD_MAXR (default rows <= 7040),
+      // finish steps 2..36 in the one-step prefix head while the host captures the remaining phases (#839).
+      if ((tomaReady && tomaCut > 1) || (atomTomaReady && atomTomaCut > 1)) {
+        const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
+        const int cAtom = (atomTomaReady && atomTomaCut > 1) ? std::min(atomTomaCut, steps + 1) : 1;
         const int c2 = wantSplit ? cutStep : (steps + 1);
         const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
         const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
-        struct TPh { int stopAt, bodySteps; bool toma, late, fine; };
+        struct TPh { int stopAt, bodySteps; bool toma, atoma, late, fine; };
         std::vector<TPh> ph;
-        auto pushSpan = [&](int start, int end, bool toma, bool late, bool fine) {
+        auto pushSpan = [&](int start, int end, bool toma, bool atoma, bool late, bool fine) {
           if (start > end) return;
           const int len = end - start + 1;
           if (unroll > 1 && len >= unroll) {
             const int rem = len % unroll;
-            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, late, fine });
-            ph.push_back({ end, unroll, toma, late, fine });
+            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine });
+            ph.push_back({ end, unroll, toma, atoma, late, fine });
           } else {
-            ph.push_back({ end, 1, toma, late, fine });
+            ph.push_back({ end, 1, toma, atoma, late, fine });
           }
         };
         std::vector<int> cuts;
         auto addCut = [&](int c) { if (c > 2 && c <= steps) cuts.push_back(c); };
-        addCut(c0); addCut(c1); addCut(c2);
+        addCut(c0); addCut(cAtom); addCut(c1); addCut(c2);
         std::sort(cuts.begin(), cuts.end());
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
         cuts.push_back(steps + 1);
@@ -1385,27 +1477,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         for (size_t ci = 0; ci < cuts.size(); ++ci) {
           const int en = cuts[ci] - 1;
           if (st > en) { st = cuts[ci]; continue; }
-          const bool phToma = st < c0;
+          const bool phToma = (c0 > 1) && (st < c0);
+          const bool phAtoma = (cAtom > 1) && (st < cAtom);
           const bool phLate = wantSplit ? (st >= cutStep) : (lateEligible && cutStep <= 2);
           const bool phFine = (c1 <= steps) ? (st >= c1) : (trimCut <= steps);
           if (ci == 0 && unroll > 1 && (en - st + 1) >= 3 * unroll) {
             const int spanLen = en - st + 1;
             // (#839, Danial Gharaie) Finish a short ToMA prefix in the 1-step head while the host captures
             // the unmerged tail, saving one 4-step graph capture; gated by workload rows so long lengths keep
-            // the 4-step unrolled ToMA loop (AF3_TOMA_HEAD_MAXR=0 disables, default 3200 8-bit / 2240 16-bit).
+            // the 4-step unrolled ToMA loop (AF3_TOMA_HEAD_MAXR=0 disables, default 7040 for both precisions).
             static const int maxREnv = getenv("AF3_TOMA_HEAD_MAXR") ? atoi(getenv("AF3_TOMA_HEAD_MAXR")) : -1;
-            const size_t maxR = (maxREnv >= 0) ? (size_t)maxREnv : (fp8TriHopper() ? 3200u : 2240u);
+            const size_t maxR = (maxREnv >= 0) ? (size_t)maxREnv : 7040u;
             const size_t tomaRows = (size_t)std::max(5, ns) * (size_t)dfOpt->n;
-            const bool finishToma = phToma && cuts[ci] == c0 && c0 <= steps && spanLen <= 36 && tomaRows <= maxR;
+            const bool finishToma = ((phToma && cuts[ci] == c0) || (!phToma && phAtoma && cuts[ci] == cAtom)) &&
+                                    cuts[ci] <= steps && spanLen <= 36 && tomaRows <= maxR;
             const int headN = finishToma ? spanLen : (spanLen % unroll + 2 * unroll);
             lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine;
-            headExec = buildLoop(st - 1 + headN, 1, phToma);
+            headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma);
             CK(cudaGraphLaunch(headExec, STREAM));
-            if (!finishToma) ph.push_back({ en, unroll, phToma, phLate, phFine });
+            if (!finishToma) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine });
           } else {
-            pushSpan(st, en, phToma, phLate, phFine);
+            pushSpan(st, en, phToma, phAtoma, phLate, phFine);
           }
           st = cuts[ci];
+        }
+        if (atom_toma::traceOn()) {
+          fprintf(stderr, "[ATOM_TOMA_PHASES] captures=%d (head=%d outer=%zu) align4=%d preG=%d noRes=%d:",
+                  (headExec ? 1 : 0) + (int)ph.size(), headExec ? 1 : 0, ph.size(),
+                  atom_toma::align4() ? 1 : 0, dfOpt->preG ? 1 : 0, M.flag("diffusion.transformer.noResidual") ? 1 : 0);
+          for (const auto& p : ph) {
+            fprintf(stderr, " [stop=%d b=%d t=%d a=%d l=%d f=%d]",
+                    p.stopAt, p.bodySteps, p.toma ? 1 : 0, p.atoma ? 1 : 0, p.late ? 1 : 0, p.fine ? 1 : 0);
+          }
+          fprintf(stderr, "\n");
         }
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
@@ -1427,7 +1531,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
           bodies[i] = np.conditional.phGraph_out[0]; prev = node;
         }
-        bool prevWasToma = true;
+        bool prevWasToma = (c0 > 1);
         for (size_t i = 0; i < ph.size(); ++i) {
           lfmath::DIFF_LATE_1A = ph[i].late;
           lfmath::DTRIM_LATE = ph[i].fine;
@@ -1442,10 +1546,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             DT_ACT16_F16_WANT = DT_ACT16_WANT && TCACHE.nblocks <= 24 && actF16Eligible(dfOpt->n, ns * dfOpt->n, Cdt, ldrDt, ldnDt, false, noResDt);
             DT_DEFER_LAST = false;
           }
-          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma);
+          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma);
           prevWasToma = ph[i].toma;
         }
-        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; TOMA_ACTIVE = false;
+        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false;
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1581,10 +1685,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       lfmath::DIFF_LATE_1A = isLate(step);
       lfmath::DTRIM_LATE = step >= trimCut;
       TOMA_ACTIVE = isToma(step);
+      ATOM_TOMA_ACTIVE = isAtomToma(step);
       if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : dfOpt->n, steps);
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       TOMA_ACTIVE = false;
+      ATOM_TOMA_ACTIVE = false;
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
     }
     std::vector<float> positions = download(dX, all3);
@@ -1596,6 +1702,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     lfmath::DIFF_LATE_1A = isLate(step);
     lfmath::DTRIM_LATE = step >= trimCut;
     TOMA_ACTIVE = isToma(step);
+    ATOM_TOMA_ACTIVE = isAtomToma(step);
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0), steps);
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
@@ -1604,6 +1711,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     TOMA_ACTIVE = false;
+    ATOM_TOMA_ACTIVE = false;
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
@@ -1851,6 +1959,26 @@ inline void writeCifPrerendered(const std::string& path, const CifTemplate& tpl,
   fclose(f);
 }
 
+// %<W>.<P>f of a float, byte for byte: v * 10^P is exact in double (24 + 10 bits), so rint's round-half-even is printf's
+// rounding of the exact value; -0.000 keeps its sign. Out of range or not finite: snprintf. Returns the bytes written.
+template <int W, int P>
+inline int pdbFixed(char* o, float v) {
+  constexpr int S = P == 3 ? 1000 : 100;
+  static_assert(P == 2 || P == 3, "pdbFixed: two or three decimals");
+  if (!(std::fabs(v) < 1e6f)) return snprintf(o, 56, "%*.*f", W, P, (double)v);
+  const bool neg = std::signbit(v);
+  uint32_t u = (uint32_t)std::nearbyint(std::fabs((double)v) * S);
+  char t[16]; int k = 16;
+  for (int i = 0; i < P; ++i) { t[--k] = (char)('0' + u % 10); u /= 10; }
+  t[--k] = '.';
+  do { t[--k] = (char)('0' + u % 10); u /= 10; } while (u);
+  if (neg) t[--k] = '-';
+  const int len = 16 - k, pad = len < W ? W - len : 0;
+  for (int i = 0; i < pad; ++i) o[i] = ' ';
+  memcpy(o + pad, t + k, len);
+  return pad + len;
+}
+
 // Returns the dense slot of every ATOM/HETATM record, in file order.
 inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
   const PdbTemplate& tpl = pdbTemplate();
@@ -1858,7 +1986,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
     FILE* f = openOut(path, "w");
     if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
     // (the lines formatted by ranges on a few threads and written in order - the same bytes: a sample's structure is on
-    // the fold's clock, and snprintf is ~0.7 us an atom. AF3_HOST_PAR=0: one thread)
+    // the fold's clock, and snprintf was ~0.7 us an atom: pdbFixed. AF3_HOST_PAR=0: one thread)
     const size_t nl = tpl.lines.size();
     const int parts = matrixjson::hostThreads(nl, 2048);
     std::vector<std::string> piece(parts);
@@ -1866,15 +1994,16 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
       const size_t l0 = nl * k / parts, l1 = nl * (k + 1) / parts;
       std::string& out = piece[k];
       out.reserve((l1 - l0) * 82);
-      char coords[64];
+      char coords[256];     // (four fields of at most 56 bytes)
       for (size_t li = l0; li < l1; ++li) {
         const auto& tl = tpl.lines[li];
         if (tl.isAtom) {
           out += tl.pre;
-          int nch = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f",
-                             x[tl.slot * 3], x[tl.slot * 3 + 1], x[tl.slot * 3 + 2],
-                             1.0, bfactors ? bfactors[tl.slot] : 0.0);
-          out.append(coords, nch > 0 ? (size_t)nch : 0);
+          int nch = 0;
+          for (int d = 0; d < 3; ++d) nch += pdbFixed<8, 3>(coords + nch, x[tl.slot * 3 + d]);
+          memcpy(coords + nch, "  1.00", 6); nch += 6;
+          nch += pdbFixed<6, 2>(coords + nch, bfactors ? bfactors[tl.slot] : 0.f);
+          out.append(coords, (size_t)nch);
           out += tl.suf;
         } else {
           out += tl.pre;
@@ -2030,11 +2159,17 @@ struct ConfidencesAhead {
   int fd = -1;                               // the temporary
   std::string path, temp;
   size_t ctAt = 0, ctSize = 0;               // where the contact text stands in it, and how long it is
+  char* map = nullptr;                       // optional MAP_SHARED view of [mapOff, mapOff + mapLen)
+  size_t mapOff = 0, mapLen = 0;
   ConfidencesAhead() = default;
   ConfidencesAhead(const ConfidencesAhead&) = delete;
   ConfidencesAhead& operator=(const ConfidencesAhead&) = delete;
   ~ConfidencesAhead() { drop(); }
+  void unmap() {
+    if (map) { ::munmap(map, mapLen); map = nullptr; mapOff = 0; mapLen = 0; }
+  }
   void drop() {
+    unmap();
     if (fd >= 0) { ::close(fd); fd = -1; }
     if (!temp.empty()) { ::unlink(temp.c_str()); temp.clear(); }       // (only ever this sample's temporary)
     ctSize = 0;
@@ -2049,6 +2184,10 @@ struct ConfidencesAhead {
     return true;
   }
 };
+inline bool confidencesMmapOn() {
+  static const bool on = !(getenv("AF3_HOST_MMAP") && !atoi(getenv("AF3_HOST_MMAP")));
+  return on;
+}
 // 1 (default) on, 0 off; for tests: 2 / 4 = the head guessed three bytes long / short (the contact text is put twice),
 // 3 = the last step fails (dropped, and the file written the plain way)
 inline int confidencesAheadMode() {
@@ -2085,7 +2224,8 @@ inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, co
     if (lim.rlim_cur != RLIM_INFINITY && (rlim_t)(head + (contactText ? contactText->size() : 0) + rest) > lim.rlim_cur) return;
     static std::atomic<unsigned> serial{0};
     a.temp = a.path + ".part" + std::to_string((long)getpid()) + "-" + std::to_string(serial.fetch_add(1));
-    a.fd = ::open(a.temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    const bool useMmap = confidencesMmapOn() && rest >= (2u << 20);
+    a.fd = ::open(a.temp.c_str(), (useMmap ? O_RDWR : O_WRONLY) | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (a.fd < 0) { a.temp.clear(); return; }
     static const std::vector<char> zeros((size_t)1 << 20, 0);
     auto fill = [&](size_t at, size_t len) {
@@ -2099,7 +2239,23 @@ inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, co
     bool ok = fill(0, head);
     if (ok && contactText) { ok = ConfidencesAhead::put(a.fd, contactText->data(), contactText->size(), head); a.ctAt = head; a.ctSize = contactText->size(); }
     ok = ok && fill(head + a.ctSize, rest);
-    if (!ok) a.drop();
+    if (!ok) { a.drop(); return; }
+    if (useMmap) {
+      const long pgL = ::sysconf(_SC_PAGESIZE);
+      const size_t pg = pgL > 0 ? (size_t)pgL : 4096;
+      const size_t paeStart = head + a.ctSize;
+      const size_t mapOff = paeStart & ~(pg - 1);
+      const size_t fileEnd = paeStart + rest;
+      const size_t mapLen = fileEnd - mapOff;
+      void* p = ::mmap(nullptr, mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, (off_t)mapOff);
+      if (p != MAP_FAILED) {
+        a.map = (char*)p; a.mapOff = mapOff; a.mapLen = mapLen;
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+        (void)::madvise(a.map, a.mapLen, MADV_POPULATE_WRITE);
+      }
+    }
   } catch (...) { a.drop(); }
 }
 // <stem>_confidences.json. paeText(): the PAE's text in pieces (matrixjson::renderParts, or append's in one), asked for
@@ -2168,9 +2324,30 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
     auto put = [&](const std::string& t) { ok = ok && ConfidencesAhead::put(ahead->fd, t.data(), t.size(), at); at += t.size(); };
     put(j);
     if (ct) { if (ahead->ctSize && ahead->ctAt == at && ahead->ctSize == ct->size()) at += ct->size(); else put(*ct); }
-    put(mid);
-    for (const auto& part : pae()) put(part);
-    put(tail);
+    const auto& ps = pae();
+    size_t paeTotal = 0;
+    for (const auto& part : ps) paeTotal += part.size();
+    const size_t endAt = at + mid.size() + paeTotal + tail.size();
+    if (ok && ahead->map && at >= ahead->mapOff && endAt <= ahead->mapOff + ahead->mapLen) {
+      char* const base = ahead->map;
+      const size_t moff = ahead->mapOff;
+      std::memcpy(base + (at - moff), mid.data(), mid.size());
+      at += mid.size();
+      const int np = (int)ps.size();
+      std::vector<size_t> off(np);
+      for (int k = 0; k < np; ++k) { off[k] = at; at += ps[k].size(); }
+      matrixjson::forRanges(np, np, [&](int k, int, int) {
+        if (!ps[k].empty()) std::memcpy(base + (off[k] - moff), ps[k].data(), ps[k].size());
+      });
+      std::memcpy(base + (at - moff), tail.data(), tail.size());
+      at += tail.size();
+      ahead->unmap();
+    } else {
+      ahead->unmap();
+      put(mid);
+      for (const auto& part : ps) put(part);
+      put(tail);
+    }
     ok = ok && ::ftruncate(ahead->fd, (off_t)at) == 0 && confidencesAheadMode() != 3;
     const int fd = ahead->fd;
     ahead->fd = -1;
@@ -2189,6 +2366,27 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
 // The summary's two n x n reductions, apart from its writing, so that af3.cu's sample thread can run them ahead, from
 // the head's planes where they land on the host: the chains' TM scores (tmTerm: confidence.cuh's tmChainK term, or
 // null for none), and the minimum PAE over ordered chain pairs, [nc][nc], INFINITY where a pair has none
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline void confidencesChainScoresRows(const float* tmTerm, const int* of, int n, int nc, int i0, int i1,
+                                       bool singleAllLive, double* rows) {
+  if (singleAllLive && nc == 1) {
+    for (int i = i0; i < i1; ++i) {
+      double s = 0.0;
+      const float* row = tmTerm + (size_t)i * n;
+      for (int j = 0; j < n; ++j) s += row[j];
+      rows[i] = s;
+    }
+    return;
+  }
+  for (int i = i0; i < i1; ++i) {
+    if (of[i] < 0) continue;
+    double* r = rows + (size_t)i * nc;
+    const float* row = tmTerm + (size_t)i * n;
+    for (int j = 0; j < n; ++j) if (of[j] >= 0) r[of[j]] += row[j];
+  }
+}
 inline ptm::Chains confidencesChainScores(const float* tmTerm, int n) {
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const ptm::Layout L = ptm::layout(asym, M.f("batch.seqMask"), n);
@@ -2198,21 +2396,46 @@ inline ptm::Chains confidencesChainScores(const float* tmTerm, int n) {
     const std::vector<char> frame = tokenFrameMask(n);
     const int parts = matrixjson::hostThreads((size_t)n, 128);
     if (parts == 1) return ptm::chainScores(tmTerm, n, L, frame.data());
+    bool singleAllLive = (nc == 1);
+    for (int j = 0; j < n && singleAllLive; ++j) if (L.of[j] != 0) singleAllLive = false;
     // ptm::chainScores is ptm::rowSums then ptm::reduceRows. The row sums - each anchor's row summed per chain in j
     // order, no row touching another's - by row ranges on a few threads: the same doubles, then the same reduction
     std::vector<double> rows((size_t)n * nc, 0.0);
     matrixjson::forRanges(n, parts, [&](int, int i0, int i1) {
-      for (int i = i0; i < i1; ++i) {
-        if (L.of[i] < 0) continue;
-        double* r = rows.data() + (size_t)i * nc;
-        for (int j = 0; j < n; ++j) if (L.of[j] >= 0) r[L.of[j]] += tmTerm[(size_t)i * n + j];
-      }
+      confidencesChainScoresRows(tmTerm, L.of.data(), n, nc, i0, i1, singleAllLive, rows.data());
     });
     cs = ptm::reduceRows(rows.data(), n, L, frame.data());
   } else {
     cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN);
   }
   return cs;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline void confidencesPaeMinRows(const float* pae, const char* frame, const int* asymToChain, int n, int nc,
+                                  int i0, int i1, bool singleAllLive, double* mpart) {
+  if (singleAllLive && nc == 1) {
+    float mn = INFINITY;
+    for (int i = i0; i < i1; ++i) {
+      if (!frame[i]) continue;
+      const float* row = pae + (size_t)i * n;
+      for (int j = 0; j < n; ++j) if (row[j] < mn) mn = row[j];
+    }
+    mpart[0] = (double)mn;
+    return;
+  }
+  for (int i = i0; i < i1; ++i) {
+    if (!frame[i]) continue;
+    int a = asymToChain[i];
+    if (a >= nc) continue;
+    const float* row = pae + (size_t)i * n;
+    double* mrow = mpart + (size_t)a * nc;
+    for (int j = 0; j < n; ++j) {
+      int b = asymToChain[j];
+      if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
+    }
+  }
 }
 inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
@@ -2221,24 +2444,17 @@ inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
   const int nc = L.nc();
   const std::vector<char> frame = tokenFrameMask(n);
   std::vector<int> asymToChain(n, nc);
-  for (int i = 0; i < n; ++i)
+  bool singleAllLive = (nc == 1);
+  for (int i = 0; i < n; ++i) {
     asymToChain[i] = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
+    if (asymToChain[i] != 0) singleAllLive = false;
+  }
   // only a token with a frame has a row. By row ranges on a few threads, each range's minima then merged in row order
   // with the scan's own '<' - the first of equal minima stays, as in one pass
   const int parts = matrixjson::hostThreads((size_t)n, 128);
   std::vector<std::vector<double>> part(parts, std::vector<double>((size_t)nc * nc, INFINITY));
   matrixjson::forRanges(n, parts, [&](int k, int i0, int i1) {
-    for (int i = i0; i < i1; ++i) {
-      if (!frame[i]) continue;
-      int a = asymToChain[i];
-      if (a >= nc) continue;
-      const float* row = pae + (size_t)i * n;
-      double* mrow = part[k].data() + (size_t)a * nc;
-      for (int j = 0; j < n; ++j) {
-        int b = asymToChain[j];
-        if (b < nc) { double v = (double)row[j]; if (v < mrow[b]) mrow[b] = v; }
-      }
-    }
+    confidencesPaeMinRows(pae, frame.data(), asymToChain.data(), n, nc, i0, i1, singleAllLive, part[k].data());
   });
   std::vector<double> mn = std::move(part[0]);
   for (int k = 1; k < parts; ++k)
@@ -2252,7 +2468,8 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
                                     const std::vector<float>& tmTerm, const std::vector<float>& contact,
                                     double ptm, double iptm, double ranking, double meanPlddt,
                                     bool hasClash, double fractionDisordered, const std::vector<double>* maxContactPre = nullptr,
-                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr) {
+                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr,
+                                    bool forceTmTerm = false) {
   const std::string stem = confidencesStem(pdbPath);
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
@@ -2274,7 +2491,7 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
   fprintf(f, "{\n  \"chain_ids\": [");
   for (int a = 0; a < nc; ++a) fprintf(f, "%s\"%s\"", a ? ", " : "", chainId(chains[a]).c_str());
   fprintf(f, "],\n");
-  if (!tmTerm.empty()) {
+  if (!tmTerm.empty() || forceTmTerm) {
     fprintf(f, "  \"chain_pair_iptm\": [");
     for (int a = 0; a < nc; ++a) {
       fprintf(f, "%s[", a ? ", " : "");
@@ -2321,7 +2538,7 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
     fprintf(f, "  \"chain_plddt\": [");
     for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(f, cnt[a] ? sum[a] / cnt[a] : NAN); }
     fprintf(f, "],\n");
-    if (!tmTerm.empty()) {
+    if (!tmTerm.empty() || forceTmTerm) {
       fprintf(f, "  \"chain_ptm\": [");
       for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(f, chainPtm[a]); }
       fprintf(f, "],\n");
@@ -2348,6 +2565,26 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
   fclose(f);
+}
+inline void writeConfidencesRaw(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
+                                const std::vector<float>& plddt, const float* paePtr, const float* tmTermPtr,
+                                const std::vector<float>& contact,
+                                double ptm, double iptm, double ranking, double meanPlddt,
+                                bool hasClash, double fractionDisordered, const std::string* contactText = nullptr,
+                                const std::vector<double>* maxContactPre = nullptr) {
+  writeConfidencesFile(pdbPath, order, n, dense, plddt, contact, contactText, [&] {
+    std::vector<std::string> text(1);
+    text[0].reserve((size_t)n * n * 7 + 64);
+    text[0] += '[';
+    matrixjson::appendRows(text[0], paePtr, n, 0, n);
+    text[0] += ']';
+    return text;
+  });
+  const ptm::Chains cs = confidencesChainScores(tmTermPtr, n);
+  const std::vector<double> mn = confidencesPaeMin(paePtr, n);
+  static const std::vector<float> emptyF;
+  writeConfidencesSummary(pdbPath, order, n, dense, plddt, emptyF, emptyF, contact, ptm, iptm, ranking, meanPlddt, hasClash,
+                          fractionDisordered, maxContactPre, &cs, &mn, tmTermPtr != nullptr);
 }
 inline void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
                              const std::vector<float>& plddt, const std::vector<float>& pae,

@@ -2,8 +2,8 @@
 """Build a fresh Hopper CUDA split from trusted local sources. Never runs the target."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import as_completed, ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -169,17 +169,26 @@ def build_host(root, count):
 _INTERNAL_MOD_RE = re.compile(rb"_INTERNAL_[0-9a-fA-F]{8}_(\d+_[A-Za-z0-9_]+_)[0-9a-fA-F]{8}")
 
 
-def normalized_gpu_sha256(path):
-    """Hash cicc device IR while ignoring #line directives and path-derived anonymous module IDs."""
+def normalized_gpu_sha256(path, *, ptx_module=None):
+    """Hash a .gpu dump or PTX, excluding only slot-dependent names in PTX."""
     from io import BytesIO
 
     h = hashlib.sha256()
+    if ptx_module is not None:
+        # Use nvcc's exact internal namespace. Only its first ID varies by slot.
+        module = b"_INTERNAL" + ptx_module
+        prefix = b"_ZN%d_INTERNAL_" % len(module)
+        old = prefix + ptx_module[1:]
+        new = prefix + b"<PATH>" + ptx_module[9:]
     # Batch on LF boundaries. The module pattern cannot span a line.
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
         while block := stream.read(1 << 20):
             if not block.endswith(b"\n"):
                 block += stream.readline()
+            if ptx_module is not None:
+                h.update(block.replace(old, new))
+                continue
             if b"#" in block:
                 # BytesIO yields LF records lazily. Keep splitlines for bare CR and CRLF.
                 lines = block.splitlines(keepends=True) if b"\r" in block else BytesIO(block)
@@ -194,16 +203,33 @@ def normalized_gpu_sha256(path):
     return h.hexdigest()
 
 
-def save_part_zero(keep_dir, folder):
+def ptx_sha256(path):
+    # The .gpu dump can omit launch attributes.
+    ensure(path.is_file() and not path.is_symlink() and path.stat().st_size, f"Missing or empty {path}")
+    ids = list(path.parent.glob("*.module_id"))
+    ensure(len(ids) == 1 and not ids[0].is_symlink(), f"Expected one module ID for {path}")
+    module = ids[0].read_bytes().strip()
+    ensure(re.fullmatch(rb"_[0-9a-fA-F]{8}_(6_af3_cu|9_af3_sp_cu)_[0-9a-fA-F]{8}", module),
+           f"Unrecognized module ID for {path}")
+    return normalized_gpu_sha256(path, ptx_module=module)
+
+
+def save_part_zero(keep_dir, folder, *, prepare_host_only=False):
     # Never pair a retry's object with an earlier attempt's metadata.
     stub, stamp = folder / "p0.stub.c", folder / "p0.gpu.sha256"
     stub.unlink(missing_ok=True)
     stamp.unlink(missing_ok=True)
+    (folder / P0_PTX).unlink(missing_ok=True)
     registration = keep_dir / "af3_sp.cudafe1.stub.c"
     ir = keep_dir / "af3_sp.cudafe1.gpu"
     if all(p.is_file() and p.stat().st_size for p in (registration, ir)):
         shutil.copyfile(registration, stub)
         stamp.write_text(normalized_gpu_sha256(ir) + "\n")
+        if prepare_host_only:
+            # The private keep directory is emptied for every single-target p0 attempt.
+            files = list(keep_dir.glob("*.ptx"))
+            ensure(len(files) == 1, "Expected one retained part 0 PTX file")
+            (folder / P0_PTX).write_text(ptx_sha256(files[0]) + "\n")
 
 
 def verify_part_zero(prev_sp, folder, gpu_out):
@@ -241,6 +267,24 @@ def compiler(cmd, cwd, log, env=None):
 
 # Older slots could contain a live prefix even when the registration list was complete.
 FULL_IR = "af3.complete.gpu.sha256"
+FULL_PTX = "af3.complete.ptx.sha256"
+P0_PTX = "p0.ptx.sha256"
+
+
+def prepared_digest(path):
+    text = pins["text"](path) if path.is_file() and not path.is_symlink() else ""
+    ensure(
+        re.fullmatch(r"[0-9a-f]{64}\n?", text),
+        "Reference split lacks a complete device digest. Rebuild it with --prepare-host-only.",
+    )
+    return text.strip()
+
+
+def publish_complete(folder, digests):
+    # The standalone IR stamp still commits the slot only after a successful link and audit.
+    gpu, ptx = digests
+    (folder / FULL_PTX).write_text(ptx + "\n")
+    (folder / FULL_IR).write_text(gpu + "\n")
 
 
 def optional_flags(version):
@@ -255,17 +299,15 @@ def optional_flags(version):
 
 @contextmanager
 def device_outputs(work, flags, source, log, ptx_flags):
-    """Wait for the writer. Stable sizes can hide the last buffer of either file."""
+    """Wait for the writer. Stable sizes can hide the last buffer of compiler outputs."""
     with tempfile.TemporaryDirectory(dir=log.parent) as tmp:
         keep = Path(tmp).resolve()
-        stub, gpu = keep / "device.stub.c", keep / "device.gpu"
-        # Stop at PTX, with both cicc outputs retained until after successful exit.
-        # The PTX is discarded. All linked objects use the original flags.
+        stub, gpu, ptx = keep / "device.stub.c", keep / "device.gpu", keep / "device.ptx"
         ensure("," not in str(keep), "Comma in compiler option path")
         cmd = [
             *flags, "--keep", "--keep-dir", str(keep), "--ptx", *ptx_flags,
             "-Xcicc", f"--stub_file_name,{stub},--gen_device_file_name,{gpu}",
-            str(source), "-o", str(keep / "unused.ptx"),
+            str(source), "-o", str(ptx),
         ]
         with compiler(cmd, work, log) as proc:
             ensure(proc.wait() == 0, f"Device front end failed. See {log}")
@@ -276,10 +318,10 @@ def device_outputs(work, flags, source, log, ptx_flags):
                 pass
             else:
                 raise ValueError(f"Device front end left a running process. See {log}")
-        for path in (stub, gpu, keep / "unused.ptx"):
+        for path in (stub, gpu, ptx):
             ensure(path.is_file() and not path.is_symlink() and path.stat().st_size,
                    f"Missing or empty {path.name}. See {log}")
-        yield stub, gpu
+        yield stub, gpu, ptx
 
 
 def frontend(work, flags, folder):
@@ -327,10 +369,10 @@ def complete_names(stub):
 
 
 def complete_frontend(work, flags, folder, ptx_flags):
-    with device_outputs(work, flags, "src/af3.cu", folder / "fe.log", ptx_flags) as (stub, gpu):
+    with device_outputs(work, flags, "src/af3.cu", folder / "fe.log", ptx_flags) as (stub, gpu, ptx):
         names = complete_names(stub)
         shutil.copyfile(stub, folder / "stub.c")
-        return normalized_gpu_sha256(gpu), names
+        return (normalized_gpu_sha256(gpu), ptx_sha256(ptx)), names
 
 
 def scan(folder, i, probe=False):
@@ -344,13 +386,14 @@ def scan(folder, i, probe=False):
         sp.Popen(["cuobjdump", "-sass", str(raw)], stdout=sp.PIPE, stderr=log) as proc,
     ):
         for line in proc.stdout:
-            if b"Function :" in line:
+            # Cheap single-byte misses avoid full substring searches on most SASS lines.
+            if line.find(b":") >= 0 and line.find(b"Function :") >= 0:
                 current = line.split()[2].rstrip(b":").decode()
                 seen.add(current)
                 count += 1
             # sm_90a can read __constant__ data directly from bank 3.
             # Pin these readers too so host updates reach the same module.
-            if b"c[0x4]" in line or b"c[0x3]" in line:
+            if line.find(b"[") >= 0 and (line.find(b"c[0x4]") >= 0 or line.find(b"c[0x3]") >= 0):
                 ensure(current, "Unattributed device-global reference")
                 refs.add(current)
         ensure(proc.wait() == 0 and count > 0, f"Failed disassembly scan of part {i}")
@@ -365,7 +408,37 @@ def scan(folder, i, probe=False):
     return refs & owners
 
 
-def checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers):
+def compile_and_scan(pool, rebuild, sides, compile_part, read_part, *, submitted=None):
+    """Use spare compiler slots for required reads of completed objects."""
+    builds, reads = {}, {}
+    try:
+        for i in rebuild:
+            job = pool.submit(compile_part, i) if submitted is None else submitted[i]
+            builds[job] = i
+        # Unchanged sides on a retry still need a fresh scan.
+        for i in sides:
+            if i not in rebuild:
+                reads[i] = pool.submit(read_part, i)
+        for job in as_completed(builds):
+            if job.exception() is not None:
+                break
+            i = builds[job]
+            if i in sides:
+                reads[i] = pool.submit(read_part, i)
+        # Report compiler failures first, then scan failures, both in part order.
+        for job in builds:
+            job.result()
+        return [reads[i].result() for i in sides]
+    except BaseException:
+        # Like Executor.map, cancel queued tasks. The caller joins running jobs.
+        for job in builds:
+            job.cancel()
+        for job in reads.values():
+            job.cancel()
+        raise
+
+
+def checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers, audit_front):
     """Compile with the old assignments while independently producing new ones."""
     old = previous / ".sp" / "stub.c"
     stub = folder / "stub.c"
@@ -413,12 +486,13 @@ def checked_overlap(collect, folder, previous, n, compile_part, build_extra, wor
     # Only the caller waits for futures. A serial worker validates the old layout
     # first and leaves all compilation of parts to the regular path.
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        front = pool.submit(validate)
-        pair = pool.submit(auxiliary)
         parts = []
-        if workers > 1:
-            parts = [pool.submit(compile_part, i, stop) for i in range(n + 1)]
         try:
+            front = pool.submit(validate)
+            pair = pool.submit(auxiliary)
+            if workers > 1:
+                for i in range(n + 1):
+                    parts.append(pool.submit(compile_part, i, stop))
             current, same = front.result()
             pair.result()
             elapsed = time.monotonic() - started
@@ -427,10 +501,30 @@ def checked_overlap(collect, folder, previous, n, compile_part, build_extra, wor
                     f"Overlapped inventory verified after {elapsed:.1f} s, {2 * (n + 1)} files match",
                     flush=True,
                 )
-                for part in parts:
-                    part.result()
-                return current, bool(parts)
+                if not parts:
+                    return current, None
+                ensure(not stop.is_set(), "Stopped provisional build")
+                # If the front end ran last, surface any build error before starting reads.
+                if all(part.done() for part in parts):
+                    for part in parts:
+                        part.result()
+                try:
+                    audit_front(current)
+                except Exception:
+                    # Preserve part failures ahead of any front audit error.
+                    for part in parts:
+                        part.result()
+                    raise
+                # Only now do the provisional producers own the accepted assignment.
+                return current, compile_and_scan(
+                    pool, range(n + 1), range(1, n + 1), compile_part,
+                    lambda i: scan(folder, i), submitted=parts,
+                )
             print(f"Assignment changed after {elapsed:.1f} s, discarding provisional objects", flush=True)
+        except BaseException:
+            for part in parts:
+                part.cancel()
+            raise
         finally:
             stop.set()
     # Workers have exited. Move only files from this fresh invocation out of the link directory.
@@ -441,7 +535,7 @@ def checked_overlap(collect, folder, previous, n, compile_part, build_extra, wor
             old_file = folder / f"p{i}.{suffix}"
             if old_file.exists():
                 old_file.rename(retired / old_file.name)
-    return current, False
+    return current, None
 
 
 def split_build(
@@ -535,7 +629,7 @@ def split_build(
                         return
                 ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
         if keep_dir is not None:
-            save_part_zero(keep_dir, folder)
+            save_part_zero(keep_dir, folder, prepare_host_only=prepare_host_only)
             shutil.rmtree(keep_dir, ignore_errors=True)
         print("Probed part" if probe else "Compiled part", i, flush=True)
 
@@ -543,19 +637,25 @@ def split_build(
         run([*base, "-c", "src/fp8pair.cu", "-o", str(pair)], work, folder / "fp8.log")
 
     print(f"Using {n} side parts, at most {workers} jobs, --threads {nvcc_threads} --split-compile {split_compile}", flush=True)
-    full_digest = None
+    full_digests = None
 
     def collect():
-        nonlocal full_digest
+        nonlocal full_digests
         if prepare_host_only:
-            full_digest, _ = complete_frontend(work, flags, folder, ptx_flags)
+            full_digests, _ = complete_frontend(work, flags, folder, ptx_flags)
         else:
             frontend(work, flags, folder)
 
-    ready = False
+    def audit_front(keep):
+        (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
+        pins["audit"](root, "front")
+
+    adopted = None
     if overlap:
         ensure(previous is not None, "Overlap needs a previous complete split")
-        keep, ready = checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers)
+        keep, adopted = checked_overlap(
+            collect, folder, previous, n, compile_part, build_extra, workers, audit_front,
+        )
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             front = pool.submit(collect)
@@ -577,8 +677,10 @@ def split_build(
         sides = range(1, n + 1)
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(lambda i: compile_part(i, probe=True), sides))
-                keep.update(*pool.map(lambda i: scan(probes, i, probe=True), sides))
+                keep.update(*compile_and_scan(
+                    pool, sides, sides, lambda i: compile_part(i, probe=True),
+                    lambda i: scan(probes, i, probe=True),
+                ))
         finally:
             for i in sides:
                 (probes / f"p{i}.cubin").unlink(missing_ok=True)
@@ -596,7 +698,9 @@ def split_build(
     clean = {}
     producer = {i: 1 for i in ids}
     for attempt in range(1, 4):
-        if not ready:
+        if attempt == 1 and adopted is not None:
+            results = adopted
+        else:
             assign(folder / "stub.c", folder, n, keep, families if attempt == 1 else None)
             if hints is not None and attempt == 1:
                 # Freeze actual main ownership for retries, dropping stale hints.
@@ -605,20 +709,16 @@ def split_build(
                     print("Using", len(keep), "of", len(hints), "pin hints", flush=True)
                 else:
                     print(len(keep & hints), "matching pins and", len(keep - hints), "family predictions", flush=True)
-        (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
-        pins["audit"](root, "front")
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            if not ready:
-                rebuild = [i for i in ids if i not in clean or layout(i) != clean[i]]
-                if attempt > 1:
-                    print(f"Recompiling {len(rebuild)} of {len(ids)} parts", flush=True)
-                    for i in rebuild:
-                        for ext in ("csv", "log"):
-                            (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
-                        producer[i] = attempt
-                list(pool.map(compile_part, rebuild))
-            ready = False
-            results = list(pool.map(lambda i: scan(folder, i), range(1, n + 1)))
+            audit_front(keep)
+            rebuild = [i for i in ids if i not in clean or layout(i) != clean[i]]
+            if attempt > 1:
+                print(f"Recompiling {len(rebuild)} of {len(ids)} parts", flush=True)
+                for i in rebuild:
+                    for ext in ("csv", "log"):
+                        (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
+                    producer[i] = attempt
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = compile_and_scan(pool, rebuild, range(1, n + 1), compile_part, lambda i: scan(folder, i))
         new = set().union(*results)
         (folder / "newpin").write_text("".join(k + "\n" for k in sorted(new)))
         if not new:
@@ -654,21 +754,19 @@ def split_build(
     pins["audit"](root, "final")
     if prepare_host_only:
         # Publish the new marker only after the final part-zero compile and the link succeeded.
-        ensure(full_digest and (folder / "p0.gpu.sha256").is_file(), "Missing prepared device metadata")
+        ensure(full_digests and (folder / "p0.gpu.sha256").is_file() and (folder / P0_PTX).is_file(),
+               "Missing prepared device metadata")
         complete_names(folder / "p0.stub.c")
-        (folder / FULL_IR).write_text(full_digest + "\n")
+        publish_complete(folder, full_digests)
     print(f"Built {target_file} in {time.monotonic() - start:.1f} s. No GPU execution.")
 
 
-def host_only_build(src, root, previous):
-    """Fast host-only relink reusing cached device fatbins when cudafe++ device IR is unchanged."""
+def host_only_build(src, root, previous, *, nvcc_threads=0, split_compile=4):
+    """Relink only when both checked views match their prepared IR and PTX."""
     ensure(previous is not None, "--host-only requires --previous")
-    stamp = previous / ".sp" / FULL_IR
-    prev_full_sha = pins["text"](stamp).strip() if stamp.is_file() and not stamp.is_symlink() else ""
-    ensure(
-        re.fullmatch(r"[0-9a-f]{64}", prev_full_sha),
-        "Reference split lacks a complete device digest. Rebuild it with --prepare-host-only.",
-    )
+    prev_full_sha = prepared_digest(previous / ".sp" / FULL_IR)
+    prev_ptx = prepared_digest(previous / ".sp" / FULL_PTX)
+    prev_p0_ptx = prepared_digest(previous / ".sp" / P0_PTX)
     nvcc = shutil.which("nvcc")
     ensure(nvcc and shutil.which("objcopy"), "Put the CUDA toolkit and binutils on PATH")
     ensure(
@@ -709,14 +807,17 @@ def host_only_build(src, root, previous):
     if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
         flags.append("-static-global-template-stub=false")
     t_fe0 = time.monotonic()
-    cur_full_sha, names = complete_frontend(work, flags, folder, ptx_flags)
+    parallel = ["--threads", str(nvcc_threads), "--split-compile", str(split_compile)]
+    digests, names = complete_frontend(work, flags + parallel, folder, ptx_flags)
     t_fe = time.monotonic() - t_fe0
 
-    ensure(cur_full_sha, "Missing fresh standalone device digest")
+    ensure(digests, "Missing fresh standalone device digest")
+    cur_full_sha, cur_ptx = digests
     ensure(
         cur_full_sha == prev_full_sha,
         f"Device IR changed ({prev_full_sha[:12]} -> {cur_full_sha[:12]}); run a full split or warp-quick.py instead",
     )
+    ensure(cur_ptx == prev_ptx, "Device PTX changed. Rebuild the split.")
     ensure(
         names == complete_names(prev_sp / "stub.c"),
         "Registered kernel set changed; run a full split build instead of --host-only",
@@ -813,13 +914,25 @@ def host_only_build(src, root, previous):
 
         # Also verify the wrapper view. Split-only code exclusive to a side part remains out of scope.
         t_fe0 = time.monotonic()
-        run_host_pass()
-        with device_outputs(work, p0_flags, wrapper, folder / "host_cicc.log", ptx_flags) as (dev_stub, gpu_out):
+        # Host preprocessing and the wrapper check read the same staged source
+        # but write to separate keep directories. Join before touching either stub.
+        with ExitStack() as stack:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                host = pool.submit(run_host_pass)
+                # The saved PTX comes from the object build, which did not use -Ofc=max.
+                try:
+                    outputs = device_outputs(work, p0_flags + parallel, wrapper, folder / "host_cicc.log", [])
+                    dev_stub, gpu_out, ptx = stack.enter_context(outputs)
+                except Exception:
+                    host.result()  # Preserve host errors first if both passes fail.
+                    raise
+                host.result()
             t_fe += time.monotonic() - t_fe0
             ensure(
                 complete_names(dev_stub) == complete_names(prev_p0_stub),
                 "Part 0 registered kernel set changed; run a full split build instead of --host-only",
             )
+            ensure(ptx_sha256(ptx) == prev_p0_ptx, "Part 0 PTX changed. Rebuild the split.")
             verify_part_zero(prev_sp, folder, gpu_out)
             stub_txt = dev_stub.read_text()
 
@@ -862,7 +975,8 @@ def host_only_build(src, root, previous):
     )
     t_link = time.monotonic() - t_link0
     pins["audit"](root, "final")
-    (folder / FULL_IR).write_text(cur_full_sha + "\n")
+    (folder / P0_PTX).write_text(prev_p0_ptx + "\n")
+    publish_complete(folder, digests)
     print(
         f"Host-only built {target_file} in {time.monotonic() - start:.1f} s "
         f"(front-end {t_fe:.1f}s, g++ {t_gxx:.1f}s, link {t_link:.1f}s; "
@@ -891,12 +1005,12 @@ def main():
     parser.add_argument(
         "--prepare-host-only",
         action="store_true",
-        help="Finish the standalone device pass to prepare this split for later --host-only reuse",
+        help="Save device IR and PTX digests for later --host-only reuse",
     )
     parser.add_argument(
         "--host-only",
         action="store_true",
-        help="Fast host-only relink reusing cached device fatbins from --previous (fails closed if device IR changed)",
+        help="Reuse device fatbins from --previous after comparing registrations, device IR and PTX",
     )
     cold = parser.add_mutually_exclusive_group()
     cold.add_argument(
@@ -934,7 +1048,7 @@ def main():
     root = args.slot.parent.resolve(strict=True) / args.slot.name
     prev = args.previous.resolve(strict=True) if args.previous else None
     if args.host_only:
-        host_only_build(args.src, root, prev)
+        host_only_build(args.src, root, prev, nvcc_threads=args.nvcc_threads, split_compile=args.split_compile)
         return
     split_build(
         args.src, root, prev, args.parts, args.overlap_front_end,

@@ -78,9 +78,10 @@ def descending_runs(rows):
     # Keep broken chains in the scan. Filtering out zero or missing IDs
     # in SQL could connect unrelated launches across a non-graph kernel.
     count = 0
+    integers = itertools.repeat(int)
     for row in rows:
         start, end, node, grid = row[-4:]
-        valid = all(isinstance(x, int) for x in row) and end >= start and node != 0 and grid != 0
+        valid = node != 0 and grid != 0 and all(map(isinstance, row, integers)) and end >= start
         if count and valid and start > prev and node == prev_node - 1 and grid == prev_grid - 1:
             count += 1
             hi = max(hi, end)
@@ -191,6 +192,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         if r[1] > end:
             end = r[1]
 
+    bad_time = False
     gap = 0
     markers = 0
     missing = False
@@ -209,6 +211,9 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                     bad_source = i
                     break
         missing = missing or row[2] is None
+        if bad_time or start is None or stop is None:
+            bad_time = True
+            continue  # Finish checking sources and names before reporting bad times.
         if sequence is not None:
             # On malformed timestamps, replay the original validation and
             # arithmetic in order, including errors outside the display.
@@ -309,6 +314,8 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
             sys.exit(f"expected one non-null {key} in selected kernel intervals")
     if missing:
         sys.exit("kernel shortName missing from StringIds in selected intervals")
+    if bad_time:
+        sys.exit("expected finite numeric kernel timestamps")
     if not select_fold and any(r[1] < r[0] for r in rows):
         sys.exit("kernel end precedes start")
     if deferred is not None:
@@ -347,9 +354,16 @@ if args.window_ns:
     lo, hi = args.window_ns
     if not 0 <= lo < hi < 2**63:
         parser.error("expected 0 <= START < END in trace nanoseconds")
-    times = "max(k.start, ?), min(k.end, ?)"
+    # SQLite min('unknown', hi) returns hi. Check storage values before
+    # clipping. Unary + drops column affinity so text cannot pass as numeric.
+    limit = sys.float_info.max
+    # On boundary ties preserve max's left operand and min's right one.
+    # The overlap predicate already excludes numeric end values below zero.
+    times = (f"case when +k.start between ? and {limit} then k.start "
+             f"when +k.start between {-limit} and ? then ? end, "
+             f"case when +k.end < ? then k.end when +k.end <= {limit} then ? end")
     query += "where k.end > ? and k.start < ? "
-    limits = (lo, hi, lo, hi)
+    limits = (lo, lo, lo, hi, hi, lo, hi)
 db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
 columns = {r[1].lower() for r in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
 sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
@@ -379,7 +393,7 @@ try:
         # Unary + drops column affinity. Match Python's case-sensitive
         # text comparison even for numeric names or NOCASE schemas.
         count_sql = "select count(*)" + query + where + "+s.value collate binary = ?"
-        params = (*limits[2:], args.seq[0])
+        params = (*limits[-2:], args.seq[0])
         cutoff = None
         try:
             if args.last_from is not None:

@@ -2,6 +2,7 @@
 """Exercise the split and pinning logic with tiny CUDA sources. Built executables are never launched."""
 
 from pathlib import Path
+import json
 import runpy
 import tempfile
 import sys
@@ -309,6 +310,62 @@ def reject_unprepared(src, slot, base):
         raise RuntimeError(f"Unprepared reference reached staging or lacked guidance: {result.stderr}")
 
 
+def check_cluster_relink(tmp, src, code):
+    """Changing only the cluster width can leave both .gpu dumps unchanged."""
+    cu = src / "af3/src/af3.cu"
+    base, host, fresh = (tmp / name for name in ("cluster-2", "cluster-host", "cluster-4"))
+    opts = ["--src", src, "--parts", "2"]
+    kernel = "__global__ void __cluster_dims__(2,1,1) clustered(int *p) { p[threadIdx.x]+=1; }"
+    wider = kernel.replace("(2,1,1)", "(4,1,1)")
+    clustered = code.replace("void launch(Param a) {", kernel + """
+void launch(Param a) {
+  clustered<<<8,128>>>(a.p);""")
+
+    def reject(slot, stage):
+        result = sp.run(
+            [sys.executable, "-B", script, "--src", src, "--slot", slot, "--previous", base, "--host-only"],
+            capture_output=True, text=True,
+        )
+        expected = f"Split stopped. {stage} PTX changed. Rebuild the split."
+        if result.returncode != 1 or result.stderr.splitlines()[-1:] != [expected]:
+            raise RuntimeError(f"Expected {stage} PTX rejection, got rc={result.returncode}: {result.stderr}")
+        if (slot / "cf-af3-sp").exists():
+            raise RuntimeError("Changed cluster dimensions reached the host-only link")
+
+    def attributes(slot, width):
+        text = sp.check_output(["cuobjdump", "-elf", slot / "cf-af3-sp"], text=True)
+        sections = re.findall(r"(?ms)^[ \t]*\.nv\.info\._Z9clusteredPi[ \t]*\n(.*?)(?=^[ \t]*\.|\Z)", text)
+        if not sections:
+            raise RuntimeError(f"No clustered kernel metadata in {slot}")
+        for section in sections:
+            values = re.findall(r"Attribute:\s*EIATTR_CTA_PER_CLUSTER\s+Format:\s*EIFMT_SVAL\s+Value:[ \t]*(.*)", section)
+            if len(values) != 1 or [int(v, 0) for v in values[0].split()] != [width, 1, 1]:
+                raise RuntimeError(f"Unexpected EIATTR_CTA_PER_CLUSTER in {slot}: {values}")
+        return len(sections)
+
+    try:
+        cu.write_text(clustered)
+        call(*opts, "--slot", base, "--prepare-host-only")
+        cu.write_text(clustered + 'extern "C" int host_only_sentinel_1(){return 1;}\n')
+        call("--src", src, "--slot", host, "--previous", base, "--host-only")
+        symbols = sp.check_output(["nm", host / "cf-af3-sp"], text=True)
+        if not re.search(r"(?m)^[0-9a-fA-F]+\s+T\s+host_only_sentinel_1$", symbols):
+            raise RuntimeError("Missing host symbol in clustered relink")
+        cu.write_text(clustered.replace(kernel, wider))
+        reject(tmp / "cluster-relink", "Device")
+        call(*opts, "--slot", fresh)
+        if not all((slot / "cf-af3-sp").is_file() for slot in (base, host, fresh)):
+            raise RuntimeError("Missing cluster control binary")
+        # Keep the standalone width at 2. Only the split wrapper sees 4.
+        cu.write_text(clustered.replace(kernel, f"#ifdef SP_LIST\n{wider}\n#else\n{kernel}\n#endif"))
+        reject(tmp / "cluster-wrapper", "Part 0")
+    finally:
+        cu.write_text(code)
+    copies = attributes(base, 2), attributes(host, 2), attributes(fresh, 4)
+    print(f"Cluster checks passed. Widths 2x1x1, 2x1x1, 4x1x1 (base, host, fresh), copies {copies}. "
+          "Host symbol present. Device and Part 0 PTX changes rejected.")
+
+
 def check_overlap_names(tmp, src):
     """An ordinary rename keeps the layout. A by-value cast can change just one include."""
     cu = src / "af3/src/af3.cu"
@@ -405,6 +462,7 @@ void launch(Param a) {
         print(call(*opts, "--slot", base, "--prepare-host-only"))
         print(call("--replay", base))
         check_registration_tail(base, tmp)
+        check_cluster_relink(tmp, src, code)
         pins = (base / ".sp-pin").read_text().splitlines()
         if not any("demoILi3E" in k for k in pins):
             raise RuntimeError("The kernel writing the device global was not pinned on this toolkit")
@@ -439,8 +497,21 @@ void launch(Param a) {
         if (same / ".sp-pin").read_bytes() != (new / ".sp-pin").read_bytes():
             raise RuntimeError("Different pin set")
 
+        # Several test links share identical device images even when their host code differs.
+        # Keep only this run's tiny fixtures, keyed by the complete cubin bytes.
+        listings = {}
+
         def instructions(root, count=12):
-            text = sp.check_output(["cuobjdump", "-sass", str(root / "cf-af3-sp")], text=True)
+            dumps = []
+            with tempfile.TemporaryDirectory(dir=tmp) as folder:
+                sp.check_output(["cuobjdump", "-xelf", "all", str(root.resolve() / "cf-af3-sp")], cwd=folder)
+                for image in sorted(Path(folder).iterdir()):
+                    data = image.read_bytes()
+                    if data not in listings:
+                        listings[data] = sp.check_output(["cuobjdump", "-sass", str(image)], text=True)
+                    dumps.append(listings[data])
+            # Include repeated images so the existing duplicate-name check still applies.
+            text = "\n".join(dumps)
             result = {}
             for part in text.split("Function : ")[1:]:
                 name = part.splitlines()[0].strip()
@@ -526,10 +597,24 @@ void launch(Param a) {
         if "13 template declarations" not in call("--replay", changed):
             raise RuntimeError("New specialization was skipped")
 
+        # Preflight pinned the new demo<12> conservatively. Only demo<3> uses the
+        # device global here. In the next edit both will need it again.
+        before = (changed / ".sp-pin").read_bytes()
+        review = [sys.executable, "-B", here / "warp-pins.py", changed, "--review-main"]
+        report = json.loads(sp.check_output([*review, "report"]))
+        if report["no_direct_marker"] != [k for k in before.decode().split() if "demoILi12E" in k]:
+            raise RuntimeError("Expected only the new specialization in the main-pin report")
+        # The tiny fixture should still give the same hints through the direct fallback.
+        suggested = sp.check_output([*review, "hints", "--review-jobs", "4"])
+        if not report["no_direct_marker"] or suggested != exported:
+            raise RuntimeError("Expected the main-pin hints to retain the original pin")
+        if (changed / ".sp-pin").read_bytes() != before:
+            raise RuntimeError("Main-pin review modified the original split")
+
         # demo<3> was pinned. Its new sibling demo<12> also uses the device global.
         added = (p / "af3.cu").read_text().replace("C==3", "C==3 || C==12")
         (p / "af3.cu").write_text(added)
-        hints.write_bytes(exported)
+        hints.write_bytes(suggested)
         family = tmp / "family.json"
         family.write_bytes(sp.check_output([sys.executable, "-B", here / "export-family.py", base]))
         reference = None
@@ -639,6 +724,12 @@ void update(int s, const int* t) {
         call("--replay", base)
         reject_unprepared(src, tmp / "legacy", base)
         legacy.rename(digest)
+        for key in ("FULL_PTX", "P0_PTX"):
+            stamp = digest.with_name(runpy.run_path(str(script))[key])
+            saved = stamp.read_bytes()
+            stamp.unlink()
+            reject_unprepared(src, tmp / ("missing-" + key), base)
+            stamp.write_bytes(saved)
         check_missing_digest(src, tmp / "missing-fresh", base)
         ho_ok = tmp / "host-only-ok"
         ho_out = call("--src", src, "--slot", ho_ok, "--previous", base, "--host-only")

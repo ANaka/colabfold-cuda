@@ -1359,6 +1359,8 @@ inline int stLateFor(int n, bool fp8, bool lag) {
   if (!hasEnv && !hasMin && !hasMax && fp8 && n >= 385 && n <= 448) return 6;
   if (n < minN || n > maxN) return 0;
   if (hasEnv) return stLateEnv();
+  // (@claude / @chatgpt: 16-bit non-lag QT10 (577..640) arm 6 forks after incoming tin90K; preserves lag, 8-bit, and explicit env overrides)
+  if (!fp8 && !lag && n >= 577 && n <= 640) return 6;
   // (@Danialgharaie: QT10 arm 2 forks before row attention; @tlpinney PR #331: 16-bit extends arm 2 to 700..832 when lag is active)
   return ((n >= 577 && n <= 640) || (!fp8 && lag && n >= 700 && n <= 832)) ? 2 : 5;
 }

@@ -287,15 +287,24 @@ static int parseApproxFlag(const char* s, int& lv) {
   if (!strcmp(s, "--approx")) { lv = 1; return 1; }
   if (!strncmp(s, "--approx=", 9)) {
     const char* v = s + 9;
-    if ((v[0] == '0' || v[0] == '1' || v[0] == '2') && v[1] == '\0') { lv = v[0] - '0'; return 1; }
-    fprintf(stderr, "Error: invalid %s (expected --approx, --approx=0, --approx=1, or --approx=2)\n", s);
+    if ((v[0] == '0' || v[0] == '1' || v[0] == '2' || v[0] == '3') && v[1] == '\0') { lv = v[0] - '0'; return 1; }
+    fprintf(stderr, "Error: invalid %s (expected --approx, --approx=0, --approx=1, --approx=2, or --approx=3)\n", s);
+    return -1;
+  }
+  return 0;
+}
+
+static int parseTomaFlag(const char* s) {
+  if (!strcmp(s, "--toma")) return 1;
+  if (!strncmp(s, "--toma=", 7)) {
+    fprintf(stderr, "Error: invalid %s (--toma takes no value)\n", s);
     return -1;
   }
   return 0;
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx[=0|1|2]] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--no-fp8] [--approx[=0|1|2|3]] [--toma] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair) - 8x for a fold that qualifies,
   // chosen again for every input (runInput: SHORT_PAIR_FAST_TIMES)
   SHORT_PAIR_TIMES = 18;
@@ -332,6 +341,7 @@ static int foldMain(int argc, char** argv) {
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted);
   // --approx[=0|1|2] enables additional software math approximations (independent of 8/16-bit, mutually exclusive with --exact when > 0)
   int approxLv = 0;
+  bool tomaOn = false;
   { bool ex = false, fa = false, apPos = false;
     for (int i = 2; i < argc; ++i) {
       ex |= !strcmp(argv[i], "--exact");
@@ -340,14 +350,20 @@ static int foldMain(int argc, char** argv) {
       const int pr = parseApproxFlag(argv[i], lv);
       if (pr < 0) return 1;
       if (pr > 0) { approxLv = lv; apPos |= (lv > 0); }
+      const int tr = parseTomaFlag(argv[i]);
+      if (tr < 0) return 1;
+      if (tr > 0) tomaOn = true;
     }
     if (ex && fa) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
     if (ex && apPos) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
+    if (ex && tomaOn) { fprintf(stderr, "Error: --exact and --toma cannot be combined\n"); return 1; }
+    if (tomaOn && approxLv < 2) { fprintf(stderr, "Error: --toma requires --approx=2 or --approx=3 (no silent promotion)\n"); return 1; }
     if (!ex) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
   lfmath::setApproxLevel(approxLv);
+  lfmath::setToma(tomaOn);
   for (int i = 2; i < argc; ++i) {
     int approxTmp = 0;
-    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact") || parseApproxFlag(argv[i], approxTmp) > 0) {}   // (above)
+    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact") || parseApproxFlag(argv[i], approxTmp) > 0 || parseTomaFlag(argv[i]) > 0) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strncmp(argv[i], "--d320=", 7)) dgemm90::D320 = atoi(argv[i] + 7);   // 320x128 out/down tile at 16a2 M 6337..7040; default 1; 0 = the 192x256 tile
     else if (!strncmp(argv[i], "--n96-prew=", 11)) {
@@ -556,7 +572,9 @@ static int foldMain(int argc, char** argv) {
   printf("loaded %zu entries in %.1f s; %d tokens%s\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
          (int)M.meta("batch.tokens"),
-         lfmath::approxLevel() >= 2 ? " (--approx=2)" : (lfmath::allowApprox() ? " (--approx)" : ""));
+         lfmath::approxLevel() >= 3 ? (lfmath::allowToma() ? " (--approx=3 --toma)" : " (--approx=3)")
+       : (lfmath::approxLevel() >= 2 ? (lfmath::allowToma() ? " (--approx=2 --toma)" : " (--approx=2)")
+       : (lfmath::allowApprox() ? " (--approx)" : "")));
 
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
@@ -793,6 +811,8 @@ static int foldMain(int argc, char** argv) {
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
+  const float* confPaePin = nullptr;
+  const float* confTmPin = nullptr;
   std::vector<float> x, bestContact;
   std::vector<std::string> ranking;
   FrameStreamer frames;
@@ -838,7 +858,7 @@ static int foldMain(int argc, char** argv) {
     if (gi == 0 && !pvRedo) {
       foldStart = std::chrono::steady_clock::now(); pvRedone = 0;
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
-      conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
+      conf = ConfidenceOut{}; confPaePin = confTmPin = nullptr; x.clear(); bestContact.clear(); ranking.clear();
     }
     if (gi == 0 && !pvRedo) { zWide = false; trunkLatch = trunkFull = 0; fl90::PV_BLK_SAFE = -1; }
     const bool groupHold = fl90::PV_HACC_OFF;      // (#875: this group's second run, or a later seed after one: the overflow flag is not read any more)
@@ -957,19 +977,23 @@ static int foldMain(int argc, char** argv) {
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false, skipLateGraph = false;     // (a capture is sized by an eager recycle pass before it)
+    bool msaLateNow = false;
+    bool msaLateLogged = false;
     lfmath::TRUNK_COARSE = false;
-    if (confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: the padded operand planes may have served the head at its merged length)
+    if (GEOM_N != 0 || confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: flush padded operand planes after any prior merged confidence head, even if --toma is now off)
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
-    // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; AF3_TRIA_KG=0 off, default 4 under --approx=2)
+    // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
     // Prior credit: PLUMB issue #2, AZ-AGY #841, @hat8 #866 a77065a4 (segLen >= 2 termini preservation).
     {
       fl90::TRI_KEY_PLAN.ready = false;
+      fl90::TRI_KEY_PLAN.fusedReady = false;
+      fl90::TRI_KEY_PASS = false;
       fl90::TRI_KEY_CALLS = 0;
-      const int tkG = fl90::triKeyGroupEnv();
+      int tkG = fl90::triKeyGroupFor(t.n);
       const int tkMinN = getenv("AF3_TRIA_MIN_N") ? atoi(getenv("AF3_TRIA_MIN_N")) : (fp8TriHopper() ? 577 : rnd16Min());
       const bool tkLenOk = t.n >= tkMinN && (!fp8TriHopper() || t.n <= fl90::flFastMax(true));
       if (tkG > 0 && fast && !trunkRedo && !pvRedo && !sharded(t) &&
-          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && tkLenOk) {
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowReducedWork() && tkLenOk) {
         const int n = t.n;
         const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
         const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
@@ -988,32 +1012,55 @@ static int foldMain(int argc, char** argv) {
           if (isMod && isMod[i]) return false;
           return true;
         };
-        std::vector<int> h_m0, h_m1;
-        h_m0.reserve(n); h_m1.reserve(n);
-        if (tkG == 1) {
-          for (int i = 0; i < n; ++i) { h_m0.push_back(i); h_m1.push_back(i); }
-        } else if (asymId) {
-          int i = 0;
-          while (i < n) {
-            if (!isStdProt(i)) { h_m0.push_back(i); h_m1.push_back(i); ++i; continue; }
-            int segEnd = i + 1;
-            const int chain = asymId[i];
-            while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == chain) ++segEnd;
-            const int segLen = segEnd - i;
-            int p = i, pEnd = segEnd;
-            // (@hat8 #866 a77065a4: segLen >= 2 preserves termini on 2- and 3-residue segments too)
-            if (segLen >= 2) { h_m0.push_back(p); h_m1.push_back(p); ++p; pEnd = segEnd - 1; }
-            while (tkG > 2 && p + tkG <= pEnd) { h_m0.push_back(p); h_m1.push_back(p + tkG - 1); p += tkG; }
-            while (p + 1 < pEnd) { h_m0.push_back(p); h_m1.push_back(p + 1); p += 2; }
-            while (p < segEnd) { h_m0.push_back(p); h_m1.push_back(p); ++p; }
-            i = segEnd;
-          }
-        }
-        int km = (int)h_m0.size();
         const int origTiles = (n + 63) / 64;
         const int lastOrig = (n - 1) % 64 + 1;
         const int lastW = (lastOrig <= 16) ? 16 : (lastOrig <= 32) ? 32 : (lastOrig <= 48) ? 48 : 64;
-        const int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
+        auto buildSorted = [&](int gWant, std::vector<int>& m0, std::vector<int>& m1) {
+          m0.clear(); m1.clear();
+          m0.reserve(n); m1.reserve(n);
+          if (gWant == 1) {
+            for (int i = 0; i < n; ++i) { m0.push_back(i); m1.push_back(i); }
+          } else if (asymId) {
+            int i = 0;
+            while (i < n) {
+              if (!isStdProt(i)) { m0.push_back(i); m1.push_back(i); ++i; continue; }
+              int segEnd = i + 1;
+              const int chain = asymId[i];
+              while (segEnd < n && isStdProt(segEnd) && asymId[segEnd] == chain) ++segEnd;
+              const int segLen = segEnd - i;
+              int p = i, pEnd = segEnd;
+              if (segLen >= 2) { m0.push_back(p); m1.push_back(p); ++p; pEnd = segEnd - 1; }
+              while (gWant >= 8 && p + 8 <= pEnd) { m0.push_back(p); m1.push_back(p + 7); p += 8; }
+              while (gWant >= 4 && p + 4 <= pEnd) { m0.push_back(p); m1.push_back(p + 3); p += 4; }
+              while (p + 1 < pEnd) { m0.push_back(p); m1.push_back(p + 1); p += 2; }
+              while (p < segEnd) { m0.push_back(p); m1.push_back(p); ++p; }
+              i = segEnd;
+            }
+          }
+        };
+        std::vector<int> h_m0, h_m1;
+        buildSorted(tkG, h_m0, h_m1);
+        int km = (int)h_m0.size();
+        int tM = (tkG == 1) ? origTiles : (1 + (std::max(0, km - lastW) + 63) / 64);
+        // (ChatGPT 05:51 / 06:08 break-even guard: fall back G=8 -> G=4 if tM < 3, or in auto mode if G=8 saves < 2 tiles vs G=4)
+        bool dropG8 = (tkG == 8 && tM < 3);
+        if (tkG == 8 && !dropG8 && !fl90::triKeyExplicitEnv()) {
+          std::vector<int> m0_4, m1_4;
+          buildSorted(4, m0_4, m1_4);
+          const int km4 = (int)m0_4.size();
+          const int tM4 = 1 + (std::max(0, km4 - lastW) + 63) / 64;
+          if (tM4 - tM < 2) {
+            tkG = 4;
+            h_m0.swap(m0_4); h_m1.swap(m1_4);
+            km = km4; tM = tM4;
+          }
+        }
+        if (dropG8) {
+          tkG = 4;
+          buildSorted(tkG, h_m0, h_m1);
+          km = (int)h_m0.size();
+          tM = 1 + (std::max(0, km - lastW) + 63) / 64;
+        }
         // (ChatGPT #1223b review: at fixed tM, peel merged groups back toward 1:1 from termini inward until km fits cap = (tM-1)*64 + lastW;
         //  gives more exact tokens at zero extra tile cost and guarantees the last tile is never all-padding)
         if (tkG >= 2 && km > 0 && tM >= 3 && tM < origTiles) {
@@ -1068,6 +1115,150 @@ static int foldMain(int argc, char** argv) {
           CK(cudaMemcpyAsync(pl.d_m0, h_m0.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
           CK(cudaMemcpyAsync(pl.d_m1, h_m1.data(), (size_t)km * sizeof(int), cudaMemcpyHostToDevice, STREAM));
           pl.n = n; pl.km = km; pl.kg = tkG; pl.ready = true;
+          pl.fusedReady = false;
+          // (#1223b Stage 2/3: build permuted fused-producer plan for G=4 or G=8; G=8 pairs even/odd tiles into disjoint uint2 V8T halves)
+          if ((tkG == 4 || tkG == 8) && fl90::triKeyFuseEnv() && asymId && origTiles >= 6) {
+            std::vector<int> h_tileSlot(origTiles, -1), regTiles, irregTiles;
+            regTiles.reserve(origTiles); irregTiles.reserve(origTiles);
+            for (int t = 0; t < origTiles; ++t) {
+              const int k0 = t * 64, k1 = k0 + 64;
+              bool reg = (k1 <= n && k0 > 0 && k1 < n);
+              if (reg) {
+                const int ch = asymId[k0];
+                if (!isStdProt(k0 - 1) || asymId[k0 - 1] != ch || !isStdProt(k1) || asymId[k1] != ch) reg = false;
+                for (int k = k0; k < k1 && reg; ++k) if (!isStdProt(k) || asymId[k] != ch) reg = false;
+              }
+              if (reg) { h_tileSlot[t] = (int)regTiles.size(); regTiles.push_back(t); }
+              else     { h_tileSlot[t] = -1 - (int)irregTiles.size(); irregTiles.push_back(t); }
+            }
+            if (tkG == 8 && (regTiles.size() & 1u) != 0u) {
+              const int moved = regTiles.back();
+              regTiles.pop_back();
+              h_tileSlot[moved] = -1 - (int)irregTiles.size();
+              irregTiles.push_back(moved);
+            }
+            const int nReg = (int)regTiles.size(), nIrreg = (int)irregTiles.size();
+            const int regPerTile = (tkG == 8) ? 8 : 16;
+            const int regKm = regPerTile * nReg;
+            if (nReg >= 4 && nIrreg >= 1) {
+              std::vector<int> h_fm0(regKm), h_fm1(regKm), h_im0(regKm, -1), h_im1(regKm, -1);
+              if (tkG == 4) {
+                for (int r = 0; r < nReg; ++r) {
+                  const int j0 = regTiles[r] * 64;
+                  for (int x = 0; x < 16; ++x) {
+                    const int out = 2 * (x >> 2) + (x & 1) + 8 * ((x >> 1) & 1);
+                    h_fm0[16 * r + out] = j0 + 4 * x;
+                    h_fm1[16 * r + out] = j0 + 4 * x + 3;
+                  }
+                }
+              } else {
+                for (int r = 0; r < nReg; ++r) {
+                  const int j0 = regTiles[r] * 64;
+                  const int chunkBase = 16 * (r >> 1);
+                  for (int x = 0; x < 8; ++x) {
+                    const int out = (r & 1) * 4 + (x >> 1) + 8 * (x & 1);
+                    h_fm0[chunkBase + out] = j0 + 8 * x;
+                    h_fm1[chunkBase + out] = j0 + 8 * x + 7;
+                  }
+                }
+              }
+              for (int ir = 0; ir < nIrreg; ++ir) {
+                const int lo = irregTiles[ir] * 64, hi = std::min(n, lo + 64);
+                int i = lo;
+                while (i < hi) {
+                  if (!isStdProt(i)) {
+                    h_fm0.push_back(i); h_fm1.push_back(i);
+                    h_im0.push_back(ir * 64 + (i - lo)); h_im1.push_back(ir * 64 + (i - lo));
+                    ++i; continue;
+                  }
+                  int segEnd = i + 1;
+                  const int ch = asymId[i];
+                  while (segEnd < hi && isStdProt(segEnd) && asymId[segEnd] == ch) ++segEnd;
+                  int p = i, pEnd = segEnd;
+                  // Preserve chain termini 1:1 (@hat8 #866)
+                  const bool isStart = (i == 0 || !isStdProt(i - 1) || asymId[i - 1] != ch);
+                  const bool isEnd   = (segEnd == n || !isStdProt(segEnd) || asymId[segEnd] != ch);
+                  if (isStart && p < pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+                    ++p;
+                  }
+                  if (isEnd && p < pEnd) --pEnd;
+                  while (tkG >= 8 && p + 8 <= pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p + 7);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 7 - lo));
+                    p += 8;
+                  }
+                  while (p + 4 <= pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p + 3);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 3 - lo));
+                    p += 4;
+                  }
+                  while (p + 1 < pEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p + 1);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p + 1 - lo));
+                    p += 2;
+                  }
+                  while (p < segEnd) {
+                    h_fm0.push_back(p); h_fm1.push_back(p);
+                    h_im0.push_back(ir * 64 + (p - lo)); h_im1.push_back(ir * 64 + (p - lo));
+                    ++p;
+                  }
+                  i = segEnd;
+                }
+              }
+              int kmF = (int)h_fm0.size();
+              const int tMF = 1 + (std::max(0, kmF - lastW) + 63) / 64;
+              if (tMF >= 3 && tMF <= tM) {
+                // Peel boundary groups toward 1:1 to fill capKmF = min(n, (tMF-1)*64 + lastW)
+                const int capKmF = std::min(n, (tMF - 1) * 64 + lastW);
+                int slackF = capKmF - kmF;
+                if (slackF > 0 && kmF > regKm) {
+                  std::vector<int> nfm0(h_fm0.begin(), h_fm0.begin() + regKm);
+                  std::vector<int> nfm1(h_fm1.begin(), h_fm1.begin() + regKm);
+                  std::vector<int> nim0(h_im0.begin(), h_im0.begin() + regKm);
+                  std::vector<int> nim1(h_im1.begin(), h_im1.begin() + regKm);
+                  for (int g = regKm; g < kmF; ++g) {
+                    const int a = h_fm0[g], b = h_fm1[g], ia = h_im0[g], cnt = b - a + 1;
+                    const int gain = std::min(slackF, cnt - 1);
+                    slackF -= gain;
+                    if (gain == 0) {
+                      nfm0.push_back(a); nfm1.push_back(b); nim0.push_back(ia); nim1.push_back(ia + cnt - 1);
+                    } else if (gain == cnt - 1) {
+                      for (int k = 0; k < cnt; ++k) { nfm0.push_back(a + k); nfm1.push_back(a + k); nim0.push_back(ia + k); nim1.push_back(ia + k); }
+                    } else {
+                      for (int k = 0; k < gain; ++k) { nfm0.push_back(a + k); nfm1.push_back(a + k); nim0.push_back(ia + k); nim1.push_back(ia + k); }
+                      nfm0.push_back(a + gain); nfm1.push_back(b); nim0.push_back(ia + gain); nim1.push_back(ia + cnt - 1);
+                    }
+                  }
+                  h_fm0.swap(nfm0); h_fm1.swap(nfm1); h_im0.swap(nim0); h_im1.swap(nim1);
+                  kmF = (int)h_fm0.size();
+                }
+                if ((size_t)origTiles > pl.tileCap) {
+                  if (pl.d_tileSlot) CK(cudaFree(pl.d_tileSlot));
+                  CK(cudaMalloc(&pl.d_tileSlot, (size_t)origTiles * sizeof(int)));
+                  pl.tileCap = (size_t)origTiles;
+                }
+                if ((size_t)kmF > pl.fCap) {
+                  if (pl.d_fm0) CK(cudaFree(pl.d_fm0));
+                  if (pl.d_fm1) CK(cudaFree(pl.d_fm1));
+                  if (pl.d_irregM0) CK(cudaFree(pl.d_irregM0));
+                  if (pl.d_irregM1) CK(cudaFree(pl.d_irregM1));
+                  CK(cudaMalloc(&pl.d_fm0, (size_t)kmF * sizeof(int)));
+                  CK(cudaMalloc(&pl.d_fm1, (size_t)kmF * sizeof(int)));
+                  CK(cudaMalloc(&pl.d_irregM0, (size_t)kmF * sizeof(int)));
+                  CK(cudaMalloc(&pl.d_irregM1, (size_t)kmF * sizeof(int)));
+                  pl.fCap = (size_t)kmF;
+                }
+                CK(cudaMemcpyAsync(pl.d_tileSlot, h_tileSlot.data(), (size_t)origTiles * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_fm0, h_fm0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_fm1, h_fm1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_irregM0, h_im0.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                CK(cudaMemcpyAsync(pl.d_irregM1, h_im1.data(), (size_t)kmF * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+                pl.nReg = nReg; pl.nIrreg = nIrreg; pl.tM = tMF; pl.kmFused = kmF; pl.fusedReady = true;
+              }
+            }
+          }
           // Pre-size pooling buffers before pass-1 CUDA graph capture
           const size_t n4 = (size_t)((n + 3) & ~3);
           const size_t kvNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)tM * 16384u) : (n4 * (size_t)tM * 32768u);
@@ -1075,6 +1266,10 @@ static int foldMain(int argc, char** argv) {
           const size_t bNeed = (size_t)4 * (size_t)std::max(n, tM * 64) * strideMax * sizeof(half);
           (void)fl90::triKeyScratch(0, kvNeed);
           (void)fl90::triKeyScratch(1, bNeed);
+          if (pl.fusedReady) {
+            const size_t irrNeed = fp8TriHopper() ? (4u * (n4 >> 2) * (size_t)pl.nIrreg * 16384u) : (n4 * (size_t)pl.nIrreg * 32768u);
+            (void)fl90::v8tScratch(0, irrNeed);
+          }
         }
       }
     }
@@ -1086,9 +1281,16 @@ static int foldMain(int argc, char** argv) {
         const bool coarseEligible = (hiEff > cr.first) && fast && !trunkRedo && !pvRedo && !sharded(t) &&
                                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && t.n >= coarseMinN;
         const bool wantC = coarseEligible && pass >= cr.first && pass < hiEff;
+        const auto tkr = fl90::triKeyRangeEnv();
+        const int tkLo = (tkr.first >= 0) ? tkr.first : cr.first;
+        const int tkHiRaw = (tkr.first >= 0) ? tkr.second : cr.second;
+        const int tkHiEff = (tkHiRaw > tkLo) ? std::min(tkHiRaw, std::max(0, lastPass + 1 - (11 - tkHiRaw))) : 0;
+        const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
+        const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         if (pass == 0) {
           lfmath::TRUNK_COARSE = wantC;
-        } else if (wantC != lfmath::TRUNK_COARSE) {
+          fl90::TRI_KEY_PASS = wantTK;
+        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS) {
           if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
             CK(cudaDeviceSynchronize());
             if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
@@ -1096,12 +1298,13 @@ static int foldMain(int argc, char** argv) {
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-            lfmath::TRUNK_COARSE = false; goto trunkAgain;
+            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; goto trunkAgain;
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
           if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
           lfmath::TRUNK_COARSE = wantC;
-          if (!wantC && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
+          fl90::TRI_KEY_PASS = wantTK;
+          if (!wantC && !wantTK && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
           } else if (fp8TriHopper() || trunkCoarseWeightsDiffer()) {
             recycledEagerly = false;
@@ -1114,6 +1317,25 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+      t.S = t.Sfull;
+      const bool msaLateNormal = fast && !trunkRedo && !pvRedo && !zWide && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+      {
+        const bool wantMsaLate = msaLate::wantPass(t, pass, msaLateNormal);
+        msaLate::configure(t, pass, msaLateNormal);
+        if (wantMsaLate && t.msaLateS < t.Sfull && !msaLateLogged) {
+          printf("trunk: late MSA reduction active (--approx=3): pass %d..%d using %d/%d rows (keep %d)\n",
+                 pass, lastPass, t.msaLateS, t.Sfull, t.msaLateKeep);
+          msaLateLogged = true;
+        }
+        if (pass == 0) {
+          msaLateNow = wantMsaLate;
+        } else if (wantMsaLate != msaLateNow) {
+          if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
+          if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+          msaLateNow = wantMsaLate;
+          if (t.msaLateS < 256) recycledEagerly = false;
+        }
+      }
       opm0::pass(t, pass, lastPass);    // (fable #894: a first pass forgets an earlier run's kept update; the last pass keeps none)
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       triP8OnPass(pass);
@@ -1155,6 +1377,7 @@ static int foldMain(int argc, char** argv) {
           // (fable #727, AF3_TC_I8: pass 1 measures the int8 contraction's ranges on the e4m3 forms, so it runs eagerly and pass 2 -
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
+          (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
@@ -1218,10 +1441,12 @@ static int foldMain(int argc, char** argv) {
       afterPass(pass); if (converged(pass)) break;
     }
     lfmath::TRUNK_COARSE = false;
+    fl90::TRI_KEY_PASS = false;
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
     fl90::TRI_KEY_PLAN.ready = false;
+    fl90::TRI_KEY_PLAN.fusedReady = false;
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
@@ -1602,7 +1827,7 @@ static int foldMain(int argc, char** argv) {
     // group, then of the fold: the first of equals, as one loop over all of them chose).
     std::vector<std::string> gLines, gRanking;
     double gBestScore = -1e30; int gBest = 0; uint64_t gBestSeed = 0; StructureScores gBestSS{ false, 0.0 };
-    ConfidenceOut gConf; std::vector<float> gX;
+    ConfidenceOut gConf; const float* gPaePin = nullptr; const float* gTmPin = nullptr; std::vector<float> gX;
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
@@ -1700,7 +1925,7 @@ static int foldMain(int argc, char** argv) {
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
     if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
-      releaseScratch({ "pre.", "toma." });
+      releaseScratch({ "pre.", "toma.", "atoma." });
       df.preSingle = df.preSnProj = nullptr;
     } else if (df.preSingle) {
       df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)
@@ -1842,6 +2067,7 @@ static int foldMain(int argc, char** argv) {
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; std::future<StructureScores> scoring;
+                        bool pairsDeferred = false;
                         ~SampleDone() { if (scoring.valid()) scoring.wait(); } };   // (fable #705: as std::async's future did)
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
@@ -1918,6 +2144,7 @@ static int foldMain(int argc, char** argv) {
         });
       CifPrerender cifPre;
       if (pool && haveOrder && cifTpl.ok && cifTpl.withB && cifPath(dp->path)) cifPre = cifPrerender(cifTpl, writtenCoordinates(dp->xk));
+      static const bool deferPairs = !(getenv("AF3_DEFER_PAIRS") && !atoi(getenv("AF3_DEFER_PAIRS")));
       confidenceWait(*slot);
       // (a thread's start is ~100 us: without the pool, below 256 tokens these three run where their results are asked
       // for - the PAE's text in the file's thread, the two reductions in this one - and from 256 on threads of their
@@ -1932,7 +2159,8 @@ static int foldMain(int argc, char** argv) {
       std::future<std::vector<double>> paeMinF;
       matrixjson::WaitAll waitReductions(paeF, chainsF, paeMinF);
       paeF = go([slot, n] {
-        return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536));
+        const int cap = (matrixjson::fastRenderOn() && n >= 1100) ? 16 : 8;
+        return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536, cap));
       });
       // (the summary's chain scores and PAE minima: two n x n passes, 6 ms of 1,400 tokens' summary, from the head's
       // planes where they landed)
@@ -1964,7 +2192,12 @@ static int foldMain(int argc, char** argv) {
         }
         return cifTpl.order;
       });
-      confidenceFinishPairs(*slot, dp->ck);
+      if (deferPairs) {
+        confidenceFinishTmOnly(*slot, dp->ck);
+        dp->pairsDeferred = true;
+      } else {
+        confidenceFinishPairs(*slot, dp->ck);
+      }
       std::vector<size_t> written;
       if (!haveOrder) { written = structF.get(); confFile(written); }
       const ptm::Chains chainScores = chainsF.get();
@@ -1973,7 +2206,7 @@ static int foldMain(int argc, char** argv) {
       dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
       writeConfidencesSummary(dp->path, haveOrder ? knownOrder : written, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm,
                               contact, dp->ck.ptm, dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                              maxContactPtr, &chainScores, &paeMin);
+                              maxContactPtr, &chainScores, &paeMin, dp->pairsDeferred && slot->pairs > 0);
       if (fileF.valid()) fileF.get();
       if (haveOrder && structF.get() != knownOrder) {
         fprintf(stderr, "%s: the structure's record order is not the one its confidences were written in\n", dp->path.c_str()); lfExit(1);
@@ -2287,6 +2520,7 @@ static int foldMain(int argc, char** argv) {
       fl90::PV_HACC_OFF = true; ++pvRedone;
       break;                         // (#773: the group's later batches are not run; the whole group runs again)
     }
+    int batchBestDeferredSlot = -1;
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before - held for the group, #773)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -2300,6 +2534,17 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > gBestScore || gX.empty()) {
         gBestScore = dp->score; gBest = dp->sk; gBestSeed = dp->sd; gConf = std::move(dp->ck); gX = std::move(dp->xk); gBestSS = dp->ss;
+        batchBestDeferredSlot = dp->pairsDeferred ? dp->k : -1;
+        gPaePin = gTmPin = nullptr;
+      }
+    }
+    if (batchBestDeferredSlot >= 0) {
+      // Single-batch last-group fold: confSlots stays untouched until writeConfidences(out) below, so read pin directly.
+      if (lastGroup && c0 + perBatch >= runs.size()) {
+        gPaePin = confidencePae(confSlots[batchBestDeferredSlot]);
+        gTmPin = confidenceChainTerm(confSlots[batchBestDeferredSlot]);
+      } else {
+        confidenceCopyPairs(confSlots[batchBestDeferredSlot], gConf);
       }
     }
     }
@@ -2310,6 +2555,7 @@ static int foldMain(int argc, char** argv) {
       for (auto& r : gRanking) ranking.push_back(std::move(r));
       if (!gX.empty() && (gBestScore > bestScore || x.empty())) {
         bestScore = gBestScore; best = gBest; bestSeed = gBestSeed; conf = std::move(gConf); x = std::move(gX); bestSS = gBestSS;
+        confPaePin = gPaePin; confTmPin = gTmPin;
         bestHere = true;
       }
     }
@@ -2333,7 +2579,8 @@ static int foldMain(int argc, char** argv) {
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-      fclose(rf);
+      const bool bad = ferror(rf) != 0;
+      if (fclose(rf) != 0 || bad) { fprintf(stderr, "Error: cannot write %s_ranking_scores.csv\n", stem.c_str()); lfExit(1); }
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
@@ -2345,8 +2592,14 @@ static int foldMain(int argc, char** argv) {
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
-    if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    if (out != "/dev/null") {
+      if (conf.pae.empty() && confPaePin)
+        writeConfidencesRaw(out, order, t.n, dense, conf.plddt, confPaePin, confTmPin, bestContact, conf.ptm,
+                            conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+      else
+        writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+                         conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    }
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
@@ -2388,6 +2641,7 @@ static int foldMain(int argc, char** argv) {
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const int approx0 = approxLv;
+    const bool toma0 = tomaOn;
     const std::string msaDraw0 = MSA_DRAW;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
@@ -2396,9 +2650,10 @@ static int foldMain(int argc, char** argv) {
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear();
       lfmath::setApproxLevel(approx0);
+      lfmath::setToma(toma0);
       fl90::resetJobPvHacc();
       bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false;
-      bool jobExactFlag = false, jobFastFlag = false, jobApproxPos = false;
+      bool jobExactFlag = false, jobFastFlag = false, jobApproxPos = false, jobTomaFlag = false;
       int jobApprox = -1;
       seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
@@ -2406,6 +2661,7 @@ static int foldMain(int argc, char** argv) {
         const int pr = parseApproxFlag(f.c_str(), lv);
         if (pr < 0) return 1;
         if (pr > 0) { jobApprox = lv; jobApproxPos |= (lv > 0); }
+        else if (int tr = parseTomaFlag(f.c_str())) { if (tr < 0) return 1; jobTomaFlag = true; }
         else if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { samples = atoi(f.c_str() + 10); setS = true; }
         else if (!f.compare(0, 8, "--steps=")) { steps = atoi(f.c_str() + 8); setSteps = true; }
@@ -2435,17 +2691,29 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order, --approx[=0|1|2]); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, --approx[=0|1|2|3], --toma); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
       if (jobExactFlag && jobFastFlag) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
       if (jobExactFlag && jobApproxPos) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
+      if (jobExactFlag && jobTomaFlag) { fprintf(stderr, "Error: --exact and --toma cannot be combined\n"); return 1; }
       if (jobApproxPos && !fast) {
         fprintf(stderr, "Error: --approx: this server folds on the float32 (--exact) path - start one without --exact for --approx\n");
         return 1;
       }
-      lfmath::setApproxLevel(jobApprox >= 0 ? jobApprox : approx0);
+      const int effApprox = jobApprox >= 0 ? jobApprox : approx0;
+      const bool effToma = jobTomaFlag || toma0;
+      if (effToma && !fast) {
+        fprintf(stderr, "Error: --toma: this server folds on the float32 (--exact) path - start one without --exact for --toma\n");
+        return 1;
+      }
+      if (effToma && effApprox < 2) {
+        fprintf(stderr, "Error: --toma requires --approx=2 or --approx=3 (no silent promotion)\n");
+        return 1;
+      }
+      lfmath::setApproxLevel(effApprox);
+      lfmath::setToma(effToma);
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
@@ -2458,6 +2726,7 @@ static int foldMain(int argc, char** argv) {
       freeTrunk(t); CHIRALITY = Chirality{};
       forgetEntries(M.unload(seg));
       lfmath::setApproxLevel(approx0);
+      lfmath::setToma(toma0);
       fl90::resetJobPvHacc();
       return code;
     });
@@ -2487,12 +2756,14 @@ static int foldMain(int argc, char** argv) {
 int main(int argc, char** argv) {
   // Validate mutually exclusive mode flags and client-side --no-fp8 before processSettings(), mg::launch(), or standalone::main().
   {
-    bool hasExact = false, hasFast = false, hasApproxPos = false, hasServer = false, hasNoFp8 = false;
+    bool hasExact = false, hasFast = false, hasApproxPos = false, hasApprox = false, hasToma = false, hasServer = false, hasNoFp8 = false;
+    int mainApproxLv = 0;
     for (int i = 1; i < argc; ++i) {
       int lv = 0;
       const int pr = parseApproxFlag(argv[i], lv);
       if (pr < 0) return 1;
-      if (pr > 0) hasApproxPos |= (lv > 0);
+      if (pr > 0) { hasApprox = true; mainApproxLv = lv; hasApproxPos |= (lv > 0); }
+      else if (int tr = parseTomaFlag(argv[i])) { if (tr < 0) return 1; hasToma = true; }
       else if (!strcmp(argv[i], "--exact")) hasExact = true;
       else if (!strcmp(argv[i], "--fast")) hasFast = true;
       else if (!strncmp(argv[i], "--server=", 9)) hasServer = true;
@@ -2500,6 +2771,11 @@ int main(int argc, char** argv) {
     }
     if (hasExact && hasFast) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
     if (hasExact && hasApproxPos) { fprintf(stderr, "Error: --exact and --approx cannot be combined (give one)\n"); return 1; }
+    if (hasExact && hasToma) { fprintf(stderr, "Error: --exact and --toma cannot be combined\n"); return 1; }
+    if (hasToma && ((!hasServer && mainApproxLv < 2) || (hasServer && hasApprox && mainApproxLv < 2))) {
+      fprintf(stderr, "Error: --toma requires --approx=2 or --approx=3 (no silent promotion)\n");
+      return 1;
+    }
     if (hasServer && hasNoFp8) {
       fprintf(stderr, "Error: --no-fp8 is a server startup precision setting and cannot be sent per job via --server= (start a server with --no-fp8)\n");
       return 1;

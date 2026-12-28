@@ -845,27 +845,51 @@ inline void foldDualOutputs() {
 // j, and over the other chains' - are summed in j order in ONE pass of its row, rows on a few threads; the best and the
 // NaN rule are then taken in row order as the serial loop took them, so the scores are the same doubles.
 // AF3_HOST_PAR=0: one thread)
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline void confidenceTmRows(const float* term, const float* seq, const int* asym, const char* frame,
+                             int n, int i0, int i1, bool singleChain, bool allSeqLive, double* mean, char* has) {
+  if (singleChain && allSeqLive) {
+    for (int i = i0; i < i1; ++i) {
+      if (!frame[i]) continue;
+      double tot = 0;
+      const float* row = term + (size_t)i * n;
+      for (int j = 0; j < n; ++j) tot += row[j];
+      if (n) { has[(size_t)i * 2] = 1; mean[(size_t)i * 2] = tot / n; }
+    }
+    return;
+  }
+  for (int i = i0; i < i1; ++i) {
+    if (!frame[i] || !(seq[i] > 0)) continue;
+    double tot = 0, totX = 0; int cnt = 0, cntX = 0;
+    const float* row = term + (size_t)i * n;
+    const int ai = asym[i];
+    for (int j = 0; j < n; ++j) {
+      if (!(seq[j] > 0)) continue;
+      const float v = row[j];
+      tot += v; ++cnt;
+      if (ai != asym[j]) { totX += v; ++cntX; }
+    }
+    if (cnt) { has[(size_t)i * 2] = 1; mean[(size_t)i * 2] = tot / cnt; }
+    if (cntX) { has[(size_t)i * 2 + 1] = 1; mean[(size_t)i * 2 + 1] = totX / cntX; }
+  }
+}
 inline void confidenceTm(ConfidenceOut& out, const float* term, std::vector<float> chain, const float* seqMask, int n,
                          const float* hostSeq = nullptr) {
   std::vector<float> seqBuf;
   const float* seq = hostSeq ? hostSeq : hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
   const std::vector<char> frame = tokenFrameMask(n);
+  bool singleChain = true, allSeqLive = true;
+  for (int j = 0; j < n; ++j) {
+    if (asym[j] != asym[0]) singleChain = false;
+    if (!(seq[j] > 0)) allSeqLive = false;
+  }
   std::vector<double> mean((size_t)n * 2, 0.0);
   std::vector<char> has((size_t)n * 2, 0);                // [i][0]: every live j; [i][1]: the other chains' j
   matrixjson::forRanges(n, matrixjson::hostThreads((size_t)n, 128), [&](int, int i0, int i1) {
-    for (int i = i0; i < i1; ++i) {
-      if (!frame[i]) continue;
-      double tot = 0, totX = 0; int cnt = 0, cntX = 0;
-      const float* row = term + (size_t)i * n;
-      for (int j = 0; j < n; ++j) {
-        if (!(seq[i] > 0 && seq[j] > 0)) continue;
-        tot += row[j]; ++cnt;
-        if (asym[i] != asym[j]) { totX += row[j]; ++cntX; }
-      }
-      if (cnt) { has[(size_t)i * 2] = 1; mean[(size_t)i * 2] = tot / cnt; }
-      if (cntX) { has[(size_t)i * 2 + 1] = 1; mean[(size_t)i * 2 + 1] = totX / cntX; }
-    }
+    confidenceTmRows(term, seq, asym, frame.data(), n, i0, i1, singleChain, allSeqLive, mean.data(), has.data());
   });
   auto reduce = [&](int which) {
     double best = -1e30; bool any = false;
@@ -1088,8 +1112,8 @@ inline LF_TLS ConfTomaPlan CONF_TOMA_PLAN;
 inline int confTomaPlan(int n) {
   ConfTomaPlan& p = CONF_TOMA_PLAN;
   p.n = n; p.nm = n; p.gs.clear(); p.gl.clear(); p.t2m.assign(n, 0);
-  const int g = confTomaGroup();
-  if (g <= 1 || !lfmath::allowApprox2() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
+  const int g = confTomaGroupFor(n);
+  if (g <= 1 || !lfmath::allowToma() || !hopperKernels() || mg::WORLD != 1 || STAGES || !TRUNK_PAIR16 || !CONF_HALF ||
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || M.flag("trunk.dialect.reembedConfidencePair") || !M.has("batch.asymId")) return n;
   const int C = (int)M.meta("confidence.pairChannels");
   if (C != 128 || shortPair((size_t)n * n, C)) return n;
@@ -1218,7 +1242,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   int nB = n; float* pairB = pair; float* singleB = single; const float* pairMaskB = pairMask; const float* seqMaskB = seqMask;
   int *ctGs = nullptr, *ctGl = nullptr, *ctT2m = nullptr; float *ctPm0 = nullptr, *ctSm0 = nullptr;
   if (!reembed && p16 && C == 128 && confTomaPlan(n) != n) {
-    const int g = confTomaGroup();
+    const int g = confTomaGroupFor(n);
     const std::vector<int>& hGs = CONF_TOMA_PLAN.gs; const std::vector<int>& hGl = CONF_TOMA_PLAN.gl; const std::vector<int>& hT2m = CONF_TOMA_PLAN.t2m;
     const int nm = CONF_TOMA_PLAN.nm;
     {
@@ -1530,6 +1554,22 @@ inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
   const size_t p = d.pairs, nMat = d.hasPde ? 4 : 3;
   out.plddt.assign(d.pin + nMat * p, d.pin + nMat * p + d.plddtN);
   finishConfidencePlddt(out, d.n, d.dense);
+}
+inline void confidenceCopyPairs(ConfDeferred& d, ConfidenceOut& out) {
+  const size_t p = d.pairs;
+  const int parts = matrixjson::hostThreads(p, (size_t)1 << 16);
+  out.pae.resize(p);
+  out.tmTerm.resize(p);
+  if (d.hasPde) out.pde.resize(p);
+  matrixjson::forRanges((int)p, parts, [&](int, int i0, int i1) {
+    const size_t cnt = (size_t)(i1 - i0);
+    std::memcpy(out.pae.data() + i0, d.pin + 2 * p + i0, cnt * sizeof(float));
+    std::memcpy(out.tmTerm.data() + i0, d.pin + p + i0, cnt * sizeof(float));
+    if (d.hasPde) std::memcpy(out.pde.data() + i0, d.pin + 3 * p + i0, cnt * sizeof(float));
+  });
+}
+inline void confidenceFinishTmOnly(ConfDeferred& d, ConfidenceOut& out) {
+  confidenceTm(out, d.pin, {}, d.seqMask, d.n, d.hostSeq);
 }
 inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
   const size_t p = d.pairs;

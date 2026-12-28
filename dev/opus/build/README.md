@@ -69,19 +69,30 @@ finish before deriving a reuse key. Ordinary splits use the fast registration
 scan and omit the standalone digest. Both keep the part-zero digest from the
 object build.
 
-For a host-only relink, use the same machine and toolchain. Archive the entire
-slot, including hidden files. Check the staged sources, `cpp/featurise/standalone.o`,
-`.sp/p0.stub.c`, `.sp/af3.complete.gpu.sha256` and `.sp/p0.gpu.sha256`. Replay
-can pass when some of these are missing. Rebuild old or unprepared slots with
-`--prepare-host-only`. Do not rename an old `.sp/af3.gpu.sha256`. It may cover
-only a prefix of the device file.
+For a host-only relink, use the same machine, toolchain, `--nvcc-threads` and
+`--split-compile` settings. Archive the entire slot, including hidden files.
+Check the staged sources, `cpp/featurise/standalone.o`, `.sp/p0.stub.c` and
+the four digests in `.sp`. Both `af3.complete` and `p0` need a `.gpu.sha256`
+and a `.ptx.sha256` file. Replay can pass when some of these are missing.
+Rebuild old or unprepared slots with `--prepare-host-only`. Do not rename
+an old `.sp/af3.gpu.sha256`. It may cover only a prefix of the device file.
 
-The relink compares normalized device IR and registered kernel names for both
-the standalone and part-zero sources.
-Both checks wait for nvcc to finish in a private directory. They discard the
-PTX, requesting fast compilation with CUDA 12.5 or newer. The linked objects
-keep their original optimization settings. The builder only suppresses diagnostic
-20279 with CUDA 12.8 or newer. Older compilers can reject the number itself.
+The relink checks registered kernel names, normalized device IR and PTX for
+both the standalone and part-zero sources. A launch attribute such as
+`__cluster_dims__` can change in PTX while the names and IR stay the same.
+Both checks wait for nvcc to finish in a private directory. On CUDA 12.5
+and newer the standalone check requests fast compilation. The part-zero
+check uses the optimization settings of the object build. The builder
+keeps digests and discards the PTX. For changes visible only in a side
+part, use a full split.
+
+Moving a build that uses an anonymous namespace can change a separate
+`_GLOBAL__N__` component in device symbols, even on a host-only edit.
+If the IR or PTX check rejects that move, rebuild the split. Only the
+path ID in nvcc’s exact internal namespace is ignored in PTX.
+
+The builder only suppresses diagnostic 20279 with CUDA 12.8 or newer.
+Older compilers can reject the number itself.
 
 For a fresh build on another machine, copy just the pin names from a
 checked build of the same revision. The exporter reads the old stub again
