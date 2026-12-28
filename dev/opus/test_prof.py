@@ -504,6 +504,36 @@ class ProfileTest(unittest.TestCase):
                 self.profile(rows, *window, devices=devices)
             self.assertIn(message, err.exception.output)
 
+    def test_window_validates_before_clipping(self):
+        window = ["--window-ns", "0", "10"]
+        rows = [(0, 1, "A"), (1, 2.5, "B")]
+        for view in ((), ("--joint", "A", "B"), ("--seq", "A", "1")):
+            for bad in ((2, "unknown"), (2, b"x"), (2, float("inf")), (-float("inf"), 1)):
+                with self.subTest(view=view, bad=bad):
+                    with self.assertRaises(subprocess.CalledProcessError) as err:
+                        self.profile([*rows, (*bad, "X")], *window, *view, ns_per_unit=1)
+                    self.assertEqual(err.exception.output.strip(), "expected finite numeric kernel timestamps")
+        # Keep the original selection and check source and name errors first.
+        for devices, key in [([0, 1], "deviceId"), ([0, 0], "shortName")]:
+            with self.assertRaises(subprocess.CalledProcessError) as err:
+                self.profile([(0, "unknown", "A"), (1, 2, None)], *window, ns_per_unit=1, devices=devices)
+            self.assertIn(key, err.exception.output)
+        out = self.profile([*rows, (10, "unknown", None)], *window, "--joint", "A", "B", ns_per_unit=1)
+        self.assertIn("A=1 B=1.5 overlap=0.0 union=2.5", out)
+        out = self.profile([(-1, 1, "A"), (1, 20, "B")], *window, "--joint", "A", "B", ns_per_unit=1)
+        self.assertIn("A=1 B=9 overlap=0 union=10", out)
+        out = self.profile([(0.0, 1, "A"), (1, 10.0, "B")], *window, "--joint", "A", "B", ns_per_unit=1)
+        self.assertIn("kernel range [0.0, 10) ns", out)
+
+    def test_timestamp_errors(self):
+        for view, rows in [
+            ([], [(0, None, "A")]),
+            (["--window-ns", "0", "10"], [(2, 1, "B"), (3, "unknown", "A")]),
+        ]:
+            with self.assertRaises(subprocess.CalledProcessError) as err:
+                self.profile(rows, *view, ns_per_unit=1)
+            self.assertEqual(err.exception.output.strip(), "expected finite numeric kernel timestamps")
+
     def test_explicit_window(self):
         rows = [(0, 10, "before"), (8, 12, "left"), (12, 13, "middle"),
                 (18, 25, "right"), (20, 25, "after")]

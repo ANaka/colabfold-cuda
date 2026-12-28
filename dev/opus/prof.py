@@ -190,6 +190,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         if r[1] > end:
             end = r[1]
 
+    bad_time = False
     gap = 0
     markers = 0
     missing = False
@@ -207,6 +208,9 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                     bad_source = i
                     break
         missing = missing or row[2] is None
+        if bad_time or start is None or stop is None:
+            bad_time = True
+            continue  # Finish checking sources and names before reporting bad times.
         if sequence is not None:
             # On malformed timestamps, replay the original validation and
             # arithmetic in order, including errors outside the display.
@@ -302,6 +306,8 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
             sys.exit(f"expected one non-null {key} in selected kernel intervals")
     if missing:
         sys.exit("kernel shortName missing from StringIds in selected intervals")
+    if bad_time:
+        sys.exit("expected finite numeric kernel timestamps")
     if not select_fold and any(r[1] < r[0] for r in rows):
         sys.exit("kernel end precedes start")
     if deferred is not None:
@@ -340,7 +346,14 @@ if args.window_ns:
     lo, hi = args.window_ns
     if not 0 <= lo < hi < 2**63:
         parser.error("expected 0 <= START < END in trace nanoseconds")
-    times = "max(k.start, ?), min(k.end, ?)"
+    # SQLite min('unknown', hi) returns hi. Check storage values before
+    # clipping. Unary + drops column affinity so text cannot pass as numeric.
+    limit = sys.float_info.max
+    # On boundary ties preserve max's left operand and min's right one.
+    # The overlap predicate already excludes numeric end values below zero.
+    times = (f"case when +k.start between ?1 and {limit} then k.start "
+             f"when +k.start between {-limit} and ?1 then ?1 end, "
+             f"case when +k.end < ?2 then k.end when +k.end <= {limit} then ?2 end")
     query += "where k.end > ? and k.start < ? "
     limits = (lo, hi, lo, hi)
 db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
