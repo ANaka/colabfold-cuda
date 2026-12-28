@@ -496,8 +496,21 @@ void launch(Param a) {
         if (same / ".sp-pin").read_bytes() != (new / ".sp-pin").read_bytes():
             raise RuntimeError("Different pin set")
 
+        # Several test links share identical device images even when their host code differs.
+        # Keep only this run's tiny fixtures, keyed by the complete cubin bytes.
+        listings = {}
+
         def instructions(root, count=12):
-            text = sp.check_output(["cuobjdump", "-sass", str(root / "cf-af3-sp")], text=True)
+            dumps = []
+            with tempfile.TemporaryDirectory(dir=tmp) as folder:
+                sp.check_output(["cuobjdump", "-xelf", "all", str(root.resolve() / "cf-af3-sp")], cwd=folder)
+                for image in sorted(Path(folder).iterdir()):
+                    data = image.read_bytes()
+                    if data not in listings:
+                        listings[data] = sp.check_output(["cuobjdump", "-sass", str(image)], text=True)
+                    dumps.append(listings[data])
+            # Include repeated images so the existing duplicate-name check still applies.
+            text = "\n".join(dumps)
             result = {}
             for part in text.split("Function : ")[1:]:
                 name = part.splitlines()[0].strip()
