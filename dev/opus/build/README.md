@@ -86,6 +86,11 @@ check uses the optimization settings of the object build. The builder
 keeps digests and discards the PTX. For changes visible only in a side
 part, use a full split.
 
+Moving a build that uses an anonymous namespace can change a separate
+`_GLOBAL__N__` component in device symbols, even on a host-only edit.
+If the IR or PTX check rejects that move, rebuild the split. Only the
+path ID in nvcc’s exact internal namespace is ignored in PTX.
+
 The builder only suppresses diagnostic 20279 with CUDA 12.8 or newer.
 Older compilers can reject the number itself.
 
