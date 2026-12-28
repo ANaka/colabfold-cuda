@@ -16,6 +16,7 @@ DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); 
 DEVI uint64_t desc(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62); }
 DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
 DEVI void mma_f16(float (&d)[64], uint64_t da, uint64_t db) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, %64, %65, 1, 1, 1, 0, 0;\n" : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]) : "l"(da), "l"(db));
@@ -25,6 +26,8 @@ DEVI void mma_e8(float (&d)[64], uint64_t da, uint64_t db) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, %64, %65, 1, 1, 1;\n" : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]) : "l"(da), "l"(db));
 }
 
+// With one warpgroup, leave one group in flight between iterations. The two
+// operands stay read-only. Only WGMMA uses the accumulator until the final wait.
 template <int KIND, int WGS>   // KIND 0: f16 m64n128k16, 1: e4m3 m64n128k32; WGS warpgroups a block
 __global__ void __launch_bounds__(WGS * 128, 1) tensorK(int iters, float* sink) {
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -35,12 +38,15 @@ __global__ void __launch_bounds__(WGS * 128, 1) tensorK(int iters, float* sink) 
 #pragma unroll
   for (int i = 0; i < 64; ++i) acc[i] = 0.f;
   const uint64_t da = desc(su(sm)), db = desc(su(sm) + 16384);
+  if constexpr (WGS == 1) wgFence();
   for (int it = 0; it < iters; ++it) {
-    wgFence();
+    if constexpr (WGS != 1) wgFence();
 #pragma unroll
     for (int k = 0; k < 16; ++k) { if constexpr (KIND == 0) mma_f16(acc, da, db); else mma_e8(acc, da, db); }
-    wgCommit(); wgWait0();
+    wgCommit();
+    if constexpr (WGS == 1) wgWait1(); else wgWait0();
   }
+  if constexpr (WGS == 1) wgWait0();
   if (threadIdx.x == 0 && blockIdx.x == 0) *sink = acc[0];
 }
 // the same e4m3 products with the operands WALKED as a kernel walks them: a 64 x 512 tile (32 KB) against a 128 x 512 weight
@@ -55,14 +61,17 @@ __global__ void __launch_bounds__(WGS * 128, 1) tensorWalkK(int iters, float* si
 #pragma unroll
   for (int i = 0; i < 64; ++i) acc[i] = 0.f;
   const uint32_t aU = su(sm) + (threadIdx.x >> 7) * 32768, wU = su(sm) + 65536;
+  if constexpr (WGS == 1) wgFence();
   for (int it = 0; it < iters; ++it) {
-    wgFence();
+    if constexpr (WGS != 1) wgFence();
 #pragma unroll
     for (int sl = 0; sl < 4; ++sl)
 #pragma unroll
       for (int k = 0; k < 4; ++k) mma_e8(acc, desc(aU + sl * 8192 + k * 32), desc(wU + sl * 16384 + k * 32));
-    wgCommit(); wgWait0();
+    wgCommit();
+    if constexpr (WGS == 1) wgWait1(); else wgWait0();
   }
+  if constexpr (WGS == 1) wgWait0();
   if (threadIdx.x == 0 && blockIdx.x == 0) *sink = acc[0];
 }
 __global__ void readK(const uint4* __restrict__ a, size_t n, unsigned* sink) {
