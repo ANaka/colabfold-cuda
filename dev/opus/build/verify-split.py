@@ -604,7 +604,8 @@ void launch(Param a) {
         report = json.loads(sp.check_output([*review, "report"]))
         if report["no_direct_marker"] != [k for k in before.decode().split() if "demoILi12E" in k]:
             raise RuntimeError("Expected only the new specialization in the main-pin report")
-        suggested = sp.check_output([*review, "hints"])
+        # The tiny fixture should still give the same hints through the direct fallback.
+        suggested = sp.check_output([*review, "hints", "--review-jobs", "4"])
         if not report["no_direct_marker"] or suggested != exported:
             raise RuntimeError("Expected the main-pin hints to retain the original pin")
         if (changed / ".sp-pin").read_bytes() != before:

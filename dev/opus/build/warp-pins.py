@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import subprocess as sp
 import sys
 import tempfile
 
@@ -181,7 +182,27 @@ def audit(root, stage):
     return folder, owners[0], pins
 
 
-def review_main(root, output):
+def review_references(scratch, active, jobs):
+    raw = scratch / "p0.raw.o"
+    if jobs > 1:
+        try:
+            ensure(raw.stat().st_size >= 2 * 1024**2, "small object")
+            reader = runpy.run_path(str(Path(__file__).resolve().with_name("warp-indexed.py")))
+            refs = reader["scan_main"](raw, active, jobs)
+            ensure(isinstance(refs, set) and refs <= active, "unexpected main owners")
+        except (OSError, ValueError, sp.SubprocessError) as e:
+            print(f"Indexed review unavailable ({e}). Retrying with cuobjdump.", file=sys.stderr)
+        else:
+            print(f"Indexed main review with {jobs} readers.", file=sys.stderr)
+            return refs
+    scan = runpy.run_path(str(Path(__file__).resolve().with_name("warp-split.py")))["scan"]
+    try:
+        return scan(scratch, 0)
+    except IndexError as e:
+        raise ValueError("Malformed main disassembly") from e
+
+
+def review_main(root, output, jobs=1):
     """Inspect a trusted, completed slot. Never change its pins or scan reports."""
     with redirect_stdout(sys.stderr):
         folder, active, pins = audit(root, "final")
@@ -191,15 +212,11 @@ def review_main(root, output):
     if active:
         # The existing scanner writes its reports next to its inputs. Use a private
         # copy of the final object, even if a raw object remains in the slot.
-        scan = runpy.run_path(str(Path(__file__).resolve().with_name("warp-split.py")))["scan"]
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
             shutil.copyfile(obj, scratch / "p0.raw.o")
             (scratch / "part0.syms").write_text("".join(k + "\n" for k in sorted(active)))
-            try:
-                direct = scan(scratch, 0)
-            except IndexError as e:
-                raise ValueError("Malformed main disassembly") from e
+            direct = review_references(scratch, active, jobs)
     candidates = active - direct
     noun = "pin" if len(candidates) == 1 else "pins"
     print(
@@ -242,12 +259,19 @@ def main():
         "marker or print candidate --pin-hints including unmatched names. Save stdout separately "
         "and check for success. A valid list can be empty.",
     )
+    parser.add_argument(
+        "--review-jobs", type=int, choices=range(1, 5),
+        help="Readers for --review-main (default 1). With spare CPU and RAM, try parallel "
+        "nvdisasm on large single-image sm_90a objects. Falls back to cuobjdump.",
+    )
     a = parser.parse_args()
+    if a.review_jobs is not None and not a.review_main:
+        parser.error("--review-jobs requires --review-main")
     if sum(map(bool, (a.stub, a.stage, a.review_main))) != 1 or (a.include_existing and not a.stub):
         parser.error("Choose one of --stub, --stage and --review-main. --include-existing needs --stub.")
     try:
         if a.review_main:
-            review_main(a.root, a.review_main)
+            review_main(a.root, a.review_main, a.review_jobs or 1)
         elif a.stage:
             audit(a.root, a.stage)
         else:
