@@ -1,0 +1,20 @@
+Python 3.10.9
+old.py: 187 truncations × 2 include modes, 4 error cases passed
+new.py: 187 truncations × 2 include modes, 4 error cases passed
+Return codes, stdout, stderr and error-path parse order match.
+Python 3.11.17
+old.py: 187 truncations × 2 include modes, 4 error cases passed
+new.py: 187 truncations × 2 include modes, 4 error cases passed
+Return codes, stdout, stderr and error-path parse order match.
+Python 3.12.15
+old.py: 187 truncations × 2 include modes, 4 error cases passed
+new.py: 187 truncations × 2 include modes, 4 error cases passed
+Return codes, stdout, stderr and error-path parse order match.
+Python 3.13.17
+old.py: 187 truncations × 2 include modes, 4 error cases passed
+new.py: 187 truncations × 2 include modes, 4 error cases passed
+Return codes, stdout, stderr and error-path parse order match.
+Python 3.14.9
+old.py: 187 truncations × 2 include modes, 4 error cases passed
+new.py: 187 truncations × 2 include modes, 4 error cases passed
+Return codes, stdout, stderr and error-path parse order match.
