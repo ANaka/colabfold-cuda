@@ -1,0 +1,9 @@
+run01a 96 timed builds, matching inspection and owner signatures. Retry compiled 6 parts. Suite s 37.03
+run01b 96 timed builds, matching inspection and owner signatures. Retry compiled 6 parts. Suite s 36.99
+Input, metric, median A B s, paired %, min/max, worst absolute A/A %, a/ABBA a/BAAB b/ABBA b/BAAB %, wins
+three elapsed 1.8411 1.6017 12.9661 9.6802 14.1848 1.1889 13.2970 12.5037 11.9307 13.3947 8 pass
+three cpu 3.8764 3.8734 0.0963 -0.3861 0.6236 0.8144 0.2478 -0.1459 0.1187 0.1691 4 descriptive
+seven elapsed 2.0438 1.6785 17.8631 15.5998 19.8127 5.4793 15.7058 17.9486 17.8631 18.8676 8 pass
+seven cpu 5.8453 5.8384 0.0255 -0.6033 0.3550 1.7026 -0.3837 -0.0018 0.1315 0.1995 5 descriptive
+balanced elapsed 1.4104 1.3832 1.7937 1.4396 2.6058 0.9084 1.7937 1.9142 1.7487 2.0600 8 pass
+balanced cpu 4.0342 4.0112 0.5442 0.4740 0.7706 0.3109 0.6281 0.6427 0.5173 0.5617 8 descriptive

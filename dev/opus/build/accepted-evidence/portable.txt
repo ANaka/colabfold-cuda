@@ -1,0 +1,195 @@
+Python 3.10.16
+test_adoption_and_eligibility (__main__.Tests) ... ok
+test_competing_audit_and_build_cancel_pending (__main__.Tests) ... ok
+test_errors (__main__.Tests) ... ok
+test_interrupt_during_audit (__main__.Tests) ... ok
+test_mismatch_stops_before_retiring (__main__.Tests) ... ok
+test_queued_cancellation_and_running_drain (__main__.Tests) ... ok
+test_single_worker_defers_ordinary_pass (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.069s
+
+OK
+test_cancel_queued_builds_and_reads (__main__.Cancellation) ... ok
+test_cancel_queued_reads_after_known_side_error (__main__.Cancellation) ... ok
+test_blocked_build_allows_every_other_read (__main__.Tests) ... ok
+test_caller_drains_active_reader_after_build_failure (__main__.Tests) ... ok
+test_earlier_side_becomes_ready_after_other_read_fails (__main__.Tests) ... ok
+test_earliest_build_in_input_wins_even_when_later_number (__main__.Tests) ... ok
+test_early_read_error_cannot_mask_late_build_error (__main__.Tests) ... ok
+test_out_of_order_reads_return_in_side_order (__main__.Tests) ... ok
+test_shape_and_order (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.012s
+
+OK
+test_auxiliary_beats_earlier_side_failure (__main__.Review) ... ok
+test_legal_already_done_orders (__main__.Review) ... ok
+test_partial_submit_cleanup (__main__.Review) ... ok
+test_validation_then_sides_then_auxiliary_then_main (__main__.Review) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.027s
+
+OK
+Already-finished order [1, 2, 0, 3, 4], read submissions []
+Already-finished order [2, 1, 0, 3, 4], read submissions []
+Partial submit, stop at shutdown [True, True], queued cancellations [2, 3]
+Python 3.11.17
+test_adoption_and_eligibility (__main__.Tests.test_adoption_and_eligibility) ... ok
+test_competing_audit_and_build_cancel_pending (__main__.Tests.test_competing_audit_and_build_cancel_pending) ... ok
+test_errors (__main__.Tests.test_errors) ... ok
+test_interrupt_during_audit (__main__.Tests.test_interrupt_during_audit) ... ok
+test_mismatch_stops_before_retiring (__main__.Tests.test_mismatch_stops_before_retiring) ... ok
+test_queued_cancellation_and_running_drain (__main__.Tests.test_queued_cancellation_and_running_drain) ... ok
+test_single_worker_defers_ordinary_pass (__main__.Tests.test_single_worker_defers_ordinary_pass) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.066s
+
+OK
+test_cancel_queued_builds_and_reads (__main__.Cancellation.test_cancel_queued_builds_and_reads) ... ok
+test_cancel_queued_reads_after_known_side_error (__main__.Cancellation.test_cancel_queued_reads_after_known_side_error) ... ok
+test_blocked_build_allows_every_other_read (__main__.Tests.test_blocked_build_allows_every_other_read) ... ok
+test_caller_drains_active_reader_after_build_failure (__main__.Tests.test_caller_drains_active_reader_after_build_failure) ... ok
+test_earlier_side_becomes_ready_after_other_read_fails (__main__.Tests.test_earlier_side_becomes_ready_after_other_read_fails) ... ok
+test_earliest_build_in_input_wins_even_when_later_number (__main__.Tests.test_earliest_build_in_input_wins_even_when_later_number) ... ok
+test_early_read_error_cannot_mask_late_build_error (__main__.Tests.test_early_read_error_cannot_mask_late_build_error) ... ok
+test_out_of_order_reads_return_in_side_order (__main__.Tests.test_out_of_order_reads_return_in_side_order) ... ok
+test_shape_and_order (__main__.Tests.test_shape_and_order) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.012s
+
+OK
+test_auxiliary_beats_earlier_side_failure (__main__.Review.test_auxiliary_beats_earlier_side_failure) ... ok
+test_legal_already_done_orders (__main__.Review.test_legal_already_done_orders) ... ok
+test_partial_submit_cleanup (__main__.Review.test_partial_submit_cleanup) ... ok
+test_validation_then_sides_then_auxiliary_then_main (__main__.Review.test_validation_then_sides_then_auxiliary_then_main) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.027s
+
+OK
+Already-finished order [1, 2, 0, 3, 4], read submissions []
+Already-finished order [2, 1, 0, 3, 4], read submissions []
+Partial submit, stop at shutdown [True, True], queued cancellations [2, 3]
+Python 3.12.15
+test_adoption_and_eligibility (__main__.Tests.test_adoption_and_eligibility) ... ok
+test_competing_audit_and_build_cancel_pending (__main__.Tests.test_competing_audit_and_build_cancel_pending) ... ok
+test_errors (__main__.Tests.test_errors) ... ok
+test_interrupt_during_audit (__main__.Tests.test_interrupt_during_audit) ... ok
+test_mismatch_stops_before_retiring (__main__.Tests.test_mismatch_stops_before_retiring) ... ok
+test_queued_cancellation_and_running_drain (__main__.Tests.test_queued_cancellation_and_running_drain) ... ok
+test_single_worker_defers_ordinary_pass (__main__.Tests.test_single_worker_defers_ordinary_pass) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.068s
+
+OK
+test_cancel_queued_builds_and_reads (__main__.Cancellation.test_cancel_queued_builds_and_reads) ... ok
+test_cancel_queued_reads_after_known_side_error (__main__.Cancellation.test_cancel_queued_reads_after_known_side_error) ... ok
+test_blocked_build_allows_every_other_read (__main__.Tests.test_blocked_build_allows_every_other_read) ... ok
+test_caller_drains_active_reader_after_build_failure (__main__.Tests.test_caller_drains_active_reader_after_build_failure) ... ok
+test_earlier_side_becomes_ready_after_other_read_fails (__main__.Tests.test_earlier_side_becomes_ready_after_other_read_fails) ... ok
+test_earliest_build_in_input_wins_even_when_later_number (__main__.Tests.test_earliest_build_in_input_wins_even_when_later_number) ... ok
+test_early_read_error_cannot_mask_late_build_error (__main__.Tests.test_early_read_error_cannot_mask_late_build_error) ... ok
+test_out_of_order_reads_return_in_side_order (__main__.Tests.test_out_of_order_reads_return_in_side_order) ... ok
+test_shape_and_order (__main__.Tests.test_shape_and_order) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.013s
+
+OK
+test_auxiliary_beats_earlier_side_failure (__main__.Review.test_auxiliary_beats_earlier_side_failure) ... ok
+test_legal_already_done_orders (__main__.Review.test_legal_already_done_orders) ... ok
+test_partial_submit_cleanup (__main__.Review.test_partial_submit_cleanup) ... ok
+test_validation_then_sides_then_auxiliary_then_main (__main__.Review.test_validation_then_sides_then_auxiliary_then_main) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.027s
+
+OK
+Already-finished order [1, 2, 0, 3, 4], read submissions []
+Already-finished order [2, 1, 0, 3, 4], read submissions []
+Partial submit, stop at shutdown [True, True], queued cancellations [2, 3]
+Python 3.13.17
+test_adoption_and_eligibility (__main__.Tests.test_adoption_and_eligibility) ... ok
+test_competing_audit_and_build_cancel_pending (__main__.Tests.test_competing_audit_and_build_cancel_pending) ... ok
+test_errors (__main__.Tests.test_errors) ... ok
+test_interrupt_during_audit (__main__.Tests.test_interrupt_during_audit) ... ok
+test_mismatch_stops_before_retiring (__main__.Tests.test_mismatch_stops_before_retiring) ... ok
+test_queued_cancellation_and_running_drain (__main__.Tests.test_queued_cancellation_and_running_drain) ... ok
+test_single_worker_defers_ordinary_pass (__main__.Tests.test_single_worker_defers_ordinary_pass) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.075s
+
+OK
+test_cancel_queued_builds_and_reads (__main__.Cancellation.test_cancel_queued_builds_and_reads) ... ok
+test_cancel_queued_reads_after_known_side_error (__main__.Cancellation.test_cancel_queued_reads_after_known_side_error) ... ok
+test_blocked_build_allows_every_other_read (__main__.Tests.test_blocked_build_allows_every_other_read) ... ok
+test_caller_drains_active_reader_after_build_failure (__main__.Tests.test_caller_drains_active_reader_after_build_failure) ... ok
+test_earlier_side_becomes_ready_after_other_read_fails (__main__.Tests.test_earlier_side_becomes_ready_after_other_read_fails) ... ok
+test_earliest_build_in_input_wins_even_when_later_number (__main__.Tests.test_earliest_build_in_input_wins_even_when_later_number) ... ok
+test_early_read_error_cannot_mask_late_build_error (__main__.Tests.test_early_read_error_cannot_mask_late_build_error) ... ok
+test_out_of_order_reads_return_in_side_order (__main__.Tests.test_out_of_order_reads_return_in_side_order) ... ok
+test_shape_and_order (__main__.Tests.test_shape_and_order) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.013s
+
+OK
+test_auxiliary_beats_earlier_side_failure (__main__.Review.test_auxiliary_beats_earlier_side_failure) ... ok
+test_legal_already_done_orders (__main__.Review.test_legal_already_done_orders) ... ok
+test_partial_submit_cleanup (__main__.Review.test_partial_submit_cleanup) ... ok
+test_validation_then_sides_then_auxiliary_then_main (__main__.Review.test_validation_then_sides_then_auxiliary_then_main) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.028s
+
+OK
+Already-finished order [1, 2, 0, 3, 4], read submissions []
+Already-finished order [2, 1, 0, 3, 4], read submissions []
+Partial submit, stop at shutdown [True, True], queued cancellations [2, 3]
+Python 3.14.9
+test_adoption_and_eligibility (__main__.Tests.test_adoption_and_eligibility) ... ok
+test_competing_audit_and_build_cancel_pending (__main__.Tests.test_competing_audit_and_build_cancel_pending) ... ok
+test_errors (__main__.Tests.test_errors) ... ok
+test_interrupt_during_audit (__main__.Tests.test_interrupt_during_audit) ... ok
+test_mismatch_stops_before_retiring (__main__.Tests.test_mismatch_stops_before_retiring) ... ok
+test_queued_cancellation_and_running_drain (__main__.Tests.test_queued_cancellation_and_running_drain) ... ok
+test_single_worker_defers_ordinary_pass (__main__.Tests.test_single_worker_defers_ordinary_pass) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.065s
+
+OK
+test_cancel_queued_builds_and_reads (__main__.Cancellation.test_cancel_queued_builds_and_reads) ... ok
+test_cancel_queued_reads_after_known_side_error (__main__.Cancellation.test_cancel_queued_reads_after_known_side_error) ... ok
+test_blocked_build_allows_every_other_read (__main__.Tests.test_blocked_build_allows_every_other_read) ... ok
+test_caller_drains_active_reader_after_build_failure (__main__.Tests.test_caller_drains_active_reader_after_build_failure) ... ok
+test_earlier_side_becomes_ready_after_other_read_fails (__main__.Tests.test_earlier_side_becomes_ready_after_other_read_fails) ... ok
+test_earliest_build_in_input_wins_even_when_later_number (__main__.Tests.test_earliest_build_in_input_wins_even_when_later_number) ... ok
+test_early_read_error_cannot_mask_late_build_error (__main__.Tests.test_early_read_error_cannot_mask_late_build_error) ... ok
+test_out_of_order_reads_return_in_side_order (__main__.Tests.test_out_of_order_reads_return_in_side_order) ... ok
+test_shape_and_order (__main__.Tests.test_shape_and_order) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.013s
+
+OK
+test_auxiliary_beats_earlier_side_failure (__main__.Review.test_auxiliary_beats_earlier_side_failure) ... ok
+test_legal_already_done_orders (__main__.Review.test_legal_already_done_orders) ... ok
+test_partial_submit_cleanup (__main__.Review.test_partial_submit_cleanup) ... ok
+test_validation_then_sides_then_auxiliary_then_main (__main__.Review.test_validation_then_sides_then_auxiliary_then_main) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.026s
+
+OK
+Already-finished order [1, 2, 0, 3, 4], read submissions []
+Already-finished order [2, 1, 0, 3, 4], read submissions []
+Partial submit, stop at shutdown [True, True], queued cancellations [2, 3]
