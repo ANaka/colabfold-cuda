@@ -1,0 +1,5 @@
+{"counts": {"cache calls": 104, "row ValueError": 8426, "row tuple": 6258, "table ValueError": 307, "table tuple": 91}, "python": "3.10.9"}
+{"counts": {"cache calls": 104, "row ValueError": 8426, "row tuple": 6258, "table ValueError": 307, "table tuple": 91}, "python": "3.11.17"}
+{"counts": {"cache calls": 104, "row ValueError": 8426, "row tuple": 6258, "table ValueError": 307, "table tuple": 91}, "python": "3.12.15"}
+{"counts": {"cache calls": 104, "row ValueError": 8426, "row tuple": 6258, "table ValueError": 307, "table tuple": 91}, "python": "3.13.17"}
+{"counts": {"cache calls": 104, "row ValueError": 8426, "row tuple": 6258, "table ValueError": 307, "table tuple": 91}, "python": "3.14.9"}
