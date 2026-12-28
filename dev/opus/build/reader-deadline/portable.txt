@@ -1,0 +1,230 @@
+Python 3.10.9
+success accepted
+silent ValueError nvdisasm timed out
+partial-line ValueError nvdisasm timed out
+missing-second ValueError nvdisasm timed out
+complete-no-eof ValueError nvdisasm timed out
+eof-no-exit ValueError nvdisasm timed out
+invalid-live ValueError unexpected target
+nonzero ValueError nvdisasm failed
+stderr ValueError nvdisasm failed
+short-input ValueError incomplete disassembly
+stream accepted
+thread-start-failure ValueError cannot start nvdisasm timer
+deadline-after-success ValueError nvdisasm timed out
+pool error discarded all groups
+16 children reaped, pipes and temporary logs closed, no timer or pool threads left
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.331s
+
+OK
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 1.228s
+
+OK
+test_command_indices (__main__.ReaderTests) ... ok
+test_contained_helpers (__main__.ReaderTests) ... ok
+test_decorated_main_names (__main__.ReaderTests) ... ok
+test_groups (__main__.ReaderTests) ... ok
+test_helper_marker_attribution (__main__.ReaderTests) ... ok
+test_helper_refusals (__main__.ReaderTests) ... ok
+test_inventory_metadata (__main__.ReaderTests) ... ok
+test_inventory_refusals (__main__.ReaderTests) ... ok
+test_markers (__main__.ReaderTests) ... ok
+test_nested_local_helpers (__main__.ReaderTests) ... ok
+test_nonfunction_aliases (__main__.ReaderTests) ... ok
+test_parse_refusals (__main__.ReaderTests) ... ok
+test_symbol_columns (__main__.ReaderTests) ... ok
+test_valid_inventory (__main__.ReaderTests) ... ok
+test_warnings (__main__.ReaderTests) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.012s
+
+OK
+Python 3.11.17
+success accepted
+silent ValueError nvdisasm timed out
+partial-line ValueError nvdisasm timed out
+missing-second ValueError nvdisasm timed out
+complete-no-eof ValueError nvdisasm timed out
+eof-no-exit ValueError nvdisasm timed out
+invalid-live ValueError unexpected target
+nonzero ValueError nvdisasm failed
+stderr ValueError nvdisasm failed
+short-input ValueError incomplete disassembly
+stream accepted
+thread-start-failure ValueError cannot start nvdisasm timer
+deadline-after-success ValueError nvdisasm timed out
+pool error discarded all groups
+16 children reaped, pipes and temporary logs closed, no timer or pool threads left
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.288s
+
+OK
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.930s
+
+OK
+test_command_indices (__main__.ReaderTests.test_command_indices) ... ok
+test_contained_helpers (__main__.ReaderTests.test_contained_helpers) ... ok
+test_decorated_main_names (__main__.ReaderTests.test_decorated_main_names) ... ok
+test_groups (__main__.ReaderTests.test_groups) ... ok
+test_helper_marker_attribution (__main__.ReaderTests.test_helper_marker_attribution) ... ok
+test_helper_refusals (__main__.ReaderTests.test_helper_refusals) ... ok
+test_inventory_metadata (__main__.ReaderTests.test_inventory_metadata) ... ok
+test_inventory_refusals (__main__.ReaderTests.test_inventory_refusals) ... ok
+test_markers (__main__.ReaderTests.test_markers) ... ok
+test_nested_local_helpers (__main__.ReaderTests.test_nested_local_helpers) ... ok
+test_nonfunction_aliases (__main__.ReaderTests.test_nonfunction_aliases) ... ok
+test_parse_refusals (__main__.ReaderTests.test_parse_refusals) ... ok
+test_symbol_columns (__main__.ReaderTests.test_symbol_columns) ... ok
+test_valid_inventory (__main__.ReaderTests.test_valid_inventory) ... ok
+test_warnings (__main__.ReaderTests.test_warnings) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.009s
+
+OK
+Python 3.12.15
+success accepted
+silent ValueError nvdisasm timed out
+partial-line ValueError nvdisasm timed out
+missing-second ValueError nvdisasm timed out
+complete-no-eof ValueError nvdisasm timed out
+eof-no-exit ValueError nvdisasm timed out
+invalid-live ValueError unexpected target
+nonzero ValueError nvdisasm failed
+stderr ValueError nvdisasm failed
+short-input ValueError incomplete disassembly
+stream accepted
+thread-start-failure ValueError cannot start nvdisasm timer
+deadline-after-success ValueError nvdisasm timed out
+pool error discarded all groups
+16 children reaped, pipes and temporary logs closed, no timer or pool threads left
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.369s
+
+OK
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.981s
+
+OK
+test_command_indices (__main__.ReaderTests.test_command_indices) ... ok
+test_contained_helpers (__main__.ReaderTests.test_contained_helpers) ... ok
+test_decorated_main_names (__main__.ReaderTests.test_decorated_main_names) ... ok
+test_groups (__main__.ReaderTests.test_groups) ... ok
+test_helper_marker_attribution (__main__.ReaderTests.test_helper_marker_attribution) ... ok
+test_helper_refusals (__main__.ReaderTests.test_helper_refusals) ... ok
+test_inventory_metadata (__main__.ReaderTests.test_inventory_metadata) ... ok
+test_inventory_refusals (__main__.ReaderTests.test_inventory_refusals) ... ok
+test_markers (__main__.ReaderTests.test_markers) ... ok
+test_nested_local_helpers (__main__.ReaderTests.test_nested_local_helpers) ... ok
+test_nonfunction_aliases (__main__.ReaderTests.test_nonfunction_aliases) ... ok
+test_parse_refusals (__main__.ReaderTests.test_parse_refusals) ... ok
+test_symbol_columns (__main__.ReaderTests.test_symbol_columns) ... ok
+test_valid_inventory (__main__.ReaderTests.test_valid_inventory) ... ok
+test_warnings (__main__.ReaderTests.test_warnings) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.010s
+
+OK
+Python 3.13.17
+success accepted
+silent ValueError nvdisasm timed out
+partial-line ValueError nvdisasm timed out
+missing-second ValueError nvdisasm timed out
+complete-no-eof ValueError nvdisasm timed out
+eof-no-exit ValueError nvdisasm timed out
+invalid-live ValueError unexpected target
+nonzero ValueError nvdisasm failed
+stderr ValueError nvdisasm failed
+short-input ValueError incomplete disassembly
+stream accepted
+thread-start-failure ValueError cannot start nvdisasm timer
+deadline-after-success ValueError nvdisasm timed out
+pool error discarded all groups
+16 children reaped, pipes and temporary logs closed, no timer or pool threads left
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.303s
+
+OK
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.892s
+
+OK
+test_command_indices (__main__.ReaderTests.test_command_indices) ... ok
+test_contained_helpers (__main__.ReaderTests.test_contained_helpers) ... ok
+test_decorated_main_names (__main__.ReaderTests.test_decorated_main_names) ... ok
+test_groups (__main__.ReaderTests.test_groups) ... ok
+test_helper_marker_attribution (__main__.ReaderTests.test_helper_marker_attribution) ... ok
+test_helper_refusals (__main__.ReaderTests.test_helper_refusals) ... ok
+test_inventory_metadata (__main__.ReaderTests.test_inventory_metadata) ... ok
+test_inventory_refusals (__main__.ReaderTests.test_inventory_refusals) ... ok
+test_markers (__main__.ReaderTests.test_markers) ... ok
+test_nested_local_helpers (__main__.ReaderTests.test_nested_local_helpers) ... ok
+test_nonfunction_aliases (__main__.ReaderTests.test_nonfunction_aliases) ... ok
+test_parse_refusals (__main__.ReaderTests.test_parse_refusals) ... ok
+test_symbol_columns (__main__.ReaderTests.test_symbol_columns) ... ok
+test_valid_inventory (__main__.ReaderTests.test_valid_inventory) ... ok
+test_warnings (__main__.ReaderTests.test_warnings) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.009s
+
+OK
+Python 3.14.9
+success accepted
+silent ValueError nvdisasm timed out
+partial-line ValueError nvdisasm timed out
+missing-second ValueError nvdisasm timed out
+complete-no-eof ValueError nvdisasm timed out
+eof-no-exit ValueError nvdisasm timed out
+invalid-live ValueError unexpected target
+nonzero ValueError nvdisasm failed
+stderr ValueError nvdisasm failed
+short-input ValueError incomplete disassembly
+stream accepted
+thread-start-failure ValueError cannot start nvdisasm timer
+deadline-after-success ValueError nvdisasm timed out
+pool error discarded all groups
+16 children reaped, pipes and temporary logs closed, no timer or pool threads left
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.297s
+
+OK
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.944s
+
+OK
+test_command_indices (__main__.ReaderTests.test_command_indices) ... ok
+test_contained_helpers (__main__.ReaderTests.test_contained_helpers) ... ok
+test_decorated_main_names (__main__.ReaderTests.test_decorated_main_names) ... ok
+test_groups (__main__.ReaderTests.test_groups) ... ok
+test_helper_marker_attribution (__main__.ReaderTests.test_helper_marker_attribution) ... ok
+test_helper_refusals (__main__.ReaderTests.test_helper_refusals) ... ok
+test_inventory_metadata (__main__.ReaderTests.test_inventory_metadata) ... ok
+test_inventory_refusals (__main__.ReaderTests.test_inventory_refusals) ... ok
+test_markers (__main__.ReaderTests.test_markers) ... ok
+test_nested_local_helpers (__main__.ReaderTests.test_nested_local_helpers) ... ok
+test_nonfunction_aliases (__main__.ReaderTests.test_nonfunction_aliases) ... ok
+test_parse_refusals (__main__.ReaderTests.test_parse_refusals) ... ok
+test_symbol_columns (__main__.ReaderTests.test_symbol_columns) ... ok
+test_valid_inventory (__main__.ReaderTests.test_valid_inventory) ... ok
+test_warnings (__main__.ReaderTests.test_warnings) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.009s
+
+OK
