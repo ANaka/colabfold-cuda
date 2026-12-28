@@ -1419,7 +1419,24 @@ def resource_table(path):
 
 
 def inspect_linked(exe, objects, expected, bound, jobs=1):
-    rows = resource_table(exe)
+    def symbol_counts():
+        symbols = capture(["cuobjdump", "-symbols", str(exe)])
+        counts = dict.fromkeys(("qb_ptr", "LF_FL_PVOVF", "TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"), 0)
+        for line in symbols.splitlines():
+            if "STT_OBJECT" in line:
+                for name in counts:
+                    counts[name] += name in line
+        return counts
+
+    # Read both reports before the object pool. Delay symbol errors until after
+    # object validation and keep only the four counts from a successful read.
+    pending_symbols = None
+    if jobs and jobs > 1:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_symbols = pool.submit(symbol_counts)
+            rows = resource_table(exe)
+    else:
+        rows = resource_table(exe)
     found = {}
 
     def check(table):
@@ -1451,12 +1468,11 @@ def inspect_linked(exe, objects, expected, bound, jobs=1):
             pending.clear()
             pool.shutdown(wait=True, cancel_futures=True)
     require(len(found) == sum(expected.values()), "Wrong linked kernel count")
-    symbols = capture(["cuobjdump", "-symbols", str(exe)])
-    count = sum("STT_OBJECT" in x and "qb_ptr" in x for x in symbols.splitlines())
+    counts = pending_symbols.result() if pending_symbols is not None else symbol_counts()
+    count = counts.pop("qb_ptr")
     require(count == bound, f"Expected {bound} flag pointer tables, saw {count}")
-    for flag in ("LF_FL_PVOVF", "TOK_S192_OVF_MASK", "TOK_S192_OVF_MAX"):
-        hits = [x for x in symbols.splitlines() if "STT_OBJECT" in x and flag in x]
-        require(len(hits) == 1, f"{flag} must have one definition, found {len(hits)}")
+    for flag, hits in counts.items():
+        require(hits == 1, f"{flag} must have one definition, found {hits}")
     log(f"Checked {len(found)} linked kernels and a single definition of each overflow flag")
 
 
