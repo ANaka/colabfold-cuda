@@ -1,0 +1,3 @@
+# Peak memory during synthetic host relinks
+
+Run the three predeclared inputs in one new guest, independent from the timing study. Each case has ABBA then BAAB after a fresh original prepared build. Same source edits and admission checks as host05. Only read the process tree of each child launched by the test. Sum PSS and RSS from smaps_rollup about every 10 ms. Report median and maximum of the 4 sampled peaks per scheduling option. Peaks between observations may be missed and shared pages count in multiple RSS values. Retain raw sample times, commands and permission error counts. Keep these times out of the elapsed study.

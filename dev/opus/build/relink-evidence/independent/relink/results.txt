@@ -1,0 +1,77 @@
+2b1bafbe63c9eaf55513f9b4f1fa478322f141d6a1e6113e58ff80118f5b23f5 test_relink.py
+cb5e4b9c265b57eb68e5f94061be8af2c2cf3059561e4afbd926909278e26b0a ../../relink05/dev/opus/build/warp-split.py
+Python 3.10.9
+test_device_failure_does_not_publish (__main__.Tests) ... ok
+test_host_first_diagnostics (__main__.Tests) ... ok
+test_interruption_survives_concurrent_host_error (__main__.Tests) ... ok
+test_success_both_orders (__main__.Tests) ... ok
+test_validation_stops_before_stub_write (__main__.Tests) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.062s
+
+OK
+----------------------------------------------------------------------
+Ran 20 tests in 0.221s
+
+OK
+Python 3.11.17
+test_device_failure_does_not_publish (__main__.Tests.test_device_failure_does_not_publish) ... ok
+test_host_first_diagnostics (__main__.Tests.test_host_first_diagnostics) ... ok
+test_interruption_survives_concurrent_host_error (__main__.Tests.test_interruption_survives_concurrent_host_error) ... ok
+test_success_both_orders (__main__.Tests.test_success_both_orders) ... ok
+test_validation_stops_before_stub_write (__main__.Tests.test_validation_stops_before_stub_write) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.057s
+
+OK
+----------------------------------------------------------------------
+Ran 20 tests in 0.204s
+
+OK
+Python 3.12.15
+test_device_failure_does_not_publish (__main__.Tests.test_device_failure_does_not_publish) ... ok
+test_host_first_diagnostics (__main__.Tests.test_host_first_diagnostics) ... ok
+test_interruption_survives_concurrent_host_error (__main__.Tests.test_interruption_survives_concurrent_host_error) ... ok
+test_success_both_orders (__main__.Tests.test_success_both_orders) ... ok
+test_validation_stops_before_stub_write (__main__.Tests.test_validation_stops_before_stub_write) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.061s
+
+OK
+----------------------------------------------------------------------
+Ran 20 tests in 0.283s
+
+OK
+Python 3.13.17
+test_device_failure_does_not_publish (__main__.Tests.test_device_failure_does_not_publish) ... ok
+test_host_first_diagnostics (__main__.Tests.test_host_first_diagnostics) ... ok
+test_interruption_survives_concurrent_host_error (__main__.Tests.test_interruption_survives_concurrent_host_error) ... ok
+test_success_both_orders (__main__.Tests.test_success_both_orders) ... ok
+test_validation_stops_before_stub_write (__main__.Tests.test_validation_stops_before_stub_write) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.070s
+
+OK
+----------------------------------------------------------------------
+Ran 20 tests in 0.254s
+
+OK
+Python 3.14.9
+test_device_failure_does_not_publish (__main__.Tests.test_device_failure_does_not_publish) ... ok
+test_host_first_diagnostics (__main__.Tests.test_host_first_diagnostics) ... ok
+test_interruption_survives_concurrent_host_error (__main__.Tests.test_interruption_survives_concurrent_host_error) ... ok
+test_success_both_orders (__main__.Tests.test_success_both_orders) ... ok
+test_validation_stops_before_stub_write (__main__.Tests.test_validation_stops_before_stub_write) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.064s
+
+OK
+----------------------------------------------------------------------
+Ran 20 tests in 0.222s
+
+OK
