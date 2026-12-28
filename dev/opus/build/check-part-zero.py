@@ -104,7 +104,8 @@ sys.exit(7 if mode == "exit" else 0)
                 ptx = ["-Ofc=max"] if mode == "B" else []
                 outputs = split["device_outputs"](self.keep, flags, "sample.cu", log, ptx)
                 if mode in ("A", "B"):
-                    with outputs as (stub, gpu):
+                    with outputs as (stub, gpu, ptx_file):
+                        self.assertEqual(ptx_file.read_bytes(), b"ptx")
                         self.assertEqual(stub.read_bytes(), b"complete")
                         expected = b"x" * 4096 + mode.encode()
                         self.assertEqual(split["normalized_gpu_sha256"](gpu), hashlib.sha256(expected).hexdigest())
@@ -120,6 +121,41 @@ sys.exit(7 if mode == "exit" else 0)
         self.gpu.write_bytes(prefix + b"#line 10\r\nkeep 17\r\n# 44\rkeep 19")
         expected = b"x" * (1 << 20) + b"_INTERNAL_<MOD>_42_src_<MOD>\rkeep 17\r\nkeep 19"
         self.assertEqual(split["normalized_gpu_sha256"](self.gpu), hashlib.sha256(expected).hexdigest())
+
+    def test_ptx_preserves_launch_attributes(self):
+        # A fresh slot moves the internal namespace, even on a plain host edit.
+        path = self.keep / "sample.ptx"
+
+        for unit in (b"6_af3_cu", b"9_af3_sp_cu"):
+            def digest(data, slot=b"aaaaaaaa"):
+                path.write_bytes(data)
+                (self.keep / "sample.module_id").write_bytes(b"_" + slot + b"_" + unit + b"_12345678")
+                return split["ptx_sha256"](path)
+
+            scope = b"_INTERNAL_aaaaaaaa_" + unit + b"_12345678"
+            symbol = b"_ZN%d" % len(scope) + scope + b"3fooILi2EEEvv"
+            other = symbol.replace(b"aaaaaaaa", b"cccccccc")
+            data = other + b"\n" + symbol + b"\n.reqnctapercluster 2, 1, 1\n" + symbol
+            before = digest(data)
+            self.assertEqual(before, digest(data.replace(b"aaaaaaaa", b"bbbbbbbb"), b"bbbbbbbb"))
+            self.assertNotEqual(before, digest(data.replace(b"aaaaaaaa", b"bbbbbbbb")))
+            self.assertNotEqual(before, digest(data.replace(b"cccccccc", b"dddddddd")))
+            self.assertNotEqual(before, digest(data.replace(b"12345678", b"98765432")))
+            self.assertNotEqual(before, digest(data.replace(b"2, 1, 1", b"4, 1, 1")))
+            self.assertNotEqual(before, digest(data.replace(b"Li2", b"Li4")))
+            self.assertNotEqual(before, digest(b"# 29\n" + data))
+
+    def test_prepared_retry_clears_old_ptx(self):
+        stamp = self.ref / split["P0_PTX"]
+        ptx = self.keep / "part.ptx"
+        (self.keep / "af3_sp.module_id").write_bytes(b"_aabbccdd_9_af3_sp_cu_12345678")
+        ptx.write_bytes(b".reqnctapercluster 2, 1, 1\n")
+        save(self.keep, self.ref, prepare_host_only=True)
+        self.assertEqual(stamp.read_text().strip(), hashlib.sha256(ptx.read_bytes()).hexdigest())
+        ptx.unlink()
+        with self.assertRaisesRegex(ValueError, "Expected one retained"):
+            save(self.keep, self.ref, prepare_host_only=True)
+        self.assertFalse(stamp.exists())
 
     def test_chained_reuse(self):
         for src, dst in ((self.ref, self.child), (self.child, self.next_slot)):

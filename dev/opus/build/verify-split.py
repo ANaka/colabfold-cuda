@@ -309,6 +309,62 @@ def reject_unprepared(src, slot, base):
         raise RuntimeError(f"Unprepared reference reached staging or lacked guidance: {result.stderr}")
 
 
+def check_cluster_relink(tmp, src, code):
+    """Changing only the cluster width can leave both .gpu dumps unchanged."""
+    cu = src / "af3/src/af3.cu"
+    base, host, fresh = (tmp / name for name in ("cluster-2", "cluster-host", "cluster-4"))
+    opts = ["--src", src, "--parts", "2"]
+    kernel = "__global__ void __cluster_dims__(2,1,1) clustered(int *p) { p[threadIdx.x]+=1; }"
+    wider = kernel.replace("(2,1,1)", "(4,1,1)")
+    clustered = code.replace("void launch(Param a) {", kernel + """
+void launch(Param a) {
+  clustered<<<8,128>>>(a.p);""")
+
+    def reject(slot, stage):
+        result = sp.run(
+            [sys.executable, "-B", script, "--src", src, "--slot", slot, "--previous", base, "--host-only"],
+            capture_output=True, text=True,
+        )
+        expected = f"Split stopped. {stage} PTX changed. Rebuild the split."
+        if result.returncode != 1 or result.stderr.splitlines()[-1:] != [expected]:
+            raise RuntimeError(f"Expected {stage} PTX rejection, got rc={result.returncode}: {result.stderr}")
+        if (slot / "cf-af3-sp").exists():
+            raise RuntimeError("Changed cluster dimensions reached the host-only link")
+
+    def attributes(slot, width):
+        text = sp.check_output(["cuobjdump", "-elf", slot / "cf-af3-sp"], text=True)
+        sections = re.findall(r"(?ms)^[ \t]*\.nv\.info\._Z9clusteredPi[ \t]*\n(.*?)(?=^[ \t]*\.|\Z)", text)
+        if not sections:
+            raise RuntimeError(f"No clustered kernel metadata in {slot}")
+        for section in sections:
+            values = re.findall(r"Attribute:\s*EIATTR_CTA_PER_CLUSTER\s+Format:\s*EIFMT_SVAL\s+Value:[ \t]*(.*)", section)
+            if len(values) != 1 or [int(v, 0) for v in values[0].split()] != [width, 1, 1]:
+                raise RuntimeError(f"Unexpected EIATTR_CTA_PER_CLUSTER in {slot}: {values}")
+        return len(sections)
+
+    try:
+        cu.write_text(clustered)
+        call(*opts, "--slot", base, "--prepare-host-only")
+        cu.write_text(clustered + 'extern "C" int host_only_sentinel_1(){return 1;}\n')
+        call("--src", src, "--slot", host, "--previous", base, "--host-only")
+        symbols = sp.check_output(["nm", host / "cf-af3-sp"], text=True)
+        if not re.search(r"(?m)^[0-9a-fA-F]+\s+T\s+host_only_sentinel_1$", symbols):
+            raise RuntimeError("Missing host symbol in clustered relink")
+        cu.write_text(clustered.replace(kernel, wider))
+        reject(tmp / "cluster-relink", "Device")
+        call(*opts, "--slot", fresh)
+        if not all((slot / "cf-af3-sp").is_file() for slot in (base, host, fresh)):
+            raise RuntimeError("Missing cluster control binary")
+        # Keep the standalone width at 2. Only the split wrapper sees 4.
+        cu.write_text(clustered.replace(kernel, f"#ifdef SP_LIST\n{wider}\n#else\n{kernel}\n#endif"))
+        reject(tmp / "cluster-wrapper", "Part 0")
+    finally:
+        cu.write_text(code)
+    copies = attributes(base, 2), attributes(host, 2), attributes(fresh, 4)
+    print(f"Cluster checks passed. Widths 2x1x1, 2x1x1, 4x1x1 (base, host, fresh), copies {copies}. "
+          "Host symbol present. Device and Part 0 PTX changes rejected.")
+
+
 def check_overlap_names(tmp, src):
     """An ordinary rename keeps the layout. A by-value cast can change just one include."""
     cu = src / "af3/src/af3.cu"
@@ -405,6 +461,7 @@ void launch(Param a) {
         print(call(*opts, "--slot", base, "--prepare-host-only"))
         print(call("--replay", base))
         check_registration_tail(base, tmp)
+        check_cluster_relink(tmp, src, code)
         pins = (base / ".sp-pin").read_text().splitlines()
         if not any("demoILi3E" in k for k in pins):
             raise RuntimeError("The kernel writing the device global was not pinned on this toolkit")
@@ -639,6 +696,12 @@ void update(int s, const int* t) {
         call("--replay", base)
         reject_unprepared(src, tmp / "legacy", base)
         legacy.rename(digest)
+        for key in ("FULL_PTX", "P0_PTX"):
+            stamp = digest.with_name(runpy.run_path(str(script))[key])
+            saved = stamp.read_bytes()
+            stamp.unlink()
+            reject_unprepared(src, tmp / ("missing-" + key), base)
+            stamp.write_bytes(saved)
         check_missing_digest(src, tmp / "missing-fresh", base)
         ho_ok = tmp / "host-only-ok"
         ho_out = call("--src", src, "--slot", ho_ok, "--previous", base, "--host-only")
