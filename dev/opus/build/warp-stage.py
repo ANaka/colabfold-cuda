@@ -33,7 +33,10 @@ def read_file(f):
     require(stat.S_ISREG(st.st_mode) and 0 <= st.st_size < 64 << 20, f"Unexpected file {f}")
     with os.fdopen(os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as h:
         require(os.path.samestat(st, os.fstat(h.fileno())), f"File changed {f}")
-        b = h.read((64 << 20) + 1)
+        # Avoid a 64 MiB request for each small header. Keep the original
+        # large-file path and always allow an extra byte to detect growth.
+        size = st.st_size if st.st_size < 128 << 10 else 64 << 20
+        b = h.read(size + 1)
     require(len(b) == st.st_size, f"File size changed {f}")
     return b
 
