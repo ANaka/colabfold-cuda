@@ -1,0 +1,115 @@
+3.10.9 (main, Mar 20 2023, 16:06:18) [Clang 14.0.0 (clang-1400.0.29.202)]
+../../ordered13/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+../../tip08/dev/opus/build/verify-split.py 398cb2023c2603456c17b7347eb1c470045d4ff30797b9f6a5646c99bbb23c17
+test_captured_status_after_tool_warning (__main__.TestSmoke) ... ok
+test_cli_opt_in (__main__.TestSmoke) ... ok
+test_cli_unknown_argument_does_not_run (__main__.TestSmoke) ... ok
+test_direct_tool_failures (__main__.TestSmoke) ... ok
+test_early_foreground_error_and_background_status (__main__.TestSmoke) ... ok
+test_failed_join (__main__.TestSmoke) ... ok
+test_foreground_after_completed_worker (__main__.TestSmoke) ... ok
+test_foreground_unexpected_status_preserves_stdout (__main__.TestSmoke) ... ok
+test_interrupted_pending_join_and_large_log (__main__.TestSmoke) ... ok
+test_main_failure_priority_and_drain (__main__.TestSmoke) ... ok
+test_no_worker_before_preflight (__main__.TestSmoke) ... ok
+test_order_and_isolation (__main__.TestSmoke) ... ok
+test_tool_errors_losing_to_foreground (__main__.TestSmoke) ... ok
+test_unexpected_status_surfaces_at_join (__main__.TestSmoke) ... ok
+test_warnings_exactly_once_at_each_join (__main__.TestSmoke) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.579s
+
+OK
+3.11.17 (main, Oct 21 2026, 17:46:23) [Clang 23.1.3 ]
+../../ordered13/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+../../tip08/dev/opus/build/verify-split.py 398cb2023c2603456c17b7347eb1c470045d4ff30797b9f6a5646c99bbb23c17
+test_captured_status_after_tool_warning (__main__.TestSmoke.test_captured_status_after_tool_warning) ... ok
+test_cli_opt_in (__main__.TestSmoke.test_cli_opt_in) ... ok
+test_cli_unknown_argument_does_not_run (__main__.TestSmoke.test_cli_unknown_argument_does_not_run) ... ok
+test_direct_tool_failures (__main__.TestSmoke.test_direct_tool_failures) ... ok
+test_early_foreground_error_and_background_status (__main__.TestSmoke.test_early_foreground_error_and_background_status) ... ok
+test_failed_join (__main__.TestSmoke.test_failed_join) ... ok
+test_foreground_after_completed_worker (__main__.TestSmoke.test_foreground_after_completed_worker) ... ok
+test_foreground_unexpected_status_preserves_stdout (__main__.TestSmoke.test_foreground_unexpected_status_preserves_stdout) ... ok
+test_interrupted_pending_join_and_large_log (__main__.TestSmoke.test_interrupted_pending_join_and_large_log) ... ok
+test_main_failure_priority_and_drain (__main__.TestSmoke.test_main_failure_priority_and_drain) ... ok
+test_no_worker_before_preflight (__main__.TestSmoke.test_no_worker_before_preflight) ... ok
+test_order_and_isolation (__main__.TestSmoke.test_order_and_isolation) ... ok
+test_tool_errors_losing_to_foreground (__main__.TestSmoke.test_tool_errors_losing_to_foreground) ... ok
+test_unexpected_status_surfaces_at_join (__main__.TestSmoke.test_unexpected_status_surfaces_at_join) ... ok
+test_warnings_exactly_once_at_each_join (__main__.TestSmoke.test_warnings_exactly_once_at_each_join) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.615s
+
+OK
+3.12.15 (main, Sep 30 2026, 22:04:19) [Clang 21.0.0 (clang-2100.3.34.2)]
+../../ordered13/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+../../tip08/dev/opus/build/verify-split.py 398cb2023c2603456c17b7347eb1c470045d4ff30797b9f6a5646c99bbb23c17
+test_captured_status_after_tool_warning (__main__.TestSmoke.test_captured_status_after_tool_warning) ... ok
+test_cli_opt_in (__main__.TestSmoke.test_cli_opt_in) ... ok
+test_cli_unknown_argument_does_not_run (__main__.TestSmoke.test_cli_unknown_argument_does_not_run) ... ok
+test_direct_tool_failures (__main__.TestSmoke.test_direct_tool_failures) ... ok
+test_early_foreground_error_and_background_status (__main__.TestSmoke.test_early_foreground_error_and_background_status) ... ok
+test_failed_join (__main__.TestSmoke.test_failed_join) ... ok
+test_foreground_after_completed_worker (__main__.TestSmoke.test_foreground_after_completed_worker) ... ok
+test_foreground_unexpected_status_preserves_stdout (__main__.TestSmoke.test_foreground_unexpected_status_preserves_stdout) ... ok
+test_interrupted_pending_join_and_large_log (__main__.TestSmoke.test_interrupted_pending_join_and_large_log) ... ok
+test_main_failure_priority_and_drain (__main__.TestSmoke.test_main_failure_priority_and_drain) ... ok
+test_no_worker_before_preflight (__main__.TestSmoke.test_no_worker_before_preflight) ... ok
+test_order_and_isolation (__main__.TestSmoke.test_order_and_isolation) ... ok
+test_tool_errors_losing_to_foreground (__main__.TestSmoke.test_tool_errors_losing_to_foreground) ... ok
+test_unexpected_status_surfaces_at_join (__main__.TestSmoke.test_unexpected_status_surfaces_at_join) ... ok
+test_warnings_exactly_once_at_each_join (__main__.TestSmoke.test_warnings_exactly_once_at_each_join) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.668s
+
+OK
+3.13.17 (main, Oct 21 2026, 13:48:20) [Clang 21.0.0 (clang-2100.3.34.2)]
+../../ordered13/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+../../tip08/dev/opus/build/verify-split.py 398cb2023c2603456c17b7347eb1c470045d4ff30797b9f6a5646c99bbb23c17
+test_captured_status_after_tool_warning (__main__.TestSmoke.test_captured_status_after_tool_warning) ... ok
+test_cli_opt_in (__main__.TestSmoke.test_cli_opt_in) ... ok
+test_cli_unknown_argument_does_not_run (__main__.TestSmoke.test_cli_unknown_argument_does_not_run) ... ok
+test_direct_tool_failures (__main__.TestSmoke.test_direct_tool_failures) ... ok
+test_early_foreground_error_and_background_status (__main__.TestSmoke.test_early_foreground_error_and_background_status) ... ok
+test_failed_join (__main__.TestSmoke.test_failed_join) ... ok
+test_foreground_after_completed_worker (__main__.TestSmoke.test_foreground_after_completed_worker) ... ok
+test_foreground_unexpected_status_preserves_stdout (__main__.TestSmoke.test_foreground_unexpected_status_preserves_stdout) ... ok
+test_interrupted_pending_join_and_large_log (__main__.TestSmoke.test_interrupted_pending_join_and_large_log) ... ok
+test_main_failure_priority_and_drain (__main__.TestSmoke.test_main_failure_priority_and_drain) ... ok
+test_no_worker_before_preflight (__main__.TestSmoke.test_no_worker_before_preflight) ... ok
+test_order_and_isolation (__main__.TestSmoke.test_order_and_isolation) ... ok
+test_tool_errors_losing_to_foreground (__main__.TestSmoke.test_tool_errors_losing_to_foreground) ... ok
+test_unexpected_status_surfaces_at_join (__main__.TestSmoke.test_unexpected_status_surfaces_at_join) ... ok
+test_warnings_exactly_once_at_each_join (__main__.TestSmoke.test_warnings_exactly_once_at_each_join) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.684s
+
+OK
+3.14.9 (main, Oct 21 2026, 06:02:15) [Clang 21.0.0 (clang-2100.3.34.2)]
+../../ordered13/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+../../tip08/dev/opus/build/verify-split.py 398cb2023c2603456c17b7347eb1c470045d4ff30797b9f6a5646c99bbb23c17
+test_captured_status_after_tool_warning (__main__.TestSmoke.test_captured_status_after_tool_warning) ... ok
+test_cli_opt_in (__main__.TestSmoke.test_cli_opt_in) ... ok
+test_cli_unknown_argument_does_not_run (__main__.TestSmoke.test_cli_unknown_argument_does_not_run) ... ok
+test_direct_tool_failures (__main__.TestSmoke.test_direct_tool_failures) ... ok
+test_early_foreground_error_and_background_status (__main__.TestSmoke.test_early_foreground_error_and_background_status) ... ok
+test_failed_join (__main__.TestSmoke.test_failed_join) ... ok
+test_foreground_after_completed_worker (__main__.TestSmoke.test_foreground_after_completed_worker) ... ok
+test_foreground_unexpected_status_preserves_stdout (__main__.TestSmoke.test_foreground_unexpected_status_preserves_stdout) ... ok
+test_interrupted_pending_join_and_large_log (__main__.TestSmoke.test_interrupted_pending_join_and_large_log) ... ok
+test_main_failure_priority_and_drain (__main__.TestSmoke.test_main_failure_priority_and_drain) ... ok
+test_no_worker_before_preflight (__main__.TestSmoke.test_no_worker_before_preflight) ... ok
+test_order_and_isolation (__main__.TestSmoke.test_order_and_isolation) ... ok
+test_tool_errors_losing_to_foreground (__main__.TestSmoke.test_tool_errors_losing_to_foreground) ... ok
+test_unexpected_status_surfaces_at_join (__main__.TestSmoke.test_unexpected_status_surfaces_at_join) ... ok
+test_warnings_exactly_once_at_each_join (__main__.TestSmoke.test_warnings_exactly_once_at_each_join) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.651s
+
+OK
