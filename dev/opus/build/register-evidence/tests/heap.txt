@@ -1,0 +1,12 @@
+3.12.15 input bytes [3232782, 3234874, 3234590]
+parent old retained_B 187 peak_B 13191256 keys 0
+parent current retained_B 605 peak_B 7953297 keys 0
+parent old retained_B 958 peak_B 13192131 keys 0
+parent current retained_B 1344 peak_B 7954036 keys 0
+parent third retained_B 1634 peak_B 7953731 keys 0
+candidate old retained_B 6130522 peak_B 13191304 keys 1
+candidate current retained_B 12264167 peak_B 14175503 keys 2
+candidate old retained_B 12264526 peak_B 18736298 keys 2
+candidate current retained_B 12264885 peak_B 18740833 keys 2
+candidate third retained_B 12267044 peak_B 20308528 keys 2
+candidate after clear retained_B 2434
