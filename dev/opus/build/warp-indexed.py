@@ -27,6 +27,8 @@ def inventory(data, warnings, image_bytes):
     sections = {}
     labels = set()
     functions = {}
+    helpers = {}
+    other_names = set()
     ranges = []
     nsec = nsym = 0
     symtab = None
@@ -69,16 +71,32 @@ def inventory(data, warnings, image_bytes):
                 labels.add(i)
             continue
         name = fields[-1]
-        number, size, i = nsym - 1, int(fields[2], 0), int(ndx)
-        require(number and int(fields[1], 16) == 0 and fields[4:6] == [b"GLOBAL", b"DEFAULT"]
-                and len(fields) == column + 2 and (column == 6 or fields[7] == b"10]")
-                and re.fullmatch(rb"[a-zA-Z_]\w*", name), "unexpected function")
-        require(i not in functions, "aliased function")
-        functions[i] = (name, number, size, symtab)
+        number, start, size = nsym - 1, int(fields[1], 16), int(fields[2], 0)
+        require(number and fields[5] == b"DEFAULT" and len(fields) == column + 2
+                and re.fullmatch(rb"[a-zA-Z_$][\w.$]*", name), "unexpected function")
+        if ndx == b"UND":
+            require(fields[4] in (b"GLOBAL", b"WEAK") and column == 6 and start == size == 0,
+                    "invalid undefined function")
+            other_names.add(name)
+            continue
+        i = int(ndx)
+        require(i in sections, "function outside code")
+        if number == sections[i][1]:
+            # Only sh_info names the entry. It owns the entire section, including helpers.
+            require(fields[4] in (b"GLOBAL", b"LOCAL") and start == 0
+                    and (column == 6 or fields[7] == b"10]"), "unexpected entry")
+            functions[i] = (name, number, size, symtab)
+        else:
+            require(fields[4] in (b"WEAK", b"LOCAL") and column == 6 and start % 16 == size % 16 == 0
+                    and 0 < start < start + size <= sections[i][2], "unexpected helper")
+            helpers.setdefault(i, []).append((start, start + size))
+            other_names.add(name)
     require(nsec == int(headers[0]) and nsym == int(table[1]), "incomplete ELF tables")
     require(symtab and functions and functions == sections, "inconsistent function inventory")
-    ranges.sort()
-    require(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping sections")
+    require(other_names.isdisjoint(k for k, _, _, _ in functions.values()), "ambiguous entry name")
+    for spans in [ranges, *helpers.values()]:
+        spans.sort()
+        require(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), "overlapping code ranges")
     # binutils 2.42 warns on CUDA's use of sh_info for the function symbol.
     if warnings:
         expected = [f"readelf: Warning: [{i}]: Unexpected value ({s}) in info field.".encode()
@@ -100,7 +118,7 @@ def groups(symbols, jobs):
     return parts
 
 
-SECTION = re.compile(rb'\.section\s+\.text\.(\w+),"ax",@progbits')
+SECTION = re.compile(rb'\.section\s+\.text\.([a-zA-Z_$][\w.$]*),"ax",@progbits')
 FIRST = re.compile(rb"/\*([0-9a-fA-F]+)\*/\s+[^/]+/\* 0x[0-9a-fA-F]{16} \*/")
 SECOND = re.compile(rb"/\* 0x[0-9a-fA-F]{16} \*/")
 
