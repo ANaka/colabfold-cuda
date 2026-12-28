@@ -1389,26 +1389,31 @@ def check_parameter_bank(label, old, new):
 
 
 def resource_values(line):
-    # cuobjdump may print e.g. CONSTANT[2]:12 before CONSTANT[0]:1408.
-    # Place the five fields used by the ABI / resource checks first, preserving
-    # every other field for the object-to-executable consistency check.
-    fields = re.findall(r"(\S+?):(\d+)(?=\s|$)", line)
-    values = dict(fields)
+    # The last colon separates the decimal value. Keep extra fields in dump order.
+    fields = line.split()
+    values = {}
+    for field in fields:
+        key, _, value = field.rpartition(":")
+        if key and value.isdecimal():
+            values[key] = value
     keys = ("REG", "STACK", "SHARED", "LOCAL", "CONSTANT[0]")
     require(
-        len(fields) == len(values) == len(line.split()) and all(k in values for k in keys),
+        len(values) == len(fields) and all(k in values for k in keys),
         "Incomplete or ambiguous cuobjdump resource row: " + line[:240],
     )
-    return tuple(int(values[k]) for k in keys) + tuple(int(v) for k, v in fields if k not in keys)
+    # Put the ABI and resource fields first, even if CONSTANT[2] precedes CONSTANT[0].
+    fixed = tuple(int(values.pop(k)) for k in keys)
+    return fixed + tuple(map(int, values.values()))
 
 
 def resource_table(path):
     text = capture(["cuobjdump", "-res-usage", str(path)])
     rows = re.findall(r"Function ([^:\s]+):\s+([^\n]+)", text)
     parse = resource_values
-    # Only cache within this dump if the first cache-sized sample shows reuse.
+    # Shorter objects can also repeat resource rows. Skip tiny or all-distinct samples.
     capacity = 1024
-    if len(rows) >= capacity and len({v for _, v in rows[:capacity]}) < capacity:
+    sample = min(len(rows), capacity)
+    if sample >= 32 and len({v for _, v in rows[:sample]}) < sample:
         parse = functools.lru_cache(maxsize=capacity)(parse)
     return {k: parse(v) for k, v in rows}
 
