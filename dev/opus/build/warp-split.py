@@ -408,12 +408,13 @@ def scan(folder, i, probe=False):
     return refs & owners
 
 
-def compile_and_scan(pool, rebuild, sides, compile_part, read_part):
+def compile_and_scan(pool, rebuild, sides, compile_part, read_part, *, submitted=None):
     """Use spare compiler slots for required reads of completed objects."""
     builds, reads = {}, {}
     try:
         for i in rebuild:
-            builds[pool.submit(compile_part, i)] = i
+            job = pool.submit(compile_part, i) if submitted is None else submitted[i]
+            builds[job] = i
         # Unchanged sides on a retry still need a fresh scan.
         for i in sides:
             if i not in rebuild:
@@ -437,7 +438,7 @@ def compile_and_scan(pool, rebuild, sides, compile_part, read_part):
         raise
 
 
-def checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers):
+def checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers, audit_front):
     """Compile with the old assignments while independently producing new ones."""
     old = previous / ".sp" / "stub.c"
     stub = folder / "stub.c"
@@ -485,12 +486,13 @@ def checked_overlap(collect, folder, previous, n, compile_part, build_extra, wor
     # Only the caller waits for futures. A serial worker validates the old layout
     # first and leaves all compilation of parts to the regular path.
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        front = pool.submit(validate)
-        pair = pool.submit(auxiliary)
         parts = []
-        if workers > 1:
-            parts = [pool.submit(compile_part, i, stop) for i in range(n + 1)]
         try:
+            front = pool.submit(validate)
+            pair = pool.submit(auxiliary)
+            if workers > 1:
+                for i in range(n + 1):
+                    parts.append(pool.submit(compile_part, i, stop))
             current, same = front.result()
             pair.result()
             elapsed = time.monotonic() - started
@@ -499,10 +501,30 @@ def checked_overlap(collect, folder, previous, n, compile_part, build_extra, wor
                     f"Overlapped inventory verified after {elapsed:.1f} s, {2 * (n + 1)} files match",
                     flush=True,
                 )
-                for part in parts:
-                    part.result()
-                return current, bool(parts)
+                if not parts:
+                    return current, None
+                ensure(not stop.is_set(), "Stopped provisional build")
+                # If the front end ran last, surface any build error before starting reads.
+                if all(part.done() for part in parts):
+                    for part in parts:
+                        part.result()
+                try:
+                    audit_front(current)
+                except Exception:
+                    # Preserve part failures ahead of any front audit error.
+                    for part in parts:
+                        part.result()
+                    raise
+                # Only now do the provisional producers own the accepted assignment.
+                return current, compile_and_scan(
+                    pool, range(n + 1), range(1, n + 1), compile_part,
+                    lambda i: scan(folder, i), submitted=parts,
+                )
             print(f"Assignment changed after {elapsed:.1f} s, discarding provisional objects", flush=True)
+        except BaseException:
+            for part in parts:
+                part.cancel()
+            raise
         finally:
             stop.set()
     # Workers have exited. Move only files from this fresh invocation out of the link directory.
@@ -513,7 +535,7 @@ def checked_overlap(collect, folder, previous, n, compile_part, build_extra, wor
             old_file = folder / f"p{i}.{suffix}"
             if old_file.exists():
                 old_file.rename(retired / old_file.name)
-    return current, False
+    return current, None
 
 
 def split_build(
@@ -624,10 +646,16 @@ def split_build(
         else:
             frontend(work, flags, folder)
 
-    ready = False
+    def audit_front(keep):
+        (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
+        pins["audit"](root, "front")
+
+    adopted = None
     if overlap:
         ensure(previous is not None, "Overlap needs a previous complete split")
-        keep, ready = checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers)
+        keep, adopted = checked_overlap(
+            collect, folder, previous, n, compile_part, build_extra, workers, audit_front,
+        )
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             front = pool.submit(collect)
@@ -670,7 +698,9 @@ def split_build(
     clean = {}
     producer = {i: 1 for i in ids}
     for attempt in range(1, 4):
-        if not ready:
+        if attempt == 1 and adopted is not None:
+            results = adopted
+        else:
             assign(folder / "stub.c", folder, n, keep, families if attempt == 1 else None)
             if hints is not None and attempt == 1:
                 # Freeze actual main ownership for retries, dropping stale hints.
@@ -679,20 +709,16 @@ def split_build(
                     print("Using", len(keep), "of", len(hints), "pin hints", flush=True)
                 else:
                     print(len(keep & hints), "matching pins and", len(keep - hints), "family predictions", flush=True)
-        (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
-        pins["audit"](root, "front")
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            rebuild = []
-            if not ready:
-                rebuild = [i for i in ids if i not in clean or layout(i) != clean[i]]
-                if attempt > 1:
-                    print(f"Recompiling {len(rebuild)} of {len(ids)} parts", flush=True)
-                    for i in rebuild:
-                        for ext in ("csv", "log"):
-                            (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
-                        producer[i] = attempt
-            ready = False
-            results = compile_and_scan(pool, rebuild, range(1, n + 1), compile_part, lambda i: scan(folder, i))
+            audit_front(keep)
+            rebuild = [i for i in ids if i not in clean or layout(i) != clean[i]]
+            if attempt > 1:
+                print(f"Recompiling {len(rebuild)} of {len(ids)} parts", flush=True)
+                for i in rebuild:
+                    for ext in ("csv", "log"):
+                        (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
+                    producer[i] = attempt
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = compile_and_scan(pool, rebuild, range(1, n + 1), compile_part, lambda i: scan(folder, i))
         new = set().union(*results)
         (folder / "newpin").write_text("".join(k + "\n" for k in sorted(new)))
         if not new:
