@@ -3,7 +3,7 @@
 //   2. global memory: read and write bandwidth over a buffer far past L2
 //   3. L2 -> shared memory by TMA, a block an SM: bytes/s an SM and summed
 //   4. a launch: an empty kernel after another, us
-// nvcc -O2 -std=c++17 -arch=sm_90a dev/probes/sol.cu -o sol -lcuda && ./sol
+// nvcc -O2 -std=c++17 -gencode=arch=compute_90a,code=sm_90a dev/probes/sol.cu -o sol -lcuda && ./sol
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -75,7 +75,9 @@ DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared:
 DEVI void barExpect(uint64_t* b, uint32_t bytes) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" :: "r"(su(b)), "r"(bytes) : "memory"); }
 DEVI void barWait(uint64_t* b, uint32_t phase) { uint32_t ok = 0; while (!ok) asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n" : "=r"(ok) : "r"(su(b)), "r"(phase) : "memory"); }
 // a block an SM streaming `iters` x 128 KB of an L2-resident buffer into shared memory by TMA
-__global__ void __launch_bounds__(128, 1) tmaK(const __grid_constant__ CUtensorMap m, int iters, int rowsTotal) {
+// Keep the fixed buffer size visible to the compiler so each tile avoids a runtime 64-bit remainder.
+template <int rowsTotal>
+__global__ void __launch_bounds__(128, 1) tmaK(const __grid_constant__ CUtensorMap m, int iters) {
   extern __shared__ __align__(1024) uint8_t sm[];
   uint64_t* bar = reinterpret_cast<uint64_t*>(sm + 131072);
   if (threadIdx.x == 0) { barInit(bar, 1); asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory"); }
@@ -130,9 +132,9 @@ int main() {
   { const size_t rows = 131072; uint8_t* l2; CK(cudaMalloc(&l2, rows * 128)); CK(cudaMemset(l2, 1, rows * 128));
     CUtensorMap m; const cuuint64_t dims[2] = {128, rows}, strides[1] = {128}; const cuuint32_t box[2] = {128, 128}, es[2] = {1, 1};
     CK(cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, l2, dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
-    CK(cudaFuncSetAttribute(tmaK, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072 + 64));
-    for (int g : {1, sms / 4, sms}) { const int iters = 4000; tmaK<<<g, 128, 131072 + 64>>>(m, 10, (int)rows);
-      const double s = secs([&] { tmaK<<<g, 128, 131072 + 64>>>(m, iters, (int)rows); });
+    CK(cudaFuncSetAttribute(tmaK<rows>, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072 + 64));
+    for (int g : {1, sms / 4, sms}) { const int iters = 4000; tmaK<rows><<<g, 128, 131072 + 64>>>(m, 10);
+      const double s = secs([&] { tmaK<rows><<<g, 128, 131072 + 64>>>(m, iters); });
       printf("  L2 -> shared memory by TMA, %3d block(s): %.0f GB/s an SM, %.2f TB/s summed\n", g, 131072.0 * iters / s / 1e9, 131072.0 * iters * g / s / 1e12); } }
   // 4. a launch
   { const int n = 20000; emptyK<<<sms, 128>>>(); const double s = secs([&] { for (int i = 0; i < n; ++i) emptyK<<<sms, 128>>>(); });
