@@ -475,6 +475,16 @@ class ProfileTest(unittest.TestCase):
                     self.profile([(1, 2, "K"), (3, 4, "x"), tail], "--seq", "K", "1", devices=devices)
                 self.assertIn(message, err.exception.output)
 
+    def test_sequence_counts_only_final_marker_suffix(self):
+        # The marker sorts behind longer ties. The hidden outer row still
+        # covers the visible context, but the old crossing row is excluded.
+        rows = [(0, 100, "old"), (0, 1, "M"), (1, 2, "T"), (2, 3, "T"),
+                (10, 30, "outer"), (10, 16, "T"), (10, 11, "M"), (12, 14, "T"),
+                (14, 15, "m"), (15, 31, "T"), (32, 34, "T")]
+        out = self.profile(rows, "--last-from", "M", "--seq", "T", "2", nocase=True)
+        self.assertEqual(re.findall(r"\+\s*([0-9.]+)\s+(\w+)", out),
+                         [("0.0", "T"), ("0.0", "m"), ("1000.0", "T"), ("2000.0", "T")])
+
     def test_sequence_checks_sources_before_marker(self):
         rows = [(1, 10, "old"), (5, 7, "mark"), (6, 9, "target")]
         with self.assertRaises(subprocess.CalledProcessError) as err:

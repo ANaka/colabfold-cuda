@@ -111,8 +111,9 @@ def coverage(rows, first, prefix_end=None):
 class SequenceWindow:
     """Select two context rows and the requested sequence around the middle match."""
 
-    def __init__(self, name, count, matches):
+    def __init__(self, name, count, matches, cutoff=None):
         self.name = name
+        self.cutoff = cutoff
         self.skip = matches // 2
         self.count = count
         self.context = collections.deque()
@@ -127,10 +128,10 @@ class SequenceWindow:
                     end = self.context.popleft()[1]
                     if self.prefix_end is None or end > self.prefix_end:
                         self.prefix_end = end
-                self.context.append(row[:6])
+                self.context.append(row)
                 return False
             self.index = len(self.context)
-            rows.extend(self.context)
+            rows.extend(r[:6] for r in self.context)
         return len(rows) < self.index + self.count
 
 
@@ -195,6 +196,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
     missing = False
     deferred = None
     bad_source = len(sources)
+    numeric = (int, float)
     for row in cursor:
         start, stop = row[0], row[1]
         if first is None:
@@ -210,8 +212,13 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         if sequence is not None:
             # On malformed timestamps, replay the original validation and
             # arithmetic in order, including errors outside the display.
-            if not isinstance(start, (int, float)) or not isinstance(stop, (int, float)) or stop < start:
+            if not isinstance(start, numeric) or not isinstance(stop, numeric) or stop < start:
                 return None
+            if last_from is not None:
+                if row[2] == last_from:
+                    markers += 1
+                if sequence.cutoff is None or start < sequence.cutoff:
+                    continue
             if not sequence.keep(row, rows):
                 continue
         elif select_fold:
@@ -261,7 +268,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                                 joint.clear()
                     if stop > covered_end:
                         covered_end = stop
-                elif not joint and not isinstance(start, (int, float)):
+                elif not joint and not isinstance(start, numeric):
                     # Equal text/blob endpoints pass the gap checks, but cannot
                     # be subtracted. As before, validate later gaps first.
                     bad_point = bad_point or row
@@ -280,7 +287,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         elif top_window:
             # No gap can discard a window prefix. Keep the suffix on malformed
             # times so decoding and source/name checks still take precedence.
-            if not isinstance(start, (int, float)) or not isinstance(stop, (int, float)) or stop < start:
+            if not isinstance(start, numeric) or not isinstance(stop, numeric) or stop < start:
                 top_window = False
             else:
                 add(row)
@@ -365,25 +372,36 @@ try:
     if args.check_order:
         check_order(db, columns)
         sys.exit()
-    if n and args.last_from is None:
-        # Count and display from one snapshot. The marker view selects its
-        # suffix during the ordered scan, so it keeps its existing path.
+    if n:
+        # Count and display from one snapshot, including ties at the last marker.
         db.execute("begin")
         where = "and " if args.window_ns else "where "
         # Unary + drops column affinity. Match Python's case-sensitive
         # text comparison even for numeric names or NOCASE schemas.
         count_sql = "select count(*)" + query + where + "+s.value collate binary = ?"
+        params = (*limits[2:], args.seq[0])
+        cutoff = None
         try:
-            matches, = db.execute(count_sql, (*limits[2:], args.seq[0])).fetchone()
+            if args.last_from is not None:
+                # Leave malformed timestamps for the validated scan below.
+                marker_sql = ("select max(+k.start) from CUPTI_ACTIVITY_KIND_KERNEL k "
+                              "where k.shortName in (select s.id from StringIds s "
+                              "where +s.value collate binary = ?) "
+                              "and typeof(k.start) in ('integer', 'real')")
+                cutoff, = db.execute(marker_sql, (args.last_from,)).fetchone()
+                count_sql += " and +k.start >= ?"
+                params += (cutoff,)
+            matches, = db.execute(count_sql, params).fetchone()
         except UnicodeEncodeError:
             matches = 0  # An undecodable argv byte cannot match a decoded SQLite name.
-        sequence = SequenceWindow(args.seq[0], n, matches)
+        sequence = SequenceWindow(args.seq[0], n, matches, cutoff)
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     result = read_intervals(db.execute(sql, limits), sources, select_fold, last_from=args.last_from,
                             top_window=top_window, joint=joint, sequence=sequence)
     if result is None:
         sequence = None
-        result = read_intervals(db.execute(sql, limits), sources, False, top_window=False)
+        result = read_intervals(db.execute(sql, limits), sources, select_fold, top_window=False,
+                                last_from=args.last_from)
     rows, gap, markers, totals = result
 finally:
     db.close()
