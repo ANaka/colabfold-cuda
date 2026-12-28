@@ -351,11 +351,11 @@ if args.window_ns:
     limit = sys.float_info.max
     # On boundary ties preserve max's left operand and min's right one.
     # The overlap predicate already excludes numeric end values below zero.
-    times = (f"case when +k.start between ?1 and {limit} then k.start "
-             f"when +k.start between {-limit} and ?1 then ?1 end, "
-             f"case when +k.end < ?2 then k.end when +k.end <= {limit} then ?2 end")
+    times = (f"case when +k.start between ? and {limit} then k.start "
+             f"when +k.start between {-limit} and ? then ? end, "
+             f"case when +k.end < ? then k.end when +k.end <= {limit} then ? end")
     query += "where k.end > ? and k.start < ? "
-    limits = (lo, hi, lo, hi)
+    limits = (lo, lo, lo, hi, hi, lo, hi)
 db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
 columns = {r[1].lower() for r in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
 sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
@@ -387,7 +387,7 @@ try:
         # text comparison even for numeric names or NOCASE schemas.
         count_sql = "select count(*)" + query + where + "+s.value collate binary = ?"
         try:
-            matches, = db.execute(count_sql, (*limits[2:], args.seq[0])).fetchone()
+            matches, = db.execute(count_sql, (*limits[-2:], args.seq[0])).fetchone()
         except UnicodeEncodeError:
             matches = 0  # An undecodable argv byte cannot match a decoded SQLite name.
         sequence = SequenceWindow(args.seq[0], n, matches)
