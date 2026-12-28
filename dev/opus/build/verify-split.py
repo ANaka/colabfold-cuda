@@ -184,6 +184,37 @@ def check_header_order(tmp):
         check(reusable)
 
 
+def check_indexed_pairs():
+    """A bank marker does not exempt the rest of that section from validation."""
+    parse = runpy.run_path(str(here / "warp-indexed.py"))["parse"]
+    expected = {"_ZA": (1, 48), "_ZB": (2, 16)}
+    target = b".target sm_90a"
+    a = b'.section .text._ZA,"ax",@progbits'
+    b = b'.section .text._ZB,"ax",@progbits'
+    word = b"/* 0x0000000000000000 */"
+    hit = b"/*0000*/ MOV R1, c[0x3][0x0]; " + word
+    middle = b"/*0010*/ NOP; " + word
+    last = b"/*0020*/ NOP; " + word
+    plain = [b, b"/*0000*/ NOP; " + word, word]
+    head = [a, hit, word]
+    full = head + [middle, word, last, word]
+    for valid in (full + plain, plain + full):
+        if parse(iter([target] + valid), expected) != {"_ZA"}:
+            raise RuntimeError("Wrong indexed reader result")
+    for label, broken in (
+        ("middle pair skipped", head + [last, word] + plain),
+        ("pair missing before section", full[:-2] + plain),
+        ("pair missing at EOF", plain + full[:-2]),
+        ("second word interrupted", head + [middle, b"// break", word, last, word] + plain),
+        ("second word missing at EOF", plain + full[:-1]),
+    ):
+        try:
+            parse(iter([target] + broken), expected)
+        except ValueError:
+            continue
+        raise RuntimeError("Incomplete indexed listing accepted. " + label)
+
+
 def check_scan(folder):
     """A non-owner cannot stand in for a missing entry, even with a successful exit."""
     from unittest.mock import patch
@@ -421,6 +452,7 @@ int main() { return 0; }
 
 
 def test():
+    check_indexed_pairs()
     check_flash_tags()
     check_token_epilogues()
     check_quick_helpers()

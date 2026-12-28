@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
+import threading
+import time
 
 
 def require(ok, reason):
@@ -156,6 +158,36 @@ def parse(lines, expected):
     return refs
 
 
+def read_group(cmd, env, part, timeout=60):
+    """Keep a timeout active during both streamed parsing and the final wait."""
+    with tempfile.TemporaryFile() as log, sp.Popen(
+        cmd, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=log
+    ) as proc:
+        timer = None
+        try:
+            deadline = time.monotonic() + timeout
+            timer = threading.Timer(timeout, proc.kill)
+            try:
+                timer.start()
+            except RuntimeError as exc:
+                raise ValueError("cannot start nvdisasm timer") from exc
+            refs = parse(proc.stdout, part)
+            status = proc.wait()
+        except BaseException as exc:
+            proc.kill()
+            proc.wait()
+            if isinstance(exc, ValueError) and time.monotonic() >= deadline:
+                raise ValueError("nvdisasm timed out") from exc
+            raise
+        finally:
+            if timer is not None and timer.ident is not None:
+                timer.cancel()
+                timer.join()
+        require(time.monotonic() < deadline, "nvdisasm timed out")
+        require(status == 0 and not log.tell(), "nvdisasm failed")
+        return refs
+
+
 def scan_main(raw, active, jobs):
     """No writes to the source or split. All child processes exit before fallback."""
     require(2 <= jobs <= 4, "invalid number of readers")
@@ -177,12 +209,7 @@ def scan_main(raw, active, jobs):
         def read(part):
             indices = ",".join(map(str, sorted(s for s, _ in part.values())))
             cmd = ["nvdisasm", "-c", "-hex", "-fun", indices, image]
-            with tempfile.TemporaryFile() as log, sp.Popen(
-                cmd, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=log
-            ) as proc:
-                refs = parse(proc.stdout, part)
-                require(proc.wait() == 0 and not log.tell(), "nvdisasm failed")
-                return refs
+            return read_group(cmd, env, part)
 
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             return set.union(*pool.map(read, groups(symbols, jobs))) & active
