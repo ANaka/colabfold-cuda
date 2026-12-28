@@ -28,7 +28,7 @@ NUMBER = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?(?:[Ee][+-
 def summarize(stream, dram_only=False):
     metrics = METRICS[:3] if dram_only else METRICS
     slots = {name: (i, units) for i, (name, units) in enumerate(metrics)}
-    empty = (None,) * len(metrics)
+    width = len(metrics) + 1
     rows = csv.reader(stream, strict=True)
     for header in rows:
         if header and header[0] == "ID":
@@ -50,7 +50,11 @@ def summarize(stream, dram_only=False):
     read_metric = fields("ID", "Process ID", "Device", "Metric Name", "Metric Unit", "Metric Value")
     read_origin = fields("Process ID", "Process Name", "Host Name", "Device", "Device ID", "Device UUID", "CC")
     read_identity = fields("Kernel Name", "Context", "Stream", "Block Size", "Grid Size")
-    launches = {}
+    # Grouped IDs 0,1,... need no stored keys. On the first gap or revisit
+    # build the usual dictionary once, preserving first-appearance order.
+    launches = []
+    grouped = True
+    last_id = values = None
     identities = {}
     parsed_values = {}
     source = None
@@ -66,10 +70,15 @@ def summarize(stream, dram_only=False):
         identity = read_identity(row)
         origin = read_origin(row)
         mixed_source = source is not None and origin != source
-        previous, values = launches.get(launch_id, (None, None))
+        if launch_id != last_id:
+            last_id = launch_id
+            if grouped and launch_id != str(len(launches)):
+                launches = {str(i): record for i, record in enumerate(launches)}
+                grouped = False
+            values = None if grouped else launches.get(launch_id)
         # A known ID with unchanged origin and identity already passed validation.
         # For any mismatch, invalid fields take precedence over source and ID errors.
-        if mixed_source or identity != previous:
+        if mixed_source or values is None or identity != values[-1]:
             known = identities.get(identity)
             name = identity[0]
             valid_name = known is not None or (name and name == name.strip() and name.isprintable())
@@ -78,7 +87,7 @@ def summarize(stream, dram_only=False):
                 raise ValueError(f"missing or invalid launch fields at line {rows.line_num}")
             if mixed_source:
                 raise ValueError(f"mixed device, process or host at line {rows.line_num}")
-            if previous is not None:
+            if values is not None:
                 raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
             source = origin
             # Replayed kernels often have identical names, streams and shapes.
@@ -87,14 +96,17 @@ def summarize(stream, dram_only=False):
                 identity = known
             elif len(identities) < 1024:
                 identities[identity] = identity
-            values = []
-            launches[launch_id] = (identity, values)
+            # One list per launch. Keep the identity after the metric slots
+            # until every row, including unrequested metrics, has been checked.
+            values = [None] * width
+            values[-1] = identity
+            if grouped:
+                launches.append(values)
+            else:
+                launches[launch_id] = values
         slot = slots.get(metric)
         if slot is None:
             continue
-        # Unrequested metrics still participate in identity checks.
-        if not values:
-            values.extend(empty)
         i, units = slot
         if unit not in units:
             raise ValueError(f"expected {' or '.join(units)} for {metric} at line {rows.line_num}")
@@ -113,8 +125,8 @@ def summarize(stream, dram_only=False):
     if not launches:
         raise ValueError("no launches")
     kernels = defaultdict(list)
-    for launch, (identity, values) in launches.items():
-        values = values or empty
+    for launch, values in (enumerate(launches) if grouped else launches.items()):
+        identity = values.pop()
         if None in values:
             missing = sorted(name for i, (name, _) in enumerate(metrics) if values[i] is None)
             raise ValueError(f"missing {missing} for ID {launch}")

@@ -201,6 +201,23 @@ class SummaryTest(unittest.TestCase):
         with self.assertRaises(csv.Error):
             summarize(io.StringIO(capture(launch(0)).getvalue().split('"45.75"')[0] + '"4'))
 
+    def test_revisit_after_gap(self):
+        # ID 2 arrives after ID 3. Returning to ID 0 must find its first record.
+        ids = [0, 1, 3, 2, "9" * 5000]
+        groups = [launch(i, name)[:3] for i, name in zip(ids, "abdec")]
+        rows = [row for batch in zip(*groups) for row in batch]
+        table, *stats = summarize(capture(rows), dram_only=True)
+        self.assertEqual([line[0] for line in table.splitlines()], list("abdec"))
+        self.assertEqual(stats, [0, 0, 5])
+        for alias in ("00", "٠", "+1", "01"):
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "invalid launch fields"):
+                summarize(capture(rows + [launch(alias, "a")[3]]), dram_only=True)
+
+    def test_gap_preserves_first_missing_id(self):
+        rows = launch(0) + launch(2)[3:] + launch(1)[3:]
+        with self.assertRaisesRegex(ValueError, "for ID 2$"):
+            summarize(capture(rows), dram_only=True)
+
 
 if __name__ == "__main__":
     unittest.main()
