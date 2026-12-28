@@ -1,0 +1,70 @@
+../../tip08/dev/opus/build/warp-pins.py 4a48baae74d92779ac04e7a33f6b3dfe0389a01489d5f56d1fe71dbbbdfef890
+../../paired18/dev/opus/build/warp-pins.py d8756e808d7412a2710c22296e8049ad39137ebc1469f2f3ea75e9cf3a07a2e2
+test_changed_cast (__main__.Casts) ... ok
+test_distinct_and_eviction (__main__.Casts) ... ok
+test_independent_mismatch_after_warmup (__main__.Casts) ... ok
+test_malformed (__main__.Casts) ... ok
+test_mixed_and_partial (__main__.Casts) ... ok
+test_normalized_equality_does_not_replace_raw_prefix (__main__.Casts) ... ok
+test_repeated_reads_and_changes (__main__.Casts) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.009s
+
+OK
+../../tip08/dev/opus/build/warp-pins.py 4a48baae74d92779ac04e7a33f6b3dfe0389a01489d5f56d1fe71dbbbdfef890
+../../paired18/dev/opus/build/warp-pins.py d8756e808d7412a2710c22296e8049ad39137ebc1469f2f3ea75e9cf3a07a2e2
+test_changed_cast (__main__.Casts.test_changed_cast) ... ok
+test_distinct_and_eviction (__main__.Casts.test_distinct_and_eviction) ... ok
+test_independent_mismatch_after_warmup (__main__.Casts.test_independent_mismatch_after_warmup) ... ok
+test_malformed (__main__.Casts.test_malformed) ... ok
+test_mixed_and_partial (__main__.Casts.test_mixed_and_partial) ... ok
+test_normalized_equality_does_not_replace_raw_prefix (__main__.Casts.test_normalized_equality_does_not_replace_raw_prefix) ... ok
+test_repeated_reads_and_changes (__main__.Casts.test_repeated_reads_and_changes) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.006s
+
+OK
+../../tip08/dev/opus/build/warp-pins.py 4a48baae74d92779ac04e7a33f6b3dfe0389a01489d5f56d1fe71dbbbdfef890
+../../paired18/dev/opus/build/warp-pins.py d8756e808d7412a2710c22296e8049ad39137ebc1469f2f3ea75e9cf3a07a2e2
+test_changed_cast (__main__.Casts.test_changed_cast) ... ok
+test_distinct_and_eviction (__main__.Casts.test_distinct_and_eviction) ... ok
+test_independent_mismatch_after_warmup (__main__.Casts.test_independent_mismatch_after_warmup) ... ok
+test_malformed (__main__.Casts.test_malformed) ... ok
+test_mixed_and_partial (__main__.Casts.test_mixed_and_partial) ... ok
+test_normalized_equality_does_not_replace_raw_prefix (__main__.Casts.test_normalized_equality_does_not_replace_raw_prefix) ... ok
+test_repeated_reads_and_changes (__main__.Casts.test_repeated_reads_and_changes) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.007s
+
+OK
+../../tip08/dev/opus/build/warp-pins.py 4a48baae74d92779ac04e7a33f6b3dfe0389a01489d5f56d1fe71dbbbdfef890
+../../paired18/dev/opus/build/warp-pins.py d8756e808d7412a2710c22296e8049ad39137ebc1469f2f3ea75e9cf3a07a2e2
+test_changed_cast (__main__.Casts.test_changed_cast) ... ok
+test_distinct_and_eviction (__main__.Casts.test_distinct_and_eviction) ... ok
+test_independent_mismatch_after_warmup (__main__.Casts.test_independent_mismatch_after_warmup) ... ok
+test_malformed (__main__.Casts.test_malformed) ... ok
+test_mixed_and_partial (__main__.Casts.test_mixed_and_partial) ... ok
+test_normalized_equality_does_not_replace_raw_prefix (__main__.Casts.test_normalized_equality_does_not_replace_raw_prefix) ... ok
+test_repeated_reads_and_changes (__main__.Casts.test_repeated_reads_and_changes) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.007s
+
+OK
+../../tip08/dev/opus/build/warp-pins.py 4a48baae74d92779ac04e7a33f6b3dfe0389a01489d5f56d1fe71dbbbdfef890
+../../paired18/dev/opus/build/warp-pins.py d8756e808d7412a2710c22296e8049ad39137ebc1469f2f3ea75e9cf3a07a2e2
+test_changed_cast (__main__.Casts.test_changed_cast) ... ok
+test_distinct_and_eviction (__main__.Casts.test_distinct_and_eviction) ... ok
+test_independent_mismatch_after_warmup (__main__.Casts.test_independent_mismatch_after_warmup) ... ok
+test_malformed (__main__.Casts.test_malformed) ... ok
+test_mixed_and_partial (__main__.Casts.test_mixed_and_partial) ... ok
+test_normalized_equality_does_not_replace_raw_prefix (__main__.Casts.test_normalized_equality_does_not_replace_raw_prefix) ... ok
+test_repeated_reads_and_changes (__main__.Casts.test_repeated_reads_and_changes) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.008s
+
+OK
