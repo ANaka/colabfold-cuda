@@ -1418,15 +1418,38 @@ def resource_table(path):
     return {k: parse(v) for k, v in rows}
 
 
-def inspect_linked(exe, objects, expected, bound):
+def inspect_linked(exe, objects, expected, bound, jobs=1):
     rows = resource_table(exe)
     found = {}
-    for path in objects:
-        for k, res in resource_table(path).items():
+
+    def check(table):
+        for k, res in table.items():
             if k.startswith("_Z") and any(n in k for n in expected):
                 require(k not in found, "Duplicate active kernel " + k)
                 require(rows.get(k) == res, "Linked kernel missing or changed: " + k)
                 found[k] = res
+
+    # A completed future can hold a large table. Bound all outstanding results,
+    # not just active processes, and validate in the original object order.
+    workers = min(jobs or 1, 4)
+    if workers <= 1 or not isinstance(objects, (list, tuple)) or len(objects) < 2:
+        for path in objects:
+            check(resource_table(path))
+    else:
+        pending = []
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            for path in objects:
+                if len(pending) == workers:
+                    check(pending.pop(0).result())
+                if any(f.done() and f.exception() is not None for f in pending):
+                    break  # Surface the failure in order below. Do not refill.
+                pending.append(pool.submit(resource_table, path))
+            while pending:
+                check(pending.pop(0).result())
+        finally:
+            pending.clear()
+            pool.shutdown(wait=True, cancel_futures=True)
     require(len(found) == sum(expected.values()), "Wrong linked kernel count")
     symbols = capture(["cuobjdump", "-symbols", str(exe)])
     count = sum("STT_OBJECT" in x and "qb_ptr" in x for x in symbols.splitlines())
@@ -1602,7 +1625,11 @@ def build(args):
     link, ld = link_objects(cache, tc, parts, cold_files, out)
     if args.verify or args.init:
         inspect_linked(
-            link, parts[:-1], {k: len(v) for k, v in specs.items()}, sum(bool(x) for x in tags.values())
+            link,
+            parts[:-1],
+            {k: len(v) for k, v in specs.items()},
+            sum(bool(x) for x in tags.values()),
+            jobs=args.jobs,
         )
     require(fp(snapshot(src)) == fp(inp), "Source changed during build. Result has not been published.")
     report = {
@@ -5531,7 +5558,7 @@ def main():
         "-j",
         type=int,
         default=min(8, os.cpu_count() or 1),
-        help="Maximum concurrent compilations, default 8",
+        help="Maximum concurrent compilations (up to 8 by default) and object inspections (capped at 4)",
     )
     ap.add_argument(
         "--focus",
