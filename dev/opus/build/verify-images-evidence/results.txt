@@ -1,0 +1,13 @@
+same-file comparisons / sequences / distinct images / bytes 23 279 16 119552
+run10a AA ABBA  54.004  54.320  -0.584  78.290  78.747  -0.584
+run10a AB ABBA  54.279  37.234  31.403  78.760  61.515  21.896
+run10b AB BAAB  54.700  37.267  31.871  79.010  61.668  21.949
+run10b AA BAAB  54.788  54.723   0.119  79.203  79.130   0.092
+run11a AB ABBA  54.765  37.308  31.877  79.107  61.746  21.946
+run11a AA ABBA  54.738  55.084  -0.632  79.199  79.445  -0.311
+run11b AA BAAB  54.938  54.869   0.126  79.242  79.172   0.088
+run11b AB BAAB  55.161  37.299  32.381  79.461  61.713  22.335
+wall AA A/B s, saved %, ABBA %, BAAB %, gate %  54.763  54.796  -0.232  -0.608   0.122   5.000 control
+wall AB A/B s, saved %, ABBA %, BAAB %, gate %  54.733  37.283  31.874  31.640  32.126   5.000 pass
+cpu AA A/B s, saved %, ABBA %, BAAB %, gate %  79.201  79.151  -0.111  -0.447   0.090   5.000 control
+cpu AB A/B s, saved %, ABBA %, BAAB %, gate %  79.058  61.691  21.948  21.921  22.142   5.000 pass

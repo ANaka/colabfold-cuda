@@ -1,0 +1,12 @@
+def instructions(root, count=12):
+            text = sp.check_output(["cuobjdump", "-sass", str(root / "cf-af3-sp")], text=True)
+            result = {}
+            for part in text.split("Function : ")[1:]:
+                name = part.splitlines()[0].strip()
+                body = re.findall(r"/\* 0x([0-9a-f]{16}) \*/", part)
+                if not body or len(body) % 2 or name in result:
+                    raise RuntimeError("Bad instruction sequence for " + name)
+                result[name] = tuple(body)
+            if len(result) != count:
+                raise RuntimeError(f"Expected {count} CUDA functions")
+            return result
