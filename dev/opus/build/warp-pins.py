@@ -79,18 +79,23 @@ def _parse_entries(data):
     prototypes = dict(matches("void __device_stub_", r"(_Z\w+)\(([^;{}]*)\);"))
     ensure(set(prototypes) == declared, "Incomplete kernel prototype list")
 
-    def comparable(args):
-        # The device stub can take a reference to a by-value argument.
-        return re.sub(r"[\s&]", "", args)
+    ignored = re.compile(r"[\s&]")
 
+    @lru_cache(maxsize=256)
+    def same_args(args, prototype):
+        # A repeated prototype may take a reference to a by-value argument.
+        return ignored.sub("", args) == ignored.sub("", prototype)
+
+    launch = re.compile(r"__cudaLaunch\(\(\(char \*\)\(\(void \( \*\)\(([^;\n]*?)\)\)([^;\n]*?)\)\)(?:, \d+U)?\);")
     wrappers = matches("void __device_stub_", r"(_Z\w+)\([^;{}]*\)\s*\{([^{}]*)\}")
     order = []
     for name, body in wrappers:
         # CUDA 13.2 emits __cudaLaunch(pointer) without the trailing unsigned argument.
-        cast = re.findall(r"__cudaLaunch\(\(\(char \*\)\(\(void \( \*\)\(([^;\n]*?)\)\)([^;\n]*?)\)\)(?:, \d+U)?\);", body)
+        cast = launch.findall(body)
         ensure(len(cast) == 1, "Unsupported kernel launch cast in " + name)
+        args, prototype = cast[0][0], prototypes[name]
         ensure(
-            comparable(cast[0][0]) == comparable(prototypes[name]),
+            args == prototype or same_args(args, prototype),
             "Launch and prototype disagree for " + name,
         )
         order.append((*cast[0], name))
