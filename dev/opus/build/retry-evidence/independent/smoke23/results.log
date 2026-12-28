@@ -1,0 +1,70 @@
+3.10.9 (main, Mar 20 2023, 16:06:18) [Clang 14.0.0 (clang-1400.0.29.202)]
+ahead23/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+tip22/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+test_damaged_rebuild_and_settled_output (__main__.Suite) ... ok
+test_earlier_status_failure_wins (__main__.Suite) ... ok
+test_failure_at_each_retry_join (__main__.Suite) ... ok
+test_failure_in_replay_before_or_after_submit (__main__.Suite) ... ok
+test_pending_or_completed_worker_loses (__main__.Suite) ... ok
+test_same_commands_content_and_validation (__main__.Suite) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.646s
+
+OK
+3.11.17 (main, Oct 21 2026, 17:46:23) [Clang 23.1.3 ]
+ahead23/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+tip22/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+test_damaged_rebuild_and_settled_output (__main__.Suite.test_damaged_rebuild_and_settled_output) ... ok
+test_earlier_status_failure_wins (__main__.Suite.test_earlier_status_failure_wins) ... ok
+test_failure_at_each_retry_join (__main__.Suite.test_failure_at_each_retry_join) ... ok
+test_failure_in_replay_before_or_after_submit (__main__.Suite.test_failure_in_replay_before_or_after_submit) ... ok
+test_pending_or_completed_worker_loses (__main__.Suite.test_pending_or_completed_worker_loses) ... ok
+test_same_commands_content_and_validation (__main__.Suite.test_same_commands_content_and_validation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.619s
+
+OK
+3.12.15 (main, Sep 30 2026, 22:04:19) [Clang 21.0.0 (clang-2100.3.34.2)]
+ahead23/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+tip22/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+test_damaged_rebuild_and_settled_output (__main__.Suite.test_damaged_rebuild_and_settled_output) ... ok
+test_earlier_status_failure_wins (__main__.Suite.test_earlier_status_failure_wins) ... ok
+test_failure_at_each_retry_join (__main__.Suite.test_failure_at_each_retry_join) ... ok
+test_failure_in_replay_before_or_after_submit (__main__.Suite.test_failure_in_replay_before_or_after_submit) ... ok
+test_pending_or_completed_worker_loses (__main__.Suite.test_pending_or_completed_worker_loses) ... ok
+test_same_commands_content_and_validation (__main__.Suite.test_same_commands_content_and_validation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.707s
+
+OK
+3.13.17 (main, Oct 21 2026, 13:48:20) [Clang 21.0.0 (clang-2100.3.34.2)]
+ahead23/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+tip22/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+test_damaged_rebuild_and_settled_output (__main__.Suite.test_damaged_rebuild_and_settled_output) ... ok
+test_earlier_status_failure_wins (__main__.Suite.test_earlier_status_failure_wins) ... ok
+test_failure_at_each_retry_join (__main__.Suite.test_failure_at_each_retry_join) ... ok
+test_failure_in_replay_before_or_after_submit (__main__.Suite.test_failure_in_replay_before_or_after_submit) ... ok
+test_pending_or_completed_worker_loses (__main__.Suite.test_pending_or_completed_worker_loses) ... ok
+test_same_commands_content_and_validation (__main__.Suite.test_same_commands_content_and_validation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.647s
+
+OK
+3.14.9 (main, Oct 21 2026, 06:02:15) [Clang 21.0.0 (clang-2100.3.34.2)]
+ahead23/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+tip22/dev/opus/build/verify-split.py 729de0a6b6d9b6f4e109b8a70509f8966ec0f2fd1a9b8b40d92be3bffdd8751f
+test_damaged_rebuild_and_settled_output (__main__.Suite.test_damaged_rebuild_and_settled_output) ... ok
+test_earlier_status_failure_wins (__main__.Suite.test_earlier_status_failure_wins) ... ok
+test_failure_at_each_retry_join (__main__.Suite.test_failure_at_each_retry_join) ... ok
+test_failure_in_replay_before_or_after_submit (__main__.Suite.test_failure_in_replay_before_or_after_submit) ... ok
+test_pending_or_completed_worker_loses (__main__.Suite.test_pending_or_completed_worker_loses) ... ok
+test_same_commands_content_and_validation (__main__.Suite.test_same_commands_content_and_validation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.608s
+
+OK
