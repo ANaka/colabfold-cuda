@@ -29,6 +29,7 @@ template <int KIND, int WGS>   // KIND 0: f16 m64n128k16, 1: e4m3 m64n128k32; WG
 __global__ void __launch_bounds__(WGS * 128, 1) tensorK(int iters, float* sink) {
   extern __shared__ __align__(1024) uint8_t sm[];
   for (int i = threadIdx.x; i < 32768; i += blockDim.x) sm[i] = 0;
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   float acc[64];
 #pragma unroll
@@ -48,6 +49,7 @@ template <int WGS>
 __global__ void __launch_bounds__(WGS * 128, 1) tensorWalkK(int iters, float* sink) {
   extern __shared__ __align__(1024) uint8_t sm[];
   for (int i = threadIdx.x; i < 2 * 32768 + 65536; i += blockDim.x) sm[i] = 0;
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   float acc[64];
 #pragma unroll
