@@ -154,7 +154,11 @@ It cannot be combined with `--previous` or `--replay`.
 
 Keep `--parts` fixed for comparisons. It controls which templates compile together.
 Reduce `--jobs` on shared machines. For tighter memory limits, try `--nvcc-threads 1 --split-compile 1`.
+
 To test the builder on small CUDA fixtures, run `python3 -B "$tools/verify-split.py"`.
+Append `--parallel` to run up to two independent test builds at once. The suite
+reports the checks in the same order. Keep the serial default if memory is tight.
+Neither mode runs the compiled programs.
 
 ## Rebuild a kernel
 
