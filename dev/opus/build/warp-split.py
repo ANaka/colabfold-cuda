@@ -344,13 +344,14 @@ def scan(folder, i, probe=False):
         sp.Popen(["cuobjdump", "-sass", str(raw)], stdout=sp.PIPE, stderr=log) as proc,
     ):
         for line in proc.stdout:
-            if b"Function :" in line:
+            # Cheap single-byte misses avoid full substring searches on most SASS lines.
+            if line.find(b":") >= 0 and line.find(b"Function :") >= 0:
                 current = line.split()[2].rstrip(b":").decode()
                 seen.add(current)
                 count += 1
             # sm_90a can read __constant__ data directly from bank 3.
             # Pin these readers too so host updates reach the same module.
-            if b"c[0x4]" in line or b"c[0x3]" in line:
+            if line.find(b"[") >= 0 and (line.find(b"c[0x4]") >= 0 or line.find(b"c[0x3]") >= 0):
                 ensure(current, "Unattributed device-global reference")
                 refs.add(current)
         ensure(proc.wait() == 0 and count > 0, f"Failed disassembly scan of part {i}")
