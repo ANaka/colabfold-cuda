@@ -1,0 +1,38 @@
+Cache retained 196600 binary bytes in 373.845 ms
+full AA fixed 396.624 395.279 0.238 0.31 0.214 1 control
+full AB fixed 392.78 223.859 43.103 43.093 43.103 1 pass
+reuse AA fixed 568.191 570.202 -0.354 -0.432 -0.354 1 control
+reuse AB fixed 565.687 201.426 64.327 64.327 64.372 1 pass
+first.jsonl cache 438688 bytes 688.635 ms images [1770712, 1770712, 1772592, 1772616]
+phase   arm     A ms     B ms     ABBA     BAAB    saved      min      max   gate
+cuda    AA   619.47   615.71     1.07     0.31     0.64    -1.42     2.53     1.07 control
+cuda    AB   615.74   228.45    62.95    62.66    62.89    62.44    63.18     1.07 pass
+host    AA    13.01    13.00     0.05     0.14     0.14    -5.60     2.51     1.00 control
+host    AB    13.00    12.86     0.91     1.69     1.19    -1.07     2.39     1.00 unclear
+link    AA    30.93    30.94    -0.33    -0.14    -0.33    -1.96     4.38     1.00 control
+link    AB    30.95    31.05     0.25    -0.25     0.12    -0.99     2.75     1.00 unclear
+check   AA   226.76   225.89     0.12     0.40     0.17    -2.42     3.81     1.00 control
+check   AB   225.31   201.19    10.36    10.98    10.82     9.81    12.27     1.00 pass
+total   AA   889.74   885.72     0.62     0.50     0.62    -1.00     2.82     1.00 control
+total   AB   885.80   473.60    46.55    46.42    46.55    46.21    46.75     1.00 pass
+build   AA   664.27   659.84     0.91     0.41     0.70    -1.36     2.48     1.00 control
+build   AB   660.18   272.24    58.81    58.51    58.75    58.29    58.93     1.00 pass
+Cache retained 196600 binary bytes in 371.083 ms
+full AA fixed 393.46 393.388 -0.038 0.063 -0.464 1 control
+full AB fixed 392.716 224.237 43.029 43.029 43.229 1 pass
+reuse AA fixed 566.276 565.064 0.375 0.106 0.598 1 control
+reuse AB fixed 566.79 201.083 64.678 64.213 64.934 1 pass
+second.jsonl cache 438688 bytes 675.802 ms images [1770712, 1770712, 1772592, 1772616]
+phase   arm     A ms     B ms     ABBA     BAAB    saved      min      max   gate
+cuda    AA   616.08   617.15    -0.05    -0.07    -0.07    -2.23     0.22     1.00 control
+cuda    AB   615.32   229.13    62.84    62.71    62.79    62.44    63.49     1.00 pass
+host    AA    12.93    13.02     0.13    -3.97    -0.80    -7.27     0.97     3.97 control
+host    AB    12.94    12.83     1.57     0.98     1.23    -1.21     3.80     3.97 unclear
+link    AA    30.92    30.91    -0.10    -0.16    -0.10    -7.66     0.62     1.00 control
+link    AB    31.04    30.97     0.53     0.17     0.38    -0.58     1.66     1.00 unclear
+check   AA   226.12   225.23     0.11     0.54     0.22    -0.66     2.49     1.00 control
+check   AB   225.99   201.66    10.82    10.72    10.72     9.91    13.04     1.00 pass
+total   AA   886.21   885.51    -0.01    -0.02    -0.02    -1.24     0.21     1.00 control
+total   AB   884.98   474.90    46.50    46.34    46.35    46.22    47.51     1.00 pass
+build   AA   659.82   661.00    -0.03    -0.15    -0.08    -2.57     0.21     1.00 control
+build   AB   659.50   272.94    58.69    58.53    58.64    58.38    59.33     1.00 pass
