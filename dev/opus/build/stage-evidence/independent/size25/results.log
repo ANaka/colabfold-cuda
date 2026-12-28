@@ -1,0 +1,25 @@
+3.10.9 ordinary files 15
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline ordinary read arguments 1006632975 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+read25/dev/opus/build/warp-stage.py 0aeb8397bc502ec7069d8cfae34f82162d3da9967972557b25e0bc72900a2d29
+candidate ordinary read arguments 1282643 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+3.11.17 ordinary files 15
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline ordinary read arguments 1006632975 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+read25/dev/opus/build/warp-stage.py 0aeb8397bc502ec7069d8cfae34f82162d3da9967972557b25e0bc72900a2d29
+candidate ordinary read arguments 1282643 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+3.12.15 ordinary files 15
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline ordinary read arguments 1006632975 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+read25/dev/opus/build/warp-stage.py 0aeb8397bc502ec7069d8cfae34f82162d3da9967972557b25e0bc72900a2d29
+candidate ordinary read arguments 1282643 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+3.13.17 ordinary files 15
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline ordinary read arguments 1006632975 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+read25/dev/opus/build/warp-stage.py 0aeb8397bc502ec7069d8cfae34f82162d3da9967972557b25e0bc72900a2d29
+candidate ordinary read arguments 1282643 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+3.14.9 ordinary files 15
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline ordinary read arguments 1006632975 bytes returned 1282628 length changes 7 boundary mocks 5 PASS
+read25/dev/opus/build/warp-stage.py 0aeb8397bc502ec7069d8cfae34f82162d3da9967972557b25e0bc72900a2d29
+candidate ordinary read arguments 1282643 bytes returned 1282628 length changes 7 boundary mocks 5 PASS

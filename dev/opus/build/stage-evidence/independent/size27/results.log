@@ -1,0 +1,45 @@
+3.10.9 ordinary files 23
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline [0,131072) files 17 read arguments 1140850705 bytes returned 623166
+baseline [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+baseline length changes 15 boundary mocks 5 read exceptions 4 PASS
+tight27/dev/opus/build/warp-stage.py 789389727d3b3506eff858d2bb55e12dc6c38e189700f3fa79fd73f5e5e057c8
+candidate [0,131072) files 17 read arguments 623183 bytes returned 623166
+candidate [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+candidate length changes 15 boundary mocks 5 read exceptions 4 PASS
+3.11.17 ordinary files 23
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline [0,131072) files 17 read arguments 1140850705 bytes returned 623166
+baseline [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+baseline length changes 15 boundary mocks 5 read exceptions 4 PASS
+tight27/dev/opus/build/warp-stage.py 789389727d3b3506eff858d2bb55e12dc6c38e189700f3fa79fd73f5e5e057c8
+candidate [0,131072) files 17 read arguments 623183 bytes returned 623166
+candidate [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+candidate length changes 15 boundary mocks 5 read exceptions 4 PASS
+3.12.15 ordinary files 23
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline [0,131072) files 17 read arguments 1140850705 bytes returned 623166
+baseline [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+baseline length changes 15 boundary mocks 5 read exceptions 4 PASS
+tight27/dev/opus/build/warp-stage.py 789389727d3b3506eff858d2bb55e12dc6c38e189700f3fa79fd73f5e5e057c8
+candidate [0,131072) files 17 read arguments 623183 bytes returned 623166
+candidate [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+candidate length changes 15 boundary mocks 5 read exceptions 4 PASS
+3.13.17 ordinary files 23
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline [0,131072) files 17 read arguments 1140850705 bytes returned 623166
+baseline [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+baseline length changes 15 boundary mocks 5 read exceptions 4 PASS
+tight27/dev/opus/build/warp-stage.py 789389727d3b3506eff858d2bb55e12dc6c38e189700f3fa79fd73f5e5e057c8
+candidate [0,131072) files 17 read arguments 623183 bytes returned 623166
+candidate [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+candidate length changes 15 boundary mocks 5 read exceptions 4 PASS
+3.14.9 ordinary files 23
+tip22/dev/opus/build/warp-stage.py 65c35bc3fa7a54edb2227d8be9ce2c4e02fae796c2101941a30e29610104533f
+baseline [0,131072) files 17 read arguments 1140850705 bytes returned 623166
+baseline [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+baseline length changes 15 boundary mocks 5 read exceptions 4 PASS
+tight27/dev/opus/build/warp-stage.py 789389727d3b3506eff858d2bb55e12dc6c38e189700f3fa79fd73f5e5e057c8
+candidate [0,131072) files 17 read arguments 623183 bytes returned 623166
+candidate [131072,67108864) files 6 read arguments 402653190 bytes returned 1839110
+candidate length changes 15 boundary mocks 5 read exceptions 4 PASS

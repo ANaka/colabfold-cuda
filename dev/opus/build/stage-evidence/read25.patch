@@ -1,0 +1,10 @@
+diff --git a/dev/opus/build/warp-stage.py b/dev/opus/build/warp-stage.py
+index 2dba0a2..421cab6 100755
+--- a/dev/opus/build/warp-stage.py
++++ b/dev/opus/build/warp-stage.py
+@@ -35,3 +35,4 @@ def read_file(f):
+         require(os.path.samestat(st, os.fstat(h.fileno())), f"File changed {f}")
+-        b = h.read((64 << 20) + 1)
++        # One extra byte detects growth without requesting 64 MiB per file.
++        b = h.read(st.st_size + 1)
+     require(len(b) == st.st_size, f"File size changed {f}")
