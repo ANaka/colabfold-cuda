@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import redirect_stdout
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -31,7 +32,16 @@ def names(path):
 
 def entries(p):
     """Match the registration list to the launch wrappers, including any buffered tail."""
+    # Recheck the file on every call. Only the parse of identical text is reusable.
     data = text(p)
+    # Keep at most the previous and current stub. Avoid retaining very large keys.
+    parse = _parse_entries if len(data) <= 8 * 1024**2 and data.isascii() else _parse_entries.__wrapped__
+    ready, recovered = parse(data)
+    return list(ready), list(recovered)
+
+
+@lru_cache(maxsize=2)
+def _parse_entries(data):
     marker = "__cudaRegisterEntry("
     ready = re.findall(
         r"__cudaRegisterEntry\(\w+, \(\(void \( \*\)\(([^;\n]*?)\)\)([^;\n]*?)\), (_Z\w+), \(?-?\d+\)?\);",
@@ -63,7 +73,7 @@ def entries(p):
     declared = {name for (name,) in matches("__device_stub_", r"(_Z\w+)\(")}
     ensure(names <= declared, "Registration missing its device stub")
     if names == declared:
-        return ready, []
+        return tuple(ready), ()
 
     prototypes = dict(matches("void __device_stub_", r"(_Z\w+)\(([^;{}]*)\);"))
     ensure(set(prototypes) == declared, "Incomplete kernel prototype list")
@@ -90,7 +100,7 @@ def entries(p):
     )
     order.reverse()
     ensure(order[: len(ready)] == ready, "Registration prefix disagrees with launch wrappers")
-    return ready, order[len(ready) :]
+    return tuple(ready), tuple(order[len(ready) :])
 
 
 def registered(p):
