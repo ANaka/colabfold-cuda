@@ -1,0 +1,11 @@
+run01a JSON report, hints command s 0.3196 0.3232
+run01b JSON report, hints command s 0.3258 0.3263
+Guest/order cells are 01a ABBA, 01a BAAB, 01b ABBA, 01b BAAB.
+40 AA A / B median s, paired %, cell medians %, gate %, wins of 8 3.2440 3.2385 0.1797 0.4149 -0.2323 0.4159 0.1432 5.0000 6 control
+40 AB A / B median s, paired %, cell medians %, gate %, wins of 8 3.2305 3.0593 5.2667 5.5181 5.0550 5.4137 5.2518 5.0000 8 faster
+run01a saved s 0.1696 less once-only hint cost -0.1536
+run01b saved s 0.1751 less once-only hint cost -0.1511
+56 AA A / B median s, paired %, cell medians %, gate %, wins of 8 3.2567 3.2483 0.2629 0.6118 -0.7757 0.5619 0.0150 5.0000 6 control
+56 AB A / B median s, paired %, cell medians %, gate %, wins of 8 3.2540 4.3370 -33.2451 -33.0833 -33.6801 -32.8260 -33.3672 5.0000 0 slower
+run01a saved s -1.0808 less once-only hint cost -1.404
+run01b saved s -1.0836 less once-only hint cost -1.4099
