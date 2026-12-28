@@ -260,7 +260,7 @@ def main():
         "and check for success. A valid list can be empty.",
     )
     parser.add_argument(
-        "--review-jobs", type=int, choices=range(1, 5),
+        "--review-jobs", type=int, choices=range(1, 9),
         help="Readers for --review-main (default 1). With spare CPU and RAM, try parallel "
         "nvdisasm on large single-image sm_90a objects. Falls back to cuobjdump.",
     )

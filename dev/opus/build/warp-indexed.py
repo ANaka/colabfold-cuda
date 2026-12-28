@@ -190,7 +190,7 @@ def read_group(cmd, env, part, timeout=60):
 
 def scan_main(raw, active, jobs):
     """No writes to the source or split. All child processes exit before fallback."""
-    require(2 <= jobs <= 4, "invalid number of readers")
+    require(2 <= jobs <= 8, "invalid number of readers")
     env = dict(os.environ, LC_ALL="C")
     with tempfile.TemporaryDirectory() as tmp:
         run = sp.run(["cuobjdump", "-xelf", "all", raw.resolve()], cwd=tmp, env=env,
