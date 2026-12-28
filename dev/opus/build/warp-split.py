@@ -2,7 +2,7 @@
 """Build a fresh Hopper CUDA split from trusted local sources. Never runs the target."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed, ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -408,6 +408,35 @@ def scan(folder, i, probe=False):
     return refs & owners
 
 
+def compile_and_scan(pool, rebuild, sides, compile_part, read_part):
+    """Use spare compiler slots for required reads of completed objects."""
+    builds, reads = {}, {}
+    try:
+        for i in rebuild:
+            builds[pool.submit(compile_part, i)] = i
+        # Unchanged sides on a retry still need a fresh scan.
+        for i in sides:
+            if i not in rebuild:
+                reads[i] = pool.submit(read_part, i)
+        for job in as_completed(builds):
+            if job.exception() is not None:
+                break
+            i = builds[job]
+            if i in sides:
+                reads[i] = pool.submit(read_part, i)
+        # Report compiler failures first, then scan failures, both in part order.
+        for job in builds:
+            job.result()
+        return [reads[i].result() for i in sides]
+    except BaseException:
+        # Like Executor.map, cancel queued tasks. The caller joins running jobs.
+        for job in builds:
+            job.cancel()
+        for job in reads.values():
+            job.cancel()
+        raise
+
+
 def checked_overlap(collect, folder, previous, n, compile_part, build_extra, workers):
     """Compile with the old assignments while independently producing new ones."""
     old = previous / ".sp" / "stub.c"
@@ -620,8 +649,10 @@ def split_build(
         sides = range(1, n + 1)
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(lambda i: compile_part(i, probe=True), sides))
-                keep.update(*pool.map(lambda i: scan(probes, i, probe=True), sides))
+                keep.update(*compile_and_scan(
+                    pool, sides, sides, lambda i: compile_part(i, probe=True),
+                    lambda i: scan(probes, i, probe=True),
+                ))
         finally:
             for i in sides:
                 (probes / f"p{i}.cubin").unlink(missing_ok=True)
@@ -651,6 +682,7 @@ def split_build(
         (root / ".sp-pin").write_text("".join(k + "\n" for k in sorted(keep)))
         pins["audit"](root, "front")
         with ThreadPoolExecutor(max_workers=workers) as pool:
+            rebuild = []
             if not ready:
                 rebuild = [i for i in ids if i not in clean or layout(i) != clean[i]]
                 if attempt > 1:
@@ -659,9 +691,8 @@ def split_build(
                         for ext in ("csv", "log"):
                             (folder / f"p{i}.{ext}").rename(folder / f"pass{producer[i]}.p{i}.{ext}")
                         producer[i] = attempt
-                list(pool.map(compile_part, rebuild))
             ready = False
-            results = list(pool.map(lambda i: scan(folder, i), range(1, n + 1)))
+            results = compile_and_scan(pool, rebuild, range(1, n + 1), compile_part, lambda i: scan(folder, i))
         new = set().union(*results)
         (folder / "newpin").write_text("".join(k + "\n" for k in sorted(new)))
         if not new:
