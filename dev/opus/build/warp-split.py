@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import as_completed, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -888,9 +888,19 @@ def host_only_build(src, root, previous, *, nvcc_threads=0, split_compile=4):
 
         # Also verify the wrapper view. Split-only code exclusive to a side part remains out of scope.
         t_fe0 = time.monotonic()
-        run_host_pass()
-        # The saved PTX comes from the object build, which did not use -Ofc=max.
-        with device_outputs(work, p0_flags + parallel, wrapper, folder / "host_cicc.log", []) as (dev_stub, gpu_out, ptx):
+        # Host preprocessing and the wrapper check read the same staged source
+        # but write to separate keep directories. Join before touching either stub.
+        with ExitStack() as stack:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                host = pool.submit(run_host_pass)
+                # The saved PTX comes from the object build, which did not use -Ofc=max.
+                try:
+                    outputs = device_outputs(work, p0_flags + parallel, wrapper, folder / "host_cicc.log", [])
+                    dev_stub, gpu_out, ptx = stack.enter_context(outputs)
+                except Exception:
+                    host.result()  # Preserve host errors first if both passes fail.
+                    raise
+                host.result()
             t_fe += time.monotonic() - t_fe0
             ensure(
                 complete_names(dev_stub) == complete_names(prev_p0_stub),
