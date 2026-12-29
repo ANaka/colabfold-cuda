@@ -1,0 +1,139 @@
+{
+  "base": "abf2e9b10fa672d28e10d03324e9c0649b9adf9a",
+  "cases": {
+    "stock": {
+      "orders": {
+        "stock": "502f6baebd8a7e8b5614c671c4433cc24a2882d9"
+      },
+      "files": {
+        "verify-split.py": "base-verify-split.py",
+        "warp-pins.py": "base-warp-pins.py",
+        "warp-indexed.py": "base-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "D": {
+      "orders": {
+        "D": "b5d05989ecccf115b304fb4f31c1c79434c08a1d"
+      },
+      "files": {
+        "verify-split.py": "D-verify-split.py",
+        "warp-pins.py": "base-warp-pins.py",
+        "warp-indexed.py": "D-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "P": {
+      "orders": {
+        "P": "8391cb5c4a6a80c3fb9a4ce5908821475a47cd08"
+      },
+      "files": {
+        "verify-split.py": "base-verify-split.py",
+        "warp-pins.py": "P-warp-pins.py",
+        "warp-indexed.py": "base-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "C": {
+      "orders": {
+        "C": "c8e79e69c92c2cec81e6782f523466e41ae6a759"
+      },
+      "files": {
+        "verify-split.py": "C-verify-split.py",
+        "warp-pins.py": "base-warp-pins.py",
+        "warp-indexed.py": "base-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "DP": {
+      "orders": {
+        "DP": "b7ac4baf0422275aaecf8bc3d474ae19b6664520",
+        "PD": "b7ac4baf0422275aaecf8bc3d474ae19b6664520"
+      },
+      "files": {
+        "verify-split.py": "D-verify-split.py",
+        "warp-pins.py": "P-warp-pins.py",
+        "warp-indexed.py": "D-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "DC": {
+      "orders": {
+        "DC": "227cd3b5d46962a8026eecf55f80382679907ce1",
+        "CD": "227cd3b5d46962a8026eecf55f80382679907ce1"
+      },
+      "files": {
+        "verify-split.py": "DC-verify-split.py",
+        "warp-pins.py": "base-warp-pins.py",
+        "warp-indexed.py": "D-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "PC": {
+      "orders": {
+        "PC": "c453667db8514e78562d0ceac6816106762ca060",
+        "CP": "c453667db8514e78562d0ceac6816106762ca060"
+      },
+      "files": {
+        "verify-split.py": "C-verify-split.py",
+        "warp-pins.py": "P-warp-pins.py",
+        "warp-indexed.py": "base-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    },
+    "DPC": {
+      "orders": {
+        "DPC": "c3783b5c4d4376c0779fa6749bed21921ab36909",
+        "DCP": "c3783b5c4d4376c0779fa6749bed21921ab36909",
+        "PDC": "c3783b5c4d4376c0779fa6749bed21921ab36909",
+        "PCD": "c3783b5c4d4376c0779fa6749bed21921ab36909",
+        "CDP": "c3783b5c4d4376c0779fa6749bed21921ab36909",
+        "CPD": "c3783b5c4d4376c0779fa6749bed21921ab36909"
+      },
+      "files": {
+        "verify-split.py": "DC-verify-split.py",
+        "warp-pins.py": "P-warp-pins.py",
+        "warp-indexed.py": "D-warp-indexed.py",
+        "warp-split.py": "base-warp-split.py",
+        "export-family.py": "base-export-family.py",
+        "warp-stage.py": "base-warp-stage.py",
+        "warp-quick.py": "base-warp-quick.py"
+      }
+    }
+  },
+  "files": {
+    "base-verify-split.py": "72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317",
+    "base-warp-pins.py": "4a48baae74d92779ac04e7a33f6b3dfe0389a01489d5f56d1fe71dbbbdfef890",
+    "base-warp-indexed.py": "8392d067d2b09cc53ddbae5cffa1e2212eeabd0d0dbaf7971486f75efc136c51",
+    "base-warp-split.py": "4537f4add65f55d5c269b8d3da0082334ad7d29e701557eb02c5eb968ca6d3d2",
+    "base-export-family.py": "e3b5b8d64026cada9cdd01e91577786129a116eaa9800826ad32d4b979463e88",
+    "base-warp-stage.py": "789389727d3b3506eff858d2bb55e12dc6c38e189700f3fa79fd73f5e5e057c8",
+    "base-warp-quick.py": "460b4d4cab4ff2e2bff3fb855830eedc03074d37e675fc0b643cdb67dcc102e5",
+    "D-verify-split.py": "9d97e9c57e1aa5eba5fff295a35dfebda948be0dfaa3fbf821bde93a111cc595",
+    "D-warp-indexed.py": "d8b6b11f9f0b0fe8eb3d171bf1b5c9f6253198636ad701d5ce621fdadc27b08d",
+    "P-warp-pins.py": "d8756e808d7412a2710c22296e8049ad39137ebc1469f2f3ea75e9cf3a07a2e2",
+    "C-verify-split.py": "5dbf46c6c927d94cc61af78ec217c7fb5f536d9fe069e077d7925166bcd1c321",
+    "DC-verify-split.py": "a8acea5e4e268f6ed96630e29ae599d4f40c90e2705f442157f0c3a0ee9485bb"
+  }
+}

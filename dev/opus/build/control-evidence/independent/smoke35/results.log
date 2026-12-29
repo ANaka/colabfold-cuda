@@ -1,0 +1,80 @@
+3.10.9
+controls35/dev/opus/build/verify-split.py 5dbf46c6c927d94cc61af78ec217c7fb5f536d9fe069e077d7925166bcd1c321
+docs32/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+test_completed_rename_error_loses_to_serial (__main__.Controls) ... ok
+test_finish_destinations_and_reset (__main__.Controls) ... ok
+test_losing_worker_errors_after_status_or_interrupt (__main__.Controls) ... ok
+test_new_worker_failures_at_original_checks (__main__.Controls) ... ok
+test_original_inputs_and_both_schedules (__main__.Controls) ... ok
+test_rename_error_published_after_serial (__main__.Controls) ... ok
+test_replay_failure_order (__main__.Controls) ... ok
+test_validation_errors (__main__.Controls) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.728s
+
+OK
+3.11.17
+controls35/dev/opus/build/verify-split.py 5dbf46c6c927d94cc61af78ec217c7fb5f536d9fe069e077d7925166bcd1c321
+docs32/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+test_completed_rename_error_loses_to_serial (__main__.Controls.test_completed_rename_error_loses_to_serial) ... ok
+test_finish_destinations_and_reset (__main__.Controls.test_finish_destinations_and_reset) ... ok
+test_losing_worker_errors_after_status_or_interrupt (__main__.Controls.test_losing_worker_errors_after_status_or_interrupt) ... ok
+test_new_worker_failures_at_original_checks (__main__.Controls.test_new_worker_failures_at_original_checks) ... ok
+test_original_inputs_and_both_schedules (__main__.Controls.test_original_inputs_and_both_schedules) ... ok
+test_rename_error_published_after_serial (__main__.Controls.test_rename_error_published_after_serial) ... ok
+test_replay_failure_order (__main__.Controls.test_replay_failure_order) ... ok
+test_validation_errors (__main__.Controls.test_validation_errors) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.710s
+
+OK
+3.12.15
+controls35/dev/opus/build/verify-split.py 5dbf46c6c927d94cc61af78ec217c7fb5f536d9fe069e077d7925166bcd1c321
+docs32/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+test_completed_rename_error_loses_to_serial (__main__.Controls.test_completed_rename_error_loses_to_serial) ... ok
+test_finish_destinations_and_reset (__main__.Controls.test_finish_destinations_and_reset) ... ok
+test_losing_worker_errors_after_status_or_interrupt (__main__.Controls.test_losing_worker_errors_after_status_or_interrupt) ... ok
+test_new_worker_failures_at_original_checks (__main__.Controls.test_new_worker_failures_at_original_checks) ... ok
+test_original_inputs_and_both_schedules (__main__.Controls.test_original_inputs_and_both_schedules) ... ok
+test_rename_error_published_after_serial (__main__.Controls.test_rename_error_published_after_serial) ... ok
+test_replay_failure_order (__main__.Controls.test_replay_failure_order) ... ok
+test_validation_errors (__main__.Controls.test_validation_errors) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.831s
+
+OK
+3.13.17
+controls35/dev/opus/build/verify-split.py 5dbf46c6c927d94cc61af78ec217c7fb5f536d9fe069e077d7925166bcd1c321
+docs32/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+test_completed_rename_error_loses_to_serial (__main__.Controls.test_completed_rename_error_loses_to_serial) ... ok
+test_finish_destinations_and_reset (__main__.Controls.test_finish_destinations_and_reset) ... ok
+test_losing_worker_errors_after_status_or_interrupt (__main__.Controls.test_losing_worker_errors_after_status_or_interrupt) ... ok
+test_new_worker_failures_at_original_checks (__main__.Controls.test_new_worker_failures_at_original_checks) ... ok
+test_original_inputs_and_both_schedules (__main__.Controls.test_original_inputs_and_both_schedules) ... ok
+test_rename_error_published_after_serial (__main__.Controls.test_rename_error_published_after_serial) ... ok
+test_replay_failure_order (__main__.Controls.test_replay_failure_order) ... ok
+test_validation_errors (__main__.Controls.test_validation_errors) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.719s
+
+OK
+3.14.9
+controls35/dev/opus/build/verify-split.py 5dbf46c6c927d94cc61af78ec217c7fb5f536d9fe069e077d7925166bcd1c321
+docs32/dev/opus/build/verify-split.py 72c5b104d3b9f20352388212e6768dbf64a5ac0a336e06086099134689886317
+test_completed_rename_error_loses_to_serial (__main__.Controls.test_completed_rename_error_loses_to_serial) ... ok
+test_finish_destinations_and_reset (__main__.Controls.test_finish_destinations_and_reset) ... ok
+test_losing_worker_errors_after_status_or_interrupt (__main__.Controls.test_losing_worker_errors_after_status_or_interrupt) ... ok
+test_new_worker_failures_at_original_checks (__main__.Controls.test_new_worker_failures_at_original_checks) ... ok
+test_original_inputs_and_both_schedules (__main__.Controls.test_original_inputs_and_both_schedules) ... ok
+test_rename_error_published_after_serial (__main__.Controls.test_rename_error_published_after_serial) ... ok
+test_replay_failure_order (__main__.Controls.test_replay_failure_order) ... ok
+test_validation_errors (__main__.Controls.test_validation_errors) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.707s
+
+OK
