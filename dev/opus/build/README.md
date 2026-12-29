@@ -69,6 +69,10 @@ finish before deriving a reuse key. Ordinary splits use the fast registration
 scan and omit the standalone digest. Both keep the part-zero digest from the
 object build.
 
+Budget for a complete standalone PTX pass during preparation and again on
+every host-only relink. [One build after a one-line host edit](https://github.com/sokrypton/colabfold-agents/issues/8#issuecomment-8169620588)
+spent over ten minutes in `cicc` before the team stopped it.
+
 For a host-only relink, use the same machine, toolchain, `--nvcc-threads` and
 `--split-compile` settings. Archive the entire slot, including hidden files.
 Check the staged sources, `cpp/featurise/standalone.o`, `.sp/p0.stub.c` and
@@ -85,6 +89,13 @@ and newer the standalone check requests fast compilation. The part-zero
 check uses the optimization settings of the object build. The builder
 keeps digests and discards the PTX. For changes visible only in a side
 part, use a full split.
+
+To see how far a fresh `--host-only` relink got, check `.sp/` in the new slot.
+The builder opens `fe.log` for the standalone pass, creates `host_relink/`
+only after the standalone checks pass, then opens `host_cicc.log` for part zero.
+The logs open before launch and can be empty even if launch fails. The final
+`front-end` time combines the standalone pass with the interval when host
+processing and the part-zero pass overlap.
 
 Moving a build that uses an anonymous namespace can change a separate
 `_GLOBAL__N__` component in device symbols, even on a host-only edit.
