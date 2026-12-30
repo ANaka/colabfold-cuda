@@ -5,6 +5,7 @@
   nsys export --type sqlite -o /tmp/p.sqlite --force-overwrite true /tmp/p.nsys-rep
   dev/opus/prof.py /tmp/p.sqlite [N]             # top N kernels of the estimated last fold
   dev/opus/prof.py /tmp/p.sqlite --seq tok90K 30 # start, end and newly covered time (+us)
+  dev/opus/prof.py /tmp/p.sqlite --diagnose-names # show distinct full names under a summary row
   dev/opus/prof.py /tmp/p.sqlite --joint A B     # coverage of two exact short names
   dev/opus/prof.py /tmp/p.sqlite --last-from targetFeatK  # start at the last feature launch
   dev/opus/prof.py /tmp/p.sqlite --window-ns START END  # use known trace timestamps instead
@@ -173,11 +174,92 @@ class JointCoverage:
         return [sum(tail, prefix) for tail, prefix in zip(self.tail, self.prefix)]
 
 
-def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None, sequence=None):
+FULL_NAME_COLUMNS = ("demangledName", "mangledName", "fullName")
+
+
+def full_name_select(table_info):
+    types = {row[1].lower(): row[2].upper() for row in table_info}
+    columns = [name for name in FULL_NAME_COLUMNS if name.lower() in types]
+    fields = []
+    for name in columns:
+        column = f"k.{name}"
+        # A scalar lookup cannot multiply the short-name rows, even if an
+        # optional reference is dangling or its StringIds key is ambiguous.
+        lookup = ("select case when count(*) = 1 and typeof(min(value)) = 'text' "
+                  "then cast(min(value) as blob)")
+        where = f"id = {column}"
+        if any(part in types[name.lower()] for part in ("CHAR", "CLOB", "TEXT")):
+            lookup += f" when count(*) = 0 and typeof({column}) = 'text' then cast({column} as blob)"
+            where += f" and typeof(id) = typeof({column})"
+        fields.append(f", ({lookup} end from StringIds where {where})")
+    return columns, "".join(fields)
+
+
+class NameDiagnostic:
+    """Track opaque full names within the same rows as the short-name summary."""
+
+    def __init__(self, columns):
+        self.columns = columns
+        self.groups = {}
+
+    def clear(self):
+        self.groups.clear()
+
+    def add(self, row):
+        short = row[2]
+        grid = row[3:6]
+        if short not in self.groups:
+            self.groups[short] = (grid, [{} for _ in self.columns])
+        first_grid, totals = self.groups[short]
+        if first_grid is not None and grid != first_grid:
+            self.groups[short] = (None, totals)
+        for group, name in zip(totals, row[-len(self.columns):]):
+            # Optional text can contain invalid UTF-8. Keep that launch in
+            # the short-name totals and report its full name as missing.
+            try:
+                name = name.decode() if name else None
+            except UnicodeDecodeError:
+                name = None
+            if name and not name.strip():
+                name = None
+            duration, count = group.get(name, (0, 0))
+            group[name] = duration + (row[1] - row[0]), count + 1
+
+    def report(self, shown, counts):
+        print(f"name diagnostic ({', '.join(self.columns)})")
+        for short, _ in shown:
+            if counts[short] < 2:
+                continue
+            grid, totals = self.groups[short]
+            # Prefer a column that shows distinct names, then favor complete
+            # metadata over incomplete metadata. Never compare across columns.
+            def evidence(group):
+                known = len(group) - (None in group)
+                return known >= 2, None not in group, known
+
+            index = max(range(len(totals)), key=lambda i: evidence(totals[i]))
+            group = totals[index]
+            missing = group.get(None, (0, 0))[1]
+            known = len(group) - (None in group)
+            if known < 2 and not missing:
+                continue
+            status = "ambiguous" if known >= 2 else "unresolved"
+            grid_note = "multiple grids" if grid is None else f"same grid {grid}"
+            print(f"  {status}: {short} ({counts[short]} launches, {self.columns[index]}, "
+                  f"{grid_note}, {missing} missing)")
+            ordered = sorted(group.items(), key=lambda item: (-item[1][0], -item[1][1], item[0] or ""))
+            for name, (duration, count) in ordered:
+                print("%12.1f ms %7d  %8.2f us  %s" %
+                      (duration / 1e6, count, duration / (1000 * count), name or "<missing>"))
+
+
+def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None, sequence=None,
+                   names=None):
     # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
     short_names = {}
     first = None
+    source_end = 6 + len(sources)
     automatic = select_fold and last_from is None
     if top_window:
         agg, cnt = collections.Counter(), {}
@@ -190,6 +272,8 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         cnt[nm] = cnt.get(nm, 0) + 1
         if joint:
             joint.add(r)
+        if names:
+            names.add(r)
         if r[1] > end:
             end = r[1]
 
@@ -203,10 +287,10 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
     for row in cursor:
         start, stop = row[0], row[1]
         if first is None:
-            first = row[6:]
+            first = row[6:source_end]
             first_start = start
             end = stop if top_window else None
-        if row[6:] != first:
+        if row[6:source_end] != first:
             for i in range(bad_source):
                 if row[6 + i] != first[i]:
                     bad_source = i
@@ -250,6 +334,8 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                             first_start, end = (rows[0] if rows else row)[:2]
                             agg.clear()
                             cnt.clear()
+                            if names:
+                                names.clear()
                             if joint:
                                 joint.clear()
                         elif rows and rows[0][0] != start:
@@ -272,6 +358,8 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                         if cnt:
                             agg.clear()
                             cnt.clear()
+                            if names:
+                                names.clear()
                             if joint:
                                 joint.clear()
                     if stop > covered_end:
@@ -308,7 +396,10 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                 nm = short_names.setdefault(nm, nm)
             else:
                 nm = short_names.get(nm, nm)
-        rows.append((start, stop, nm, row[3], row[4], row[5]))
+        if names:
+            rows.append((start, stop, nm, row[3], row[4], row[5], *row[source_end:]))
+        else:
+            rows.append((start, stop, nm, row[3], row[4], row[5]))
     if first is None:
         sys.exit("no kernel intervals found")
     # A different source can bridge a gap, even if the last group has only one.
@@ -345,7 +436,11 @@ selection = parser.add_mutually_exclusive_group()
 selection.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
                        help="clip intervals to [START, END) in trace nanoseconds and skip gap selection")
 selection.add_argument("--last-from", metavar="NAME", help="start at the final launch of this exact short name")
+parser.add_argument("--diagnose-names", action="store_true",
+                    help="show full-name attribution for the short-name summary")
 args = parser.parse_args()
+if args.diagnose_names and (args.seq or args.joint or args.check_order):
+    parser.error("--diagnose-names only applies to the summary table")
 if args.check_order and (args.window_ns or args.last_from):
     parser.error("--check-order uses the whole trace")
 if args.top < 1:
@@ -368,9 +463,16 @@ if args.window_ns:
     query += "where k.end > ? and k.start < ? "
     limits = (lo, lo, lo, hi, hi, lo, hi)
 db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
-columns = {r[1].lower() for r in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
+table_info = list(db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)"))
+columns = {r[1].lower() for r in table_info}
 sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
 ids = "".join(",k." + key for key in sources)
+names = None
+if args.diagnose_names:
+    name_columns, fields = full_name_select(table_info)
+    if name_columns:
+        names = NameDiagnostic(name_columns)
+        ids += fields
 sql = ("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
        "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ")
 joint = JointCoverage(*args.joint) if args.joint else None
@@ -414,7 +516,7 @@ try:
         sequence = SequenceWindow(args.seq[0], n, matches, cutoff)
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     result = read_intervals(db.execute(sql, limits), sources, select_fold, last_from=args.last_from,
-                            top_window=top_window, joint=joint, sequence=sequence)
+                            top_window=top_window, joint=joint, sequence=sequence, names=names)
     if result is None:
         sequence = None
         result = read_intervals(db.execute(sql, limits), sources, select_fold, top_window=False,
@@ -465,5 +567,10 @@ if args.joint:
     left, right, both = joint.totals()
     print(f"joint ns: A={left} B={right} overlap={left + right - both} union={both}")
     sys.exit()
-for nm, v in agg.most_common(args.top):
+shown = agg.most_common(args.top)
+for nm, v in shown:
     print("%8.1f ms %7d  %8.2f us  %s" % (v / 1e6, cnt[nm], v / (1000 * cnt[nm]), nm))
+if names:
+    names.report(shown, cnt)
+elif args.diagnose_names:
+    print("name diagnostic: unavailable (no full-name columns)")
