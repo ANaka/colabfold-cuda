@@ -574,11 +574,12 @@ class NameDiagnosticTest(unittest.TestCase):
     SCRIPT = Path(__file__).with_name("prof.py")
     MS = 1_000_000
 
-    def make_trace(self, rows, ids=(), column="demangledName integer"):
+    def make_trace(self, rows, ids=(), column="demangledName integer", encoding="UTF-8"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "trace.sqlite"
         with sqlite3.connect(path) as db:
+            db.execute(f"pragma encoding = '{encoding}'")
             db.execute("create table StringIds(id, value)")
             db.executemany("insert into StringIds values (?, ?)",
                            [(1, "flashGrid2R"), (2, "mark"), (3, "other"), *ids])
@@ -647,6 +648,26 @@ class NameDiagnosticTest(unittest.TestCase):
         self.assertIn("2 launches, mangledName", diagnostic)
         self.assertIn("name-a", diagnostic)
         self.assertIn("name-b", diagnostic)
+
+    def test_utf16_full_names(self):
+        for encoding in ("UTF-16le", "UTF-16be"):
+            with self.subTest(encoding=encoding):
+                trace = self.make_trace([(0, 1, 1, 10), (1, 2, 1, 11)],
+                                        [(10, "foo<π>"), (11, "foo<λ>")], encoding=encoding)
+                _, diagnostic = self.diagnostic(trace)
+                self.assertIn("ambiguous: flashGrid2R (2 launches", diagnostic)
+                self.assertIn("foo<π>", diagnostic)
+                self.assertIn("foo<λ>", diagnostic)
+
+    def test_unknown_full_name_is_missing(self):
+        trace = self.make_trace([(0, 1, 1, 0), (1, 2, 1, 10), (2, 3, 1, 0), (3, 4, 1, 10)],
+                                [(0, "[Unknown]"), (10, "void flashGrid2R<32>")])
+        _, diagnostic = self.diagnostic(trace)
+        self.assertIn("unresolved: flashGrid2R (4 launches", diagnostic)
+        self.assertIn("2 missing", diagnostic)
+        self.assertIn("void flashGrid2R<32>", diagnostic)
+        self.assertIn("<missing>", diagnostic)
+        self.assertNotIn("[Unknown]", diagnostic)
 
     def test_no_metadata_and_no_other_views(self):
         trace = self.make_trace([(0, 1, 1, None), (1, 2, 1, None)], column="")

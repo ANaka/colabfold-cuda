@@ -198,8 +198,9 @@ def full_name_select(table_info):
 class NameDiagnostic:
     """Track opaque full names within the same rows as the short-name summary."""
 
-    def __init__(self, columns):
+    def __init__(self, columns, encoding):
         self.columns = columns
+        self.encoding = encoding
         self.groups = {}
 
     def clear(self):
@@ -214,13 +215,13 @@ class NameDiagnostic:
         if first_grid is not None and grid != first_grid:
             self.groups[short] = (None, totals)
         for group, name in zip(totals, row[-len(self.columns):]):
-            # Optional text can contain invalid UTF-8. Keep that launch in
-            # the short-name totals and report its full name as missing.
+            # SQLite casts text to bytes in the database's encoding.
+            # Keep undecodable names and Nsight's unknown sentinel as missing.
             try:
-                name = name.decode() if name else None
+                name = name.decode(self.encoding) if name else None
             except UnicodeDecodeError:
                 name = None
-            if name and not name.strip():
+            if name and (name == "[Unknown]" or not name.strip()):
                 name = None
             duration, count = group.get(name, (0, 0))
             group[name] = duration + (row[1] - row[0]), count + 1
@@ -471,7 +472,8 @@ names = None
 if args.diagnose_names:
     name_columns, fields = full_name_select(table_info)
     if name_columns:
-        names = NameDiagnostic(name_columns)
+        encoding, = db.execute("pragma encoding").fetchone()
+        names = NameDiagnostic(name_columns, encoding)
         ids += fields
 sql = ("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
        "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ")
