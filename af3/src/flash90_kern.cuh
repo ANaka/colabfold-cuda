@@ -88,7 +88,7 @@ inline LF_TLS GateOut GATE_OUT;
 //   LF_FL_SP_PASSES  : 0 = OFF; > 0 = first k trunk passes sparse (capped at lastPass, e.g. 8 => passes 0..7 on R10);
 //                      -1 = all trunk passes except the last (pass < lastPass, e.g. 0..9 on R10).
 //   LF_FL_SP_TAU_X10 : adaptive smooth b_lse threshold in tenths of a log2 unit (default 26 => tau = 2.6f).
-//   LF_FL_SP_MIN_K   : minimum non-diagonal tiles kept per query tile (default 3).
+//   LF_FL_SP_MIN_K   : ranked key-tile floor per query tile (default 3, including ranked diagonal tiles).
 //   LF_FL_SP_DIAG    : diagonal protection bitmask (default 7 = qt | (row0>>6) | qt+-1).
 //   LF_FL_SP_MIN_N   : minimum token count (default 1153 with Seer, 769 otherwise).
 //   LF_FL_SP_SKIP_B  : leading Pairformer blocks kept dense on every pass (default 2).
