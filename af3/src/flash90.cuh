@@ -4,6 +4,9 @@
 #include "vsmooth_b2_rf3.h"
 #include "flash90_kern.cuh"
 #include "seer_meta.cuh"
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+#include "seer_reuse.h"
+#endif
 #include "q16bytes.h"
 #include "hacc.h"
 #include "flash90_long.h"
@@ -172,7 +175,127 @@ inline bool prepareSeerD64(int n) {
   return true;
 }
 #endif
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && defined(LF_AF3_MAIN_TU)
+inline void releaseSeerReuse() noexcept {
+  auto& st = seer_reuse::state();
+  if (st.slotBase) {
+    (void)lfFree(st.slotBase);
+    ++MEM_GEN;
+  }
+  st.clearState();
+}
+inline void prepareSeerReuse(int maxSlots, int n, int heads) {
+  if (capturingNow()) lfFailJob("seer reuse: cannot allocate mask cache during graph capture");
+  releaseSeerReuse();
+  const size_t bytes = seer_reuse::totalBytesFor(maxSlots, n, heads);
+  if (bytes == 0) lfFailJob("seer reuse: invalid mask cache dimensions");
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { (void)lfDeviceSynchronize(); releaseSeerReuse(); });
+    hooked = true;
+  }
+  uint32_t* buf = nullptr;
+  ++MEM_GEN;
+  const cudaError_t err = lfMalloc(&buf, bytes);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    lfFailJob(std::string("seer reuse: failed to allocate mask cache (") +
+              std::to_string(bytes) + " B): " + cudaGetErrorString(err));
+  }
+  seer_reuse::state().bindBuffer(buf, maxSlots, n, heads, bytes);
+}
+#if LF_FL8_SEER_WIDE
+inline void prepareSeerWideDet(int n, int pairHeads, int msaHeads) {
+  if (capturingNow()) lfFailJob("seer reuse: cannot allocate wide metadata during graph capture");
+  const int heads = std::max(pairHeads, msaHeads);
+  auto& m = seer::metaWide();
+  if (m.sp) return;
+  if (n < 1 || n > seer::MAX_N16 || heads < 1 || heads > seer::MAX_H)
+    lfFailJob("seer reuse: invalid wide metadata dimensions");
+  const size_t scores = (size_t)heads * seer::MAX_TILES16 * seer::MAX_TILES16 * sizeof(float);
+  const size_t bytes = scores + seer_reuse::slotBytesFor(n, heads);
+  float* b = nullptr;
+  ++MEM_GEN;
+  const cudaError_t err = lfMalloc(&b, bytes);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    lfFailJob(std::string("seer reuse: failed to allocate wide metadata (") +
+              std::to_string(bytes) + " B): " + cudaGetErrorString(err));
+  }
+  m.bMax = b;
+  m.sp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores);
+  m.prepare = nullptr;
+}
 #endif
+#if LF_FL16_SEER_WIDE != 0
+inline void prepareSeer16WideDet(int n) {
+  if (capturingNow()) lfFailJob("seer reuse: cannot allocate wide16 metadata during graph capture");
+  auto& m = seer::metaDev16Wide();
+  if (m.bMax) return;
+  if (n < 1 || n > seer::MAX_N16) lfFailJob("seer reuse: invalid wide16 metadata dimensions");
+  const int maxRg4 = (n + 3) / 4;
+  constexpr int maxH = seer::MAX_H;
+  constexpr size_t scores = (size_t)maxH * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * maxH * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const cudaError_t err = lfMalloc(&b, bytes);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    lfFailJob(std::string("seer reuse: failed to allocate wide16 metadata (") +
+              std::to_string(bytes) + " B): " + cudaGetErrorString(err));
+  }
+  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4, maxH};
+}
+#endif
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+inline void prepareSeerD64Det(int n) {
+  if (capturingNow()) lfFailJob("seer reuse: cannot allocate d64 metadata during graph capture");
+  auto& m = seer::metaDevD64();
+  if (m.bMax) return;
+  if (n < 1 || n > seer::MAX_N16) lfFailJob("seer reuse: invalid d64 metadata dimensions");
+  const int maxRg4 = (n + 3) / 4;
+  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * seer::SELECTOR_HEADS * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const cudaError_t err = lfMalloc(&b, bytes);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    lfFailJob(std::string("seer reuse: failed to allocate d64 metadata (") +
+              std::to_string(bytes) + " B): " + cudaGetErrorString(err));
+  }
+  m.bMax = b;
+  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
+  m.maxRg4 = maxRg4;
+  m.prepare = nullptr;
+}
+#endif
+#endif
+#endif
+#endif
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+struct SpBufSwapGuard {
+  uint32_t*& slotRef;
+  uint32_t* saved;
+  SpBufSwapGuard(uint32_t*& ref, uint32_t* next) noexcept : slotRef(ref), saved(ref) { slotRef = next; }
+  ~SpBufSwapGuard() noexcept { slotRef = saved; }
+};
+inline void checkSeerReuseError() {
+  auto& st = seer_reuse::state();
+  if (!st.pendingError.empty()) {
+    std::string err = std::move(st.pendingError);
+    st.pendingError.clear();
+#if defined(LF_AF3_MAIN_TU)
+    lfFailJob(err);
+#else
+    fprintf(stderr, "%s\n", err.c_str());
+    lfExit(1);
+#endif
+  }
+}
 #endif
 #if !defined(LF_FLASH90_TU)
 inline bool pvOverflowed() {
@@ -2186,6 +2309,64 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 const int bh = bHintMode();
                 p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 768)) ? 1 : 0);
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+                if (seer_reuse::active() && seer::metaDev16().spBuf64 &&
+                    SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
+                    !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
+                    bias && p.heads == seer::SELECTOR_HEADS && p.n >= LF_FL16_SEER_MIN_N &&
+                    p.n <= seer::MAX_N16 && stride >= p.n && (p.n + 63) / 64 >= 4) {
+                  auto& rst = seer_reuse::state();
+                  const int slot = rst.acquireSlot();
+                  if (slot < 0) return;
+                  if (rst.isSelectPass()) {
+                    uint32_t* sBuf = rst.slotPtr(slot);
+                    if (!sBuf) { rst.pendingError = "seer reuse: null C128_16 slot buffer"; return; }
+                    bool ran = false;
+                    if (seerReady) {
+                      SpBufSwapGuard swapGuard(seer::metaDev16().spBuf64, sBuf);
+#if LF_FL_SEER_JOINT
+#if LF_FL16_SEER_ADAPT != 0
+                      ran = SEER_JOINT_MODEL
+                          ? [&]() { int fP = LF_FL16_SEER_JOINT_F, tP = LF_FL16_SEER_JOINT_T; seer::adapt16JointFT(GATE_OUT.spBlk, SP_PASS, SP_NBLKS, fP, tP); return seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM, LF_FL16_SEER_MIN_N, fP, tP); }()
+                          : seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL16_SEER_MIN_N, seer::adapt16TopK(GATE_OUT.spBlk, SP_PASS, SP_NBLKS));
+#else
+                      ran = SEER_JOINT_MODEL
+                          ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM)
+                          : seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM);
+#endif
+#else
+#if LF_FL16_SEER_ADAPT != 0
+                      ran = seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL16_SEER_MIN_N, seer::adapt16TopK(GATE_OUT.spBlk, SP_PASS, SP_NBLKS));
+#else
+                      ran = seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM);
+#endif
+#endif
+                    }
+                    rst.recordSelect(slot, seer_reuse::SlotKind::C128_16, p.heads, p.n, SEER_JOINT_MODEL, ran);
+                    if (ran) {
+                      p.spBuf = sBuf;
+                      p.spPrebuilt = true;
+                      p.spJoint = SEER_JOINT_MODEL;
+                      if ((LF_FL_SEER_L2 & 1) && n <= 1024)
+                        p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
+                    }
+                  } else {
+                    uint32_t* sBuf = nullptr;
+                    bool spJ = false;
+                    const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::C128_16, p.heads, p.n, sBuf, spJ);
+                    if (rc < 0) return;
+                    if (rc > 0) {
+                      p.spBuf = sBuf;
+                      p.spPrebuilt = true;
+                      p.spJoint = spJ;
+                      if ((LF_FL_SEER_L2 & 1) && n <= 1024)
+                        p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
+                    }
+                  }
+                } else
+#endif
                 if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
                     !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
 #if LF_FL_SEER_JOINT
@@ -2485,6 +2666,65 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #if LF_FL_SP_SEER != 0
 #if LF_FL8_SP_SEER_4K != 0
                   uint32_t* meanMask = seer::metaDev16().spBuf64;
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+                  bool reuseDone8 = false;
+                  if (seer_reuse::active() && meanMask && SPARSE_PASS &&
+                      GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                      p.rows == p.n && p.n >= seer::mean8MinN(p.n) && p.n <= seer::MAX_N16 && p.heads == 4 &&
+                      !qBias && bias && stride >= p.n && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16) {
+                    auto& rst = seer_reuse::state();
+                    const int slot = rst.acquireSlot();
+                    if (slot < 0) return;
+                    if (rst.isSelectPass()) {
+                      uint32_t* sBuf = rst.slotPtr(slot);
+                      if (!sBuf) { rst.pendingError = "seer reuse: null C128_8 slot buffer"; return; }
+                      bool ran = false;
+                      if (seerReady) {
+                        SpBufSwapGuard swapGuard(seer::metaDev16().spBuf64, sBuf);
+#if LF_FL_SEER_JOINT
+                        ran = SEER_JOINT_MODEL
+                            ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, seer::mean8MinN(p.n))
+                            : seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K);
+#else
+                        ran = seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K);
+#endif
+                      }
+#if LF_FL8_SEER_SHORT
+                      const bool spJ8 = SEER_JOINT_MODEL && seer::short8Band(p.n);
+#else
+                      const bool spJ8 = false;
+#endif
+                      rst.recordSelect(slot, seer_reuse::SlotKind::C128_8_Mean, p.heads, p.n, spJ8, ran);
+                      if (ran) {
+                        p.spBuf = sBuf;
+                        p.spPrebuilt = true;
+#if LF_FL8_SEER_SHORT
+                        p.spJoint = spJ8;
+#endif
+                        reuseDone8 = true;
+                      } else if (seerReady) {
+                        p.spBuf = nullptr;
+                        p.spPrebuilt = false;
+                        reuseDone8 = true;
+                      }
+                    } else {
+                      uint32_t* sBuf = nullptr;
+                      bool spJ8 = false;
+                      const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::C128_8_Mean, p.heads, p.n, sBuf, spJ8);
+                      if (rc < 0) return;
+                      if (rc > 0) {
+                        p.spBuf = sBuf;
+                        p.spPrebuilt = true;
+#if LF_FL8_SEER_SHORT
+                        p.spJoint = spJ8;
+#endif
+                        reuseDone8 = true;
+                      }
+                    }
+                  }
+                  if (reuseDone8) {
+                  } else
+#endif
                   if (SPARSE_PASS && seerReady && meanMask) {
                     // These producers wrote means, never #956's key boxes.
                     // A rejected selector must leave this launch dense.
@@ -3025,6 +3265,47 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
           const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+          if (seer_reuse::active() && r == (size_t)n && GATE_OUT.row0 == 0 && at == 0 &&
+              haccq && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+              rowS == (size_t)n * 4 * W && !(LF_FL64_SEER_AUTO && seer::metaDevD64().packedOnly) &&
+              qkvg && bias && n >= LF_FL64_SEER_MIN_N && n <= seer::MAX_N16 &&
+              stride >= n && (n + 63) / 64 >= 4 && seer::metaDevD64().bMax) {
+            auto& rst = seer_reuse::state();
+            const int slot = rst.acquireSlot();
+            if (slot < 0) return;
+            if (rst.isSelectPass()) {
+              uint32_t* sBuf = rst.slotPtr(slot);
+              if (!sBuf) { rst.pendingError = "seer reuse: null D64_2x2 slot buffer"; return; }
+              bool ran = false;
+              {
+                SpBufSwapGuard swapGuard(seer::metaDevD64().spBuf64, sBuf);
+#if LF_BILINEAR_QK_D32 != 0
+                ran = seer::launchD64MeanSelector(qkvg, bias, n, (int)r, 0,
+                                                  stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM,
+                                                  LF_FL64_SEER_MIN_N, LF_FL64_SEER_K, q.qk32);
+#else
+                ran = seer::launchD64MeanSelector(qkvg, bias, n, (int)r, 0,
+                                                  stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM);
+#endif
+              }
+              rst.recordSelect(slot, seer_reuse::SlotKind::D64_2x2, heads, n, false, ran);
+              if (ran) {
+                q.spBuf = sBuf;
+                q.spPrebuilt = true;
+              }
+            } else {
+              uint32_t* sBuf = nullptr;
+              bool spJ = false;
+              const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::D64_2x2, heads, n, sBuf, spJ);
+              if (rc < 0) return;
+              if (rc > 0) {
+                q.spBuf = sBuf;
+                q.spPrebuilt = true;
+              }
+            }
+          } else
+#endif
           if (haccq && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
               rowS == (size_t)n * 4 * W &&
 #if LF_BILINEAR_QK_D32 != 0
@@ -3279,6 +3560,41 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
   p.items = ((n + BQ - 1) / BQ + 3) / 4 * (int)((rows + 3) / 4) * heads;
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+  if (seer_reuse::active() && rows == (size_t)p.n && GATE_OUT.row0 == 0 &&
+      SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+      !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= seer::MAX_H &&
+      qkvg && bias && p.n >= LF_FL16_SEER_WIDE_MIN_N && p.n <= seer::MAX_N16 &&
+      stride >= p.n && (p.n + 63) / 64 >= 4 && seer::metaDev16Wide().bMax) {
+    auto& rst = seer_reuse::state();
+    const int slot = rst.acquireSlot();
+    if (slot < 0) return;
+    if (rst.isSelectPass()) {
+      uint32_t* sBuf = rst.slotPtr(slot);
+      if (!sBuf) { rst.pendingError = "seer reuse: null Wide_16 slot buffer"; return; }
+      bool ran = false;
+      {
+        SpBufSwapGuard swapGuard(seer::metaDev16Wide().spBuf64, sBuf);
+        ran = seer::launchWide16MeanSelector(qkvg, bias, p.n, (int)rows, 0, stride, p.heads,
+                                             p.qBytes, p.qBytes ? 1.f : (scale * LOG2E), STREAM);
+      }
+      rst.recordSelect(slot, seer_reuse::SlotKind::Wide_16, p.heads, p.n, false, ran);
+      if (ran) {
+        p.spBuf = sBuf;
+        p.spPrebuilt = true;
+      }
+    } else {
+      uint32_t* sBuf = nullptr;
+      bool spJ = false;
+      const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::Wide_16, p.heads, p.n, sBuf, spJ);
+      if (rc < 0) return;
+      if (rc > 0) {
+        p.spBuf = sBuf;
+        p.spPrebuilt = true;
+      }
+    }
+  } else
+#endif
   if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
       !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= seer::MAX_H &&
       seer::launchWide16MeanSelector(qkvg, bias, p.n, (int)rows, GATE_OUT.row0, stride, p.heads,
@@ -3408,6 +3724,39 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
 #if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
         // Avoid allocating #886's separate scratch before replacing it with
         // the wide masks. An unselected stack in a wide job stays dense.
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+        if (auto& wide = seer::metaWide(); wide.n && seer_reuse::active()) {
+          p.spBuf = nullptr;
+          if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
+            auto& rst = seer_reuse::state();
+            const int slot = rst.acquireSlot();
+            if (slot < 0) return;
+            if (rst.isSelectPass()) {
+              uint32_t* sBuf = rst.slotPtr(slot);
+              if (!sBuf) { rst.pendingError = "seer reuse: null Wide_8 slot buffer"; return; }
+              seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
+#if LF_FL8_SEER_WIDE_CHAINS
+                                         wide.floor,
+#else
+                                         seer::FL16_CHAIN_FLOOR_MASK,
+#endif
+                                         wide.bMax, sBuf, STREAM);
+              rst.recordSelect(slot, seer_reuse::SlotKind::Wide_8, heads, n, false, true);
+              p.spBuf = sBuf;
+              p.spPrebuilt = true;
+            } else {
+              uint32_t* sBuf = nullptr;
+              bool spJ = false;
+              const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::Wide_8, heads, n, sBuf, spJ);
+              if (rc < 0) return;
+              if (rc > 0) {
+                p.spBuf = sBuf;
+                p.spPrebuilt = true;
+              }
+            }
+          }
+        } else
+#endif
         if (auto& wide = seer::metaWide(); wide.n) {
           p.spBuf = nullptr;
           if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
@@ -3584,6 +3933,42 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+        if (seer_reuse::active() && p.approx && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+#if LF_BILINEAR_QK_D32_8 != 0
+            !qk32Attn &&
+#endif
+            qkvg && GATE_OUT.kvPack && bias && n >= LF_FL64_SEER8_MIN_N && n <= seer::MAX_N16 &&
+            stride >= n && (n + 63) / 64 >= 4 && seer::metaDevD64().bMax) {
+          auto& rst = seer_reuse::state();
+          const int slot = rst.acquireSlot();
+          if (slot < 0) return;
+          if (rst.isSelectPass()) {
+            uint32_t* sBuf = rst.slotPtr(slot);
+            if (!sBuf) { rst.pendingError = "seer reuse: null D64_8 slot buffer"; return; }
+            bool ran = false;
+            {
+              SpBufSwapGuard swapGuard(seer::metaDevD64().spBuf64, sBuf);
+              ran = seer::launchD64Pack8JointSelector(reinterpret_cast<const uint8_t*>(qkvg), GATE_OUT.kvPack,
+                                                      bias, n, stride, heads, seer::QK_LOGIT_CORR, STREAM);
+            }
+            rst.recordSelect(slot, seer_reuse::SlotKind::D64_8, heads, n, false, ran);
+            if (ran) {
+              p.spBuf = sBuf;
+              p.spPrebuilt = true;
+            }
+          } else {
+            uint32_t* sBuf = nullptr;
+            bool spJ = false;
+            const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::D64_8, heads, n, sBuf, spJ);
+            if (rc < 0) return;
+            if (rc > 0) {
+              p.spBuf = sBuf;
+              p.spPrebuilt = true;
+            }
+          }
+        } else
+#endif
         if (p.approx && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
 #if LF_BILINEAR_QK_D32_8 != 0
             !qk32Attn &&
@@ -3627,6 +4012,40 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         if (pvOvf2x2) PV_HACC_USED = true;
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+        if (seer_reuse::active() && r == (size_t)n && GATE_OUT.row0 == 0 && at == 0 &&
+            canHaccq2x2 && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+            !LF_FL64_SEER_AUTO && qkvg && bias && n >= LF_FL64_SEER_MIN_N && n <= seer::MAX_N16 &&
+            stride >= n && (n + 63) / 64 >= 4 && seer::metaDevD64().bMax) {
+          auto& rst = seer_reuse::state();
+          const int slot = rst.acquireSlot();
+          if (slot < 0) return;
+          if (rst.isSelectPass()) {
+            uint32_t* sBuf = rst.slotPtr(slot);
+            if (!sBuf) { rst.pendingError = "seer reuse: null D64_2x2 slot buffer"; return; }
+            bool ran = false;
+            {
+              SpBufSwapGuard swapGuard(seer::metaDevD64().spBuf64, sBuf);
+              ran = seer::launchD64MeanSelector(qkvg, bias, n, (int)r, 0,
+                                                stride, heads, true, seer::QK_LOGIT_CORR, STREAM);
+            }
+            rst.recordSelect(slot, seer_reuse::SlotKind::D64_2x2, heads, n, false, ran);
+            if (ran) {
+              q.spBuf = sBuf;
+              q.spPrebuilt = true;
+            }
+          } else {
+            uint32_t* sBuf = nullptr;
+            bool spJ = false;
+            const int rc = rst.lookupReuse(slot, seer_reuse::SlotKind::D64_2x2, heads, n, sBuf, spJ);
+            if (rc < 0) return;
+            if (rc > 0) {
+              q.spBuf = sBuf;
+              q.spPrebuilt = true;
+            }
+          }
+        } else
+#endif
         if (canHaccq2x2 && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
             seer::launchD64MeanSelector(qkvg + at * n * 4 * W, bias, n, (int)r, GATE_OUT.row0 + (int)at,
                                         stride, heads, true, seer::QK_LOGIT_CORR, STREAM)) {
@@ -3704,16 +4123,25 @@ template <class OT, int D = 32>
 inline void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
          size_t ors, size_t ops) {
   runImpl<OT, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+  checkSeerReuseError();
+#endif
 }
 template <class OT>
 inline void runStrided(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops,
                        size_t irs, size_t ips) {
   runR<4, 3, OT, 1, 32>(qkvg, bias, stride, out, n, heads, rows, scale, nullptr, ors, ops, irs, ips);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+  checkSeerReuseError();
+#endif
 }
 template <int D>
 inline void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                size_t ors, size_t ops, float outSc) {
   runGated8Impl<D>(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+  checkSeerReuseError();
+#endif
 }
 #endif
 #else
@@ -3743,6 +4171,9 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf && ((LF_FLASH90_NOGATE_SHORT && n >= 129 && n <= 192) || (n >= 193 && n <= 256) || (LF_FLASH90_NOGATE_MED && n >= 257 && n <= 320) || (LF_FLASH90_GATED_HACC && lfmath::allowApprox() && n >= 129 && n <= 512))) PV_HACC_USED = true;
     tu_run32(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, 0, 0, ovf);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+    checkSeerReuseError();
+#endif
   }
   else if constexpr (D == 16) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
@@ -3752,6 +4183,9 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
     tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, ovf);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+    checkSeerReuseError();
+#endif
   }
 }
 
@@ -3767,6 +4201,9 @@ void runStrided(const half* qkvg, const half* bias, int stride, OT* out, int n, 
 #endif
   tu_run32(std::is_same_v<OT, __nv_bfloat16>, qkvg, bias, stride, out, n, heads, rows, scale, nullptr, ors, ops, STREAM,
            ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse(), ap, irs, ips);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+  checkSeerReuseError();
+#endif
 }
 template <int D>
 void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
@@ -3782,11 +4219,17 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
     unsigned* ovf = (LF_FLASH90_GATED_HACC && ap && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD && n >= 129 && n <= 512) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
     tu_runGated8_32(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap, ovf);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+    checkSeerReuseError();
+#endif
   }
   else {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
     tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap, ovf);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+    checkSeerReuseError();
+#endif
   }
 }
 #endif

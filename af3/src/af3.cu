@@ -738,6 +738,9 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_USED = false;
     fl90::PV_HACC_HOLD = false;
     fl90::SPARSE_PASS = false;
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+    fl90::releaseSeerReuse();
+#endif
 #if LF_FL16_SEER_ADAPT != 0
     fl90::SP_PASS = 0;
     fl90::SP_NBLKS = 48;
@@ -1763,6 +1766,10 @@ static int foldMain(int argc, char** argv) {
         if (g) { cudaGraphExecDestroy(g); g = nullptr; }
       }
     } trunkGraphGuard{trunkGraph};
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+    cudaGraphExec_t trunkGraphSpReuse = nullptr;
+    GraphExecGuard trunkGraphSpReuseGuard{trunkGraphSpReuse};
+#endif
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
@@ -2096,6 +2103,86 @@ static int foldMain(int argc, char** argv) {
       }
 #endif
     }
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+    const uint32_t seerReuseMask = seer_reuse::passMask();
+    bool seerReuseJob = false;
+    struct SeerReuseGuard {
+      bool active = false;
+      cudaGraphExec_t& selGraph;
+      cudaGraphExec_t& reuseGraph;
+      ~SeerReuseGuard() noexcept {
+        if (!active) return;
+        if (selGraph) { (void)cudaGraphExecDestroy(selGraph); selGraph = nullptr; }
+        if (reuseGraph) { (void)cudaGraphExecDestroy(reuseGraph); reuseGraph = nullptr; }
+        (void)cudaDeviceSynchronize();
+        fl90::releaseSeerReuse();
+      }
+    } seerReuseGuard{false, trunkGraph, trunkGraphSpReuse};
+    if (seerMeanJob && !seerBwJob && hopperKernels() && !shortPair((size_t)t.n * t.n, t.C) &&
+        seer_reuse::hasAnyReusePass(flSpLimit, seerReuseMask)) {
+      int nPbReuse = 0;
+      while (M.has("trunk.pairformerBlocks." + std::to_string(nPbReuse) + ".singleChannels")) ++nPbReuse;
+      int nMsaReuse = 0;
+      if (!M.flag("trunk.dialect.msaFree"))
+        while (M.has("trunk.msaBlocks." + std::to_string(nMsaReuse) + ".pairChannels")) ++nMsaReuse;
+      int nTmplReuse = 0;
+      while (M.has("trunk.template.blocks." + std::to_string(nTmplReuse) + ".pairAttention1.heads")) ++nTmplReuse;
+      int nTemplatesReuse = 0;
+      if (M.has("template.passes"))
+        for (int tp = 0; tp < (int)M.meta("template.passes"); ++tp)
+          nTemplatesReuse += M.meta("template." + std::to_string(tp) + ".repeat") != 0.;
+      seer_reuse::SlotCountSpec spec{};
+      spec.nPairformerBlocks = nPbReuse;
+      spec.nMsaBlocks = nMsaReuse;
+      spec.nTemplateBlocks = nTmplReuse;
+      spec.numTemplates = nTemplatesReuse;
+      spec.skipB = LF_FL_SP_SKIP_B;
+      spec.msaSkipB = LF_FL_SP_MSA_SKIP_B;
+      spec.whereMask = LF_FL_SP_WHERE;
+      int reuseHeads = 0;
+      if (seer8MeanJob || seer16Job) {
+        spec.isC128 = true;
+        reuseHeads = seer::SELECTOR_HEADS;
+      }
+#if LF_FL8_SEER_WIDE
+      else if (seer8WideJob) {
+        spec.widePair = seerWideHeads > 0;
+        spec.wideMsa = seerWideMsaHeads > 0;
+        reuseHeads = std::max(seerWideHeads, seerWideMsaHeads);
+      }
+#endif
+#if LF_FL16_SEER_WIDE != 0
+      else if (seer16WideJob) {
+        spec.widePair = true;
+        reuseHeads = M.has("trunk.pairformerBlocks.0.pairAttention1.heads")
+            ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads")
+            : (t.C / 32);
+        if (reuseHeads <= 4 || reuseHeads > seer::MAX_H) reuseHeads = 0;
+      }
+#endif
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+      else if (seerD64Job) {
+        spec.widePair = true;
+        reuseHeads = seer::SELECTOR_HEADS;
+      }
+#endif
+      const int maxSlots = seer_reuse::computeMaxSlots(spec);
+      if (maxSlots > 0 && reuseHeads > 0) {
+        seerReuseGuard.active = true;
+#if LF_FL8_SEER_WIDE
+        if (seer8WideJob) fl90::prepareSeerWideDet(t.n, seerWideHeads, seerWideMsaHeads);
+#endif
+#if LF_FL16_SEER_WIDE != 0
+        if (seer16WideJob) fl90::prepareSeer16WideDet(t.n);
+#endif
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+        if (seerD64Job) fl90::prepareSeerD64Det(t.n);
+#endif
+        fl90::prepareSeerReuse(maxSlots, t.n, reuseHeads);
+        seerReuseJob = true;
+      }
+    }
+#endif
 #endif
 #endif
 #endif
@@ -2290,6 +2377,14 @@ static int foldMain(int argc, char** argv) {
         CK(cudaGraphExecDestroy(trunkGraph));
         trunkGraph = nullptr;
       }
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+      if (pass == pair_mla::LATE_PASS_MIN && trunkGraphSpReuse &&
+          pair_mla::lateEligible(fast, t.p16, t.n, t.C, !(MASK_ALL_ONES || !t.pairMask),
+                                 M.flag("trunk.dialect.bf16TriAttBias"), sharded(t))) {
+        CK(cudaGraphExecDestroy(trunkGraphSpReuse));
+        trunkGraphSpReuse = nullptr;
+      }
+#endif
 #endif
 #if LF_FL_SP_PASSES != 0
 #if LF_FL_SP_SEER != 0
@@ -2308,6 +2403,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
       if (seerBwJob && (pass == 0 || BW_SELECTOR.used)) seerJob = true;
+#endif
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SEER_MEAN64 && LF_FL8_SEER_WIDE
+      if (seerReuseJob && seer8WideJob && pass > 0 && seer_reuse::state().expectedSlots == 0) seerJob = false;
 #endif
       const bool wantFlSp = seerJob && pass < flSpLimit;
 #elif LF_FL_SP_QK
@@ -2328,6 +2426,9 @@ static int foldMain(int argc, char** argv) {
         fl90::SPARSE_PASS = wantFlSp;
       } else if (wantFlSp != fl90::SPARSE_PASS) {
         if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        if (trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
+#endif
         fl90::SPARSE_PASS = wantFlSp;
       }
 #if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
@@ -2337,7 +2438,33 @@ static int foldMain(int argc, char** argv) {
         CK(cudaGraphExecDestroy(trunkGraph));
         trunkGraph = nullptr;
       }
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SEER_MEAN64
+      if (seer16Job && pass == LF_FL16_SEER_ADAPT_R_LATE) {
+        if (trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
+        if (seerReuseJob) seer_reuse::state().invalidate();
+      }
 #endif
+#endif
+#endif
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+      const bool reuseJobActive = seerReuseJob && (pass == 0 || seer_reuse::state().expectedSlots != 0);
+      const seer_reuse::PassRole seerReuseRole = wantFlSp
+          ? (reuseJobActive
+                 ? seer_reuse::passRoleFor(pass, flSpLimit, seerReuseMask, seer_reuse::state().hasValidSelection)
+                 : seer_reuse::PassRole::Select)
+          : seer_reuse::PassRole::Dense;
+      const bool useReuseGraph = reuseJobActive && (seerReuseRole == seer_reuse::PassRole::Reuse);
+      const int remRolePasses = reuseJobActive
+          ? seer_reuse::remainingRolePasses(pass, flSpLimit, seerReuseMask, seerReuseRole, seer_reuse::state().hasValidSelection)
+          : 0;
+      auto seerReuseFinishPass = [&]() {
+        if (!seerReuseJob) return;
+        if (!seer_reuse::state().endPass()) {
+          std::string err = std::move(seer_reuse::state().pendingError);
+          seer_reuse::state().pendingError.clear();
+          lfFailJob(err);
+        }
+      };
 #endif
 #endif
 #if LF_SEER_SM89
@@ -2355,6 +2482,9 @@ static int foldMain(int argc, char** argv) {
       if (triquad::ST.foldOn) {
         // Keep lastPass 100% dense: split graph before lastPass.
         if (pass == lastPass && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        if (pass == lastPass && trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
+#endif
         triquad::beginPass(pass, lastPass);
       }
 #endif
@@ -2365,11 +2495,17 @@ static int foldMain(int argc, char** argv) {
         // AF3-family model byte-identical, gate 49 ok; worth <1% of a fold on an A100)
         SCRATCH_ASKED.clear();
         TRI_PROD8.beginPass(0, fast && t.C == 128 && (prod8Tokens(t.n) || (t.n > 384 && t.n <= 400)) && lastPass > 0);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        if (seerReuseJob) seer_reuse::state().beginPass(seerReuseRole);
+#endif
 #if LF_MOL1_NARROW_GRAPH
         if (narrowGraph) runTrunk<half>(t, none, narrowGraph);
         else
 #endif
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        seerReuseFinishPass();
+#endif
         recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
@@ -2382,6 +2518,58 @@ static int foldMain(int argc, char** argv) {
       // (several GPUs on a sharded pair: the pass captured too - its fences count their generations on the device - where
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+      cudaGraphExec_t& activeGraph = useReuseGraph ? trunkGraphSpReuse : trunkGraph;
+      const bool skipSingleRoleCap = !activeGraph && reuseJobActive && wantFlSp && remRolePasses <= 1;
+      if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+          skipSingleRoleCap ||
+#if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
+          (qkJob && !activeGraph && pass == lastPass) ||
+#endif
+#if LF_SEER_SM89
+          (seerSm89Job && !activeGraph && pass == lastPass) ||
+#endif
+#if LF_TRI_QUAD
+          (triquad::ST.foldOn && !activeGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
+#endif
+          (seerJob && !activeGraph && pass == lastPass) ||
+          (!activeGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
+          (!activeGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
+        SCRATCH_ASKED.clear();
+        if (seerReuseJob) seer_reuse::state().beginPass(reuseJobActive ? seerReuseRole : seer_reuse::PassRole::Dense);
+        recyclePass();
+        seerReuseFinishPass();
+        recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
+      }
+      if (!activeGraph) {
+#if LF_GLU256_80
+        if (fast && t.C == 256) glu256_80::prepare();
+#endif
+        pdlClearPack();
+        if (seerReuseJob) seer_reuse::state().beginPass(reuseJobActive ? seerReuseRole : seer_reuse::PassRole::Dense);
+        cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
+        if (seerReuseJob && !seer_reuse::state().endPass()) {
+          (void)cudaGraphDestroy(g);
+          std::string err = std::move(seer_reuse::state().pendingError);
+          seer_reuse::state().pendingError.clear();
+          lfFailJob(err);
+        }
+        const cudaError_t made = cudaGraphInstantiate(&activeGraph, g, 0);
+        CK(cudaGraphDestroy(g));
+        if (made == cudaErrorMemoryAllocation && !shardGraph) {
+          cudaGetLastError(); activeGraph = nullptr; graphRefused = true;
+          t.pass = pass;
+          if (seerReuseJob) seer_reuse::state().beginPass(reuseJobActive ? seerReuseRole : seer_reuse::PassRole::Dense);
+          recyclePass();
+          seerReuseFinishPass();
+          afterPass(pass); if (converged(pass)) break; continue;
+        }
+        CK(made);
+      }
+      CK(cudaGraphLaunch(activeGraph, STREAM));
+      afterPass(pass); if (converged(pass)) break;
+      continue;
+#endif
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
@@ -2443,8 +2631,14 @@ static int foldMain(int argc, char** argv) {
     molGraph.drop();
 #endif
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+    if (trunkGraphSpReuse) { CK(cudaGraphExecDestroy(trunkGraphSpReuse)); trunkGraphSpReuse = nullptr; }
+#endif
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE
+    if (seerReuseGuard.active) { fl90::releaseSeerReuse(); seerReuseGuard.active = false; }
+#endif
     if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
 #endif
 #if LF_SEER_SM89
@@ -3917,6 +4111,9 @@ static int foldMain(int argc, char** argv) {
         tout90::FUSE_TIN8 = {};
         tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
+#if defined(LF_FL_SEER_REUSE) && LF_FL_SEER_REUSE && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        fl90::releaseSeerReuse();
+#endif
 #if LF_TOUTW90_TIN8
         toutw90::FUSE_TIN8 = {};
 #endif
