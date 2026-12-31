@@ -71,6 +71,12 @@
 //                                     in standalone TU sparsegrid80_long_tu.cu (default 0: empty TU, 0-byte diff)
 //   LF_SPARSE_GRID80_LONG_ENV       : 1 allows runtime LF_SPARSE_GRID80_LONG env toggle (default 0: 0 std::getenv calls)
 //   LF_SPARSE_GRID80_LONG_K         : kept keys for N=4097..8192 BK=16 fixed path, multiple of 64 in [64, 512] (default 256)
+//   LF_SPARSE_GRID80_REUSE          : 1 enables multi-pass WIDE mask reuse & selector skip across recycles (default 0: compiled out)
+//   LF_SPARSE_GRID80_REUSE_ENV      : 1 allows AF3_SG80_REUSE_SEL / AF3_SG80_REUSE_MAX_MB / AF3_SG80_TRACE / AF3_FL_SP_TRACE env overrides (default 0)
+//   LF_SPARSE_GRID80_REUSE_SEL      : select-pass bitmask over sparse passes (default 0x0B -> passes {0, 1, 3}; bit 0 always forced on when nonzero)
+//   LF_SPARSE_GRID80_REUSE_MAX_MB   : persistent slot-pool VRAM budget cap in MiB (default 384)
+//   LF_SPARSE_GRID80_REUSE_LAST_DENSE : 1 keeps final trunk pass dense/fresh when reuse is enabled (default 0)
+//   LF_SPARSE_GRID80_REUSE_TRACE    : 1 prints SG80_REUSE_* trace counters per fold even when LF_SPARSE_GRID80_REUSE_ENV=0 (default 0)
 #pragma once
 #ifndef LF_SPARSE_GRID80
 #define LF_SPARSE_GRID80 1
@@ -200,6 +206,626 @@
 #ifndef LF_SPARSE_GRID80_LONG_K
 #define LF_SPARSE_GRID80_LONG_K 256
 #endif
+#ifndef LF_SPARSE_GRID80_REUSE
+#define LF_SPARSE_GRID80_REUSE 0
+#endif
+#ifndef LF_SPARSE_GRID80_REUSE_ENV
+#define LF_SPARSE_GRID80_REUSE_ENV 0
+#endif
+#ifndef LF_SPARSE_GRID80_REUSE_SEL
+#define LF_SPARSE_GRID80_REUSE_SEL 0x0Bu
+#endif
+#ifndef LF_SPARSE_GRID80_REUSE_MAX_MB
+#define LF_SPARSE_GRID80_REUSE_MAX_MB 384u
+#endif
+#ifndef LF_SPARSE_GRID80_REUSE_LAST_DENSE
+#define LF_SPARSE_GRID80_REUSE_LAST_DENSE 0
+#endif
+#ifndef LF_SPARSE_GRID80_REUSE_TRACE
+#define LF_SPARSE_GRID80_REUSE_TRACE 0
+#endif
+
+#if LF_SPARSE_GRID80_REUSE
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#ifndef LF_TLS
+#define LF_TLS
+#endif
+
+namespace sparsegrid80 {
+
+// Lightweight per-fold trace counters (updated on both eager passes and CUDA graph launches).
+inline LF_TLS uint64_t SG80_REUSE_SELECT_CALLS = 0;
+inline LF_TLS uint64_t SG80_REUSE_HIT_CALLS = 0;
+inline LF_TLS uint64_t SG80_REUSE_FALLBACK_CALLS = 0;
+
+namespace reuse {
+
+static constexpr int MAX_SLOTS = 128;          // up to 64..66 pairformer blocks x 2 directions
+static constexpr int REUSE_RB = 8;             // WIDE_RB
+static constexpr int REUSE_QB = 32;            // WIDE_QB
+static constexpr int REUSE_BK = 8;             // BK
+static constexpr int REUSE_MAX_N = 4096;       // MAX_NK_BLK * BK
+static constexpr int REUSE_ADAPT_MAX_NK = 32;  // WIDE_ADAPT_MAX_NK
+static constexpr size_t SLOT_ALIGN = 256u;     // L2/CUDA-friendly 256B alignment (always >= 16B)
+static constexpr size_t DEFAULT_FREE_MARGIN_BYTES = static_cast<size_t>(512u) << 20;  // 512 MiB floor
+static constexpr uint32_t MAX_CONFIG_BUDGET_MB = 1u << 20;
+
+enum class PassRole : uint8_t {
+  Dense = 0,
+  Select = 1,
+  Reuse = 2,
+};
+
+inline constexpr size_t alignUp(size_t bytes, size_t align) noexcept {
+  if (align <= 1u) return bytes;
+  const size_t rem = align - 1u;
+  if (bytes > (~static_cast<size_t>(0)) - rem) return 0u;
+  return (bytes + rem) & ~rem;
+}
+
+// Nonzero masks ALWAYS force bit 0 on (pass 0 must select before any pass can reuse).
+// Mask == 0 cleanly disables reuse (every sparse pass selects).
+inline constexpr uint32_t normalizePassMask(uint32_t mask) noexcept {
+  return mask == 0u ? 0u : (mask | 1u);
+}
+
+inline uint32_t parsePassMaskStr(const char* s, uint32_t fallback) noexcept {
+  const uint32_t defNorm = normalizePassMask(fallback);
+  if (!s || !*s) return defNorm;
+  while (*s == ' ' || *s == '\t') ++s;
+  if (!*s || *s == '-' || *s == '+') return defNorm;
+  char* end = nullptr;
+  const unsigned long long v = std::strtoull(s, &end, 0);
+  if (end == s) return defNorm;
+  while (*end == ' ' || *end == '\t') ++end;
+  if (*end != '\0') return defNorm;
+  return normalizePassMask(static_cast<uint32_t>(v & 0xffffffffull));
+}
+
+inline uint32_t passMask() noexcept {
+  constexpr uint32_t defMask = normalizePassMask(static_cast<uint32_t>(LF_SPARSE_GRID80_REUSE_SEL));
+#if LF_SPARSE_GRID80_REUSE_ENV
+  return parsePassMaskStr(std::getenv("AF3_SG80_REUSE_SEL"), defMask);
+#else
+  return defMask;
+#endif
+}
+
+inline uint32_t parseBudgetMbStr(const char* s, uint32_t fallback) noexcept {
+  if (!s || !*s) return fallback;
+  while (*s == ' ' || *s == '\t') ++s;
+  if (!*s || *s == '-' || *s == '+') return fallback;
+  char* end = nullptr;
+  const unsigned long long v = std::strtoull(s, &end, 0);
+  if (end == s) return fallback;
+  while (*end == ' ' || *end == '\t') ++end;
+  if (*end != '\0') return fallback;
+  if (v > static_cast<unsigned long long>(MAX_CONFIG_BUDGET_MB)) return MAX_CONFIG_BUDGET_MB;
+  return static_cast<uint32_t>(v);
+}
+
+inline uint32_t maxBudgetMb() noexcept {
+  constexpr uint32_t defMb = static_cast<uint32_t>(LF_SPARSE_GRID80_REUSE_MAX_MB);
+#if LF_SPARSE_GRID80_REUSE_ENV
+  return parseBudgetMbStr(std::getenv("AF3_SG80_REUSE_MAX_MB"), defMb);
+#else
+  return defMb;
+#endif
+}
+
+inline bool traceEnabled() noexcept {
+#if LF_SPARSE_GRID80_REUSE_TRACE
+  return true;
+#elif LF_SPARSE_GRID80_REUSE_ENV
+  const char* t1 = std::getenv("AF3_SG80_TRACE");
+  if (t1 && t1[0] != '\0' && std::strcmp(t1, "0") != 0) return true;
+  const char* t2 = std::getenv("AF3_FL_SP_TRACE");
+  if (t2 && t2[0] != '\0' && std::strcmp(t2, "0") != 0) return true;
+  return false;
+#else
+  return false;
+#endif
+}
+
+// Sparse passes are [0, spLimit). Pass 0 and any pass without a valid prior selection
+// always run Select; passes >= spLimit run Dense (untouched by reuse pool).
+inline constexpr PassRole passRoleFor(int pass, int spLimit, uint32_t rawMask, bool hasValidSelection) noexcept {
+  if (pass < 0 || pass >= spLimit) return PassRole::Dense;
+  const uint32_t mask = normalizePassMask(rawMask);
+  if (mask == 0u || !hasValidSelection || pass == 0) return PassRole::Select;
+  const int bit = pass < 31 ? pass : 31;
+  return ((mask >> bit) & 1u) ? PassRole::Select : PassRole::Reuse;
+}
+
+inline constexpr bool hasAnyReusePass(int spLimit, uint32_t rawMask) noexcept {
+  const uint32_t mask = normalizePassMask(rawMask);
+  if (spLimit <= 1 || mask == 0u) return false;
+  for (int p = 1; p < spLimit; ++p) {
+    if (passRoleFor(p, spLimit, mask, true) == PassRole::Reuse) return true;
+  }
+  return false;
+}
+
+inline constexpr int remainingRolePasses(int fromPass, int spLimit, uint32_t rawMask,
+                                         PassRole role, bool hasValidSelectionAtFrom) noexcept {
+  if (fromPass < 0) fromPass = 0;
+  int cnt = 0;
+  bool valid = hasValidSelectionAtFrom;
+  for (int p = fromPass; p < spLimit; ++p) {
+    const PassRole r = passRoleFor(p, spLimit, rawMask, valid);
+    if (r == PassRole::Select) valid = true;
+    if (r == role) ++cnt;
+  }
+  return cnt;
+}
+
+// Parse exact slot index for "trunk.pairformerBlocks.<k>.pairAttention{1,2}" with k >= skipBlocks.
+// Confidence blocks, MSA blocks, template blocks, early blocks (k < skipBlocks), and malformed
+// prefixes strictly return -1 so they never touch or corrupt the reuse slot pool.
+inline int parsePairformerSlot(const char* pre,
+                               int skipBlocks = LF_SPARSE_GRID80_SKIP_BLOCKS,
+                               int maxSlots = MAX_SLOTS) noexcept {
+  if (!pre || maxSlots <= 0) return -1;
+  static constexpr const char kPrefix[] = "trunk.pairformerBlocks.";
+  static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
+  if (std::strncmp(pre, kPrefix, kPrefixLen) != 0) return -1;
+  const char* p = pre + kPrefixLen;
+  if (*p < '0' || *p > '9') return -1;
+  if (*p == '0' && p[1] >= '0' && p[1] <= '9') return -1;
+  int blockIdx = 0;
+  while (*p >= '0' && *p <= '9') {
+    if (blockIdx > 100000) return -1;
+    blockIdx = blockIdx * 10 + (*p - '0');
+    ++p;
+  }
+  if (*p != '.') return -1;
+  ++p;
+  int dir = -1;
+  if (std::strcmp(p, "pairAttention1") == 0) dir = 0;
+  else if (std::strcmp(p, "pairAttention2") == 0) dir = 1;
+  else return -1;
+
+  const int effSkip = skipBlocks > 0 ? skipBlocks : 0;
+  if (blockIdx < effSkip) return -1;
+  const int rel = blockIdx - effSkip;
+  if (rel > (maxSlots - 1) / 2) return -1;
+  const int slot = rel * 2 + dir;
+  return (slot >= 0 && slot < maxSlots) ? slot : -1;
+}
+
+inline constexpr int requestedSlotsForBlocks(int nPairformerBlocks,
+                                             int skipBlocks = LF_SPARSE_GRID80_SKIP_BLOCKS) noexcept {
+  const int effSkip = skipBlocks > 0 ? skipBlocks : 0;
+  const int eligible = nPairformerBlocks > effSkip ? (nPairformerBlocks - effSkip) : 0;
+  const int need = eligible * 2;
+  return need > MAX_SLOTS ? MAX_SLOTS : need;
+}
+
+struct SlotShape {
+  int n = 0;
+  int heads = 0;
+  int kKeep = 0;       // fixed-K: wideKKeep(n); adaptive: WIDE_ADAPT_K_MAX (256)
+  int nkBlk = 0;
+  int nqBlk = 0;
+  int G = 0;
+  size_t chunkRows = 0;
+  bool adaptive = false;
+
+  bool operator==(const SlotShape& o) const noexcept {
+    return n == o.n && heads == o.heads && kKeep == o.kKeep &&
+           nkBlk == o.nkBlk && nqBlk == o.nqBlk && G == o.G &&
+           chunkRows == o.chunkRows && adaptive == o.adaptive;
+  }
+  bool operator!=(const SlotShape& o) const noexcept { return !(*this == o); }
+};
+
+inline SlotShape makeShape(int n, int heads, int kKeep, size_t rows, bool adaptive) noexcept {
+  SlotShape s{};
+  s.n = n;
+  s.heads = heads;
+  s.kKeep = kKeep;
+  s.nkBlk = (n > 0) ? ((n + REUSE_BK - 1) / REUSE_BK) : 0;
+  s.nqBlk = (n > 0) ? ((n + REUSE_QB - 1) / REUSE_QB) : 0;
+  s.G = (rows > 0) ? static_cast<int>((rows + REUSE_RB - 1u) / REUSE_RB) : 0;
+  s.chunkRows = rows;
+  s.adaptive = adaptive;
+  return s;
+}
+
+struct SlotGeometry {
+  size_t blkIdxBytes = 0;
+  size_t blkCntOffset = 0;
+  size_t blkCntBytes = 0;
+  size_t slotBytes = 0;
+};
+
+inline SlotGeometry computeSlotGeometry(const SlotShape& s) noexcept {
+  SlotGeometry g{};
+  if (s.n <= 0 || s.n > REUSE_MAX_N || s.heads < 4 || s.heads > 16) return g;
+  if (s.chunkRows != static_cast<size_t>(s.n)) return g;
+  const int expectedNkBlk = (s.n + REUSE_BK - 1) / REUSE_BK;
+  const int expectedNqBlk = (s.n + REUSE_QB - 1) / REUSE_QB;
+  const int expectedG = (s.n + REUSE_RB - 1) / REUSE_RB;
+  if (s.nkBlk != expectedNkBlk || s.nqBlk != expectedNqBlk || s.G != expectedG) return g;
+
+  int nkKeep = 0;
+  if (s.adaptive) {
+    if (s.kKeep != REUSE_ADAPT_MAX_NK * REUSE_BK) return g;
+    nkKeep = REUSE_ADAPT_MAX_NK;
+  } else {
+    if (s.kKeep < 64 || s.kKeep > 256 || (s.kKeep % REUSE_BK) != 0) return g;
+    nkKeep = s.kKeep / REUSE_BK;
+    if (nkKeep >= s.nkBlk) return g;
+  }
+
+  const size_t tiles = static_cast<size_t>(s.G) * static_cast<size_t>(s.heads) * static_cast<size_t>(s.nqBlk);
+  const size_t idxElems = tiles * static_cast<size_t>(nkKeep);
+  if (idxElems > (~static_cast<size_t>(0)) / sizeof(int32_t)) return g;
+  g.blkIdxBytes = idxElems * sizeof(int32_t);
+  g.blkCntOffset = alignUp(g.blkIdxBytes, SLOT_ALIGN);
+  if (g.blkCntOffset == 0u) return SlotGeometry{};
+  if (s.adaptive) {
+    g.blkCntBytes = tiles * sizeof(uint8_t);
+    if (g.blkCntOffset > (~static_cast<size_t>(0)) - g.blkCntBytes) return SlotGeometry{};
+    g.slotBytes = alignUp(g.blkCntOffset + g.blkCntBytes, SLOT_ALIGN);
+    if (g.slotBytes == 0u) return SlotGeometry{};
+  } else {
+    g.blkCntBytes = 0u;
+    g.slotBytes = g.blkCntOffset;
+  }
+  return g;
+}
+
+// Compute how many slots fit under both the configured VRAM cap and the free-VRAM safety margin.
+// Returns 0 when free VRAM is below margin or not even a single slot fits.
+inline int computeAffordableSlots(int requestedSlots, size_t slotBytes, size_t capBytes,
+                                  size_t freeBytes, size_t totalBytes) noexcept {
+  if (requestedSlots <= 0 || slotBytes == 0u || capBytes == 0u) return 0;
+  const int req = requestedSlots > MAX_SLOTS ? MAX_SLOTS : requestedSlots;
+  const size_t margin = std::max<size_t>(DEFAULT_FREE_MARGIN_BYTES, totalBytes / 10u);
+  if (freeBytes <= margin) return 0;
+  const size_t avail = (freeBytes - margin) / 2u;
+  const size_t budget = std::min(capBytes, avail);
+  const size_t fit = budget / slotBytes;
+  return static_cast<int>(std::min<size_t>(static_cast<size_t>(req), fit));
+}
+
+inline uint64_t computeModelKey(const char* family, int nBlocks, int heads, int cc, bool adaptive) noexcept {
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  if (family) {
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(family); *p; ++p) mix(*p);
+  }
+  mix(0xffu);
+  mix(static_cast<uint64_t>(static_cast<uint32_t>(nBlocks)));
+  mix(static_cast<uint64_t>(static_cast<uint32_t>(heads)));
+  mix(static_cast<uint64_t>(static_cast<uint32_t>(cc)));
+  mix(adaptive ? 1ull : 0ull);
+  return h;
+}
+
+struct PassStats {
+  uint64_t selectCalls = 0;
+  uint64_t hitCalls = 0;
+  uint64_t fallbackCalls = 0;
+};
+
+struct SlotEntry {
+  uint64_t generation = 0;
+  SlotShape shape{};
+};
+
+struct DeviceOps {
+  void* userCtx = nullptr;
+  bool (*isCapturing)(void* ctx, void* stream) noexcept = nullptr;
+  int (*getDevice)(void* ctx) noexcept = nullptr;
+  bool (*setDevice)(void* ctx, int dev) noexcept = nullptr;
+  bool (*memGetInfo)(void* ctx, size_t* freeBytes, size_t* totalBytes) noexcept = nullptr;
+  void* (*allocBytes)(void* ctx, size_t bytes) noexcept = nullptr;
+  void (*freeBytes)(void* ctx, void* ptr) noexcept = nullptr;
+};
+
+struct State {
+  uint8_t* buf = nullptr;
+  size_t allocBytes = 0;
+  int allocDevice = -1;
+  int numSlots = 0;
+  int requestedSlots = 0;
+  SlotShape poolShape{};
+  SlotGeometry geom{};
+  uint64_t modelKey = 0;
+
+  uint64_t generation = 1;
+  bool enabled = false;
+  bool inPass = false;
+  bool isSelectPass = true;
+  bool hasValidSelectPass = false;
+  bool forceDensePass = false;
+
+  PassStats passStats{};
+  PassStats foldStats{};
+  std::array<SlotEntry, MAX_SLOTS> slots{};
+
+  void syncGlobalCounters() const noexcept {
+    SG80_REUSE_SELECT_CALLS = foldStats.selectCalls;
+    SG80_REUSE_HIT_CALLS = foldStats.hitCalls;
+    SG80_REUSE_FALLBACK_CALLS = foldStats.fallbackCalls;
+  }
+
+  void bumpGeneration() noexcept {
+    ++generation;
+    if (generation == 0u) {
+      generation = 1u;
+      for (auto& e : slots) e.generation = 0u;
+    }
+  }
+
+  void invalidateAll() noexcept {
+    bumpGeneration();
+    hasValidSelectPass = false;
+  }
+
+  void invalidateSlot(int slot) noexcept {
+    if (slot >= 0 && slot < MAX_SLOTS) slots[static_cast<size_t>(slot)].generation = 0u;
+  }
+
+  void foldReset() noexcept {
+    bumpGeneration();
+    inPass = false;
+    isSelectPass = true;
+    hasValidSelectPass = false;
+    forceDensePass = false;
+    passStats = {};
+    foldStats = {};
+    syncGlobalCounters();
+  }
+
+  void freeBufferOnly(const DeviceOps& ops) noexcept {
+    if (!buf) return;
+    const int curDev = ops.getDevice ? ops.getDevice(ops.userCtx) : -1;
+    bool switched = false;
+    if (allocDevice >= 0 && curDev >= 0 && curDev != allocDevice && ops.setDevice) {
+      switched = ops.setDevice(ops.userCtx, allocDevice);
+    }
+    if (ops.freeBytes) ops.freeBytes(ops.userCtx, buf);
+    if (switched) (void)ops.setDevice(ops.userCtx, curDev);
+    buf = nullptr;
+    allocBytes = 0;
+    allocDevice = -1;
+  }
+
+  void release(const DeviceOps& ops) noexcept {
+    freeBufferOnly(ops);
+    numSlots = 0;
+    requestedSlots = 0;
+    poolShape = {};
+    geom = {};
+    modelKey = 0;
+    enabled = false;
+    inPass = false;
+    isSelectPass = true;
+    hasValidSelectPass = false;
+    forceDensePass = false;
+    passStats = {};
+    for (auto& e : slots) e = SlotEntry{};
+    bumpGeneration();
+  }
+
+  // Pre-allocate the persistent slot buffer outside CUDA graph capture.
+  // Refuses cleanly (returns false without allocating or modifying live state) if capture is active.
+  bool prepare(const SlotShape& shape, int reqSlots, uint64_t mKey,
+               size_t capBytes, void* stream, const DeviceOps& ops) noexcept {
+    if (!ops.isCapturing || ops.isCapturing(ops.userCtx, stream)) return false;
+    if (!ops.getDevice || !ops.memGetInfo || !ops.allocBytes || !ops.freeBytes) return false;
+
+    const SlotGeometry nextGeom = computeSlotGeometry(shape);
+    if (nextGeom.slotBytes == 0u || reqSlots <= 0 || capBytes == 0u) {
+      release(ops);
+      foldReset();
+      return false;
+    }
+
+    const int curDev = ops.getDevice(ops.userCtx);
+    if (curDev < 0) {
+      release(ops);
+      foldReset();
+      return false;
+    }
+
+    if (buf && allocDevice != curDev) {
+      freeBufferOnly(ops);
+    }
+
+    size_t freeMem = 0, totalMem = 0;
+    if (!ops.memGetInfo(ops.userCtx, &freeMem, &totalMem)) {
+      release(ops);
+      foldReset();
+      return false;
+    }
+
+    // Account for any existing allocation we already own on curDev.
+    const size_t ownBytes = (buf && allocDevice == curDev) ? allocBytes : 0u;
+    const size_t effectiveFree = (freeMem > (~static_cast<size_t>(0)) - ownBytes)
+        ? (~static_cast<size_t>(0))
+        : (freeMem + ownBytes);
+    const int clampedReq = reqSlots > MAX_SLOTS ? MAX_SLOTS : reqSlots;
+    const int affordable = computeAffordableSlots(clampedReq, nextGeom.slotBytes, capBytes, effectiveFree, totalMem);
+    if (affordable <= 0) {
+      release(ops);
+      foldReset();
+      return false;
+    }
+
+    const size_t needBytes = static_cast<size_t>(affordable) * nextGeom.slotBytes;
+    if (!buf || allocBytes < needBytes) {
+      freeBufferOnly(ops);
+      void* p = ops.allocBytes(ops.userCtx, needBytes);
+      if (!p) {
+        release(ops);
+        foldReset();
+        return false;
+      }
+      buf = static_cast<uint8_t*>(p);
+      allocBytes = needBytes;
+      allocDevice = curDev;
+    }
+
+    poolShape = shape;
+    geom = nextGeom;
+    modelKey = mKey;
+    requestedSlots = clampedReq;
+    numSlots = affordable;
+    enabled = true;
+    foldReset();
+    return true;
+  }
+
+  void beginPass(PassRole role) noexcept {
+    passStats = {};
+    forceDensePass = (role == PassRole::Dense);
+    if (!enabled || !buf || role == PassRole::Dense) {
+      inPass = false;
+      isSelectPass = true;
+      return;
+    }
+    inPass = true;
+    isSelectPass = (role == PassRole::Select) || !hasValidSelectPass;
+  }
+
+  void endPassEager() noexcept {
+    foldStats.selectCalls += passStats.selectCalls;
+    foldStats.hitCalls += passStats.hitCalls;
+    foldStats.fallbackCalls += passStats.fallbackCalls;
+    syncGlobalCounters();
+    if (inPass && isSelectPass && passStats.selectCalls > 0u) {
+      hasValidSelectPass = true;
+    }
+    inPass = false;
+    isSelectPass = true;
+    forceDensePass = false;
+    passStats = {};
+  }
+
+  PassStats endPassCaptured() noexcept {
+    const PassStats captured = passStats;
+    inPass = false;
+    isSelectPass = true;
+    forceDensePass = false;
+    passStats = {};
+    return captured;
+  }
+
+  void recordGraphLaunch(const PassStats& stats, PassRole role) noexcept {
+    foldStats.selectCalls += stats.selectCalls;
+    foldStats.hitCalls += stats.hitCalls;
+    foldStats.fallbackCalls += stats.fallbackCalls;
+    syncGlobalCounters();
+    if (role == PassRole::Select && stats.selectCalls > 0u) {
+      hasValidSelectPass = true;
+    }
+  }
+
+  void slotPtrs(int slot, int32_t*& outBlkIdx, uint8_t*& outBlkCnt) const noexcept {
+    uint8_t* p = buf + static_cast<size_t>(slot) * geom.slotBytes;
+    outBlkIdx = reinterpret_cast<int32_t*>(p);
+    outBlkCnt = geom.blkCntBytes ? (p + geom.blkCntOffset) : nullptr;
+  }
+
+  bool isUnchunked(const SlotShape& shape, size_t rowOffset) const noexcept {
+    return rowOffset == 0u && shape.n > 0 && shape.chunkRows == static_cast<size_t>(shape.n);
+  }
+
+  // Query for a cached slot on a reuse pass. Pure read-only: no side effects on miss.
+  bool lookupReuse(int slot, const SlotShape& shape, size_t rowOffset,
+                   int32_t*& outBlkIdx, uint8_t*& outBlkCnt) const noexcept {
+    outBlkIdx = nullptr;
+    outBlkCnt = nullptr;
+    if (!enabled || !buf || !inPass || isSelectPass || !hasValidSelectPass) return false;
+    if (!isUnchunked(shape, rowOffset)) return false;
+    if (slot < 0 || slot >= numSlots) return false;
+    if (shape != poolShape) return false;
+    const SlotEntry& e = slots[static_cast<size_t>(slot)];
+    if (e.generation != generation || e.shape != shape) return false;
+    slotPtrs(slot, outBlkIdx, outBlkCnt);
+    return outBlkIdx != nullptr;
+  }
+
+  // Acquire persistent slot storage for writing on a select pass.
+  bool acquireSelect(int slot, const SlotShape& shape, size_t rowOffset,
+                     int32_t*& outBlkIdx, uint8_t*& outBlkCnt) const noexcept {
+    outBlkIdx = nullptr;
+    outBlkCnt = nullptr;
+    if (!enabled || !buf || !inPass || !isSelectPass) return false;
+    if (!isUnchunked(shape, rowOffset)) return false;
+    if (slot < 0 || slot >= numSlots) return false;
+    if (shape != poolShape) return false;
+    slotPtrs(slot, outBlkIdx, outBlkCnt);
+    return outBlkIdx != nullptr;
+  }
+
+  void commitSelect(int slot, const SlotShape& shape) noexcept {
+    if (slot >= 0 && slot < numSlots) {
+      slots[static_cast<size_t>(slot)] = SlotEntry{generation, shape};
+    }
+    ++passStats.selectCalls;
+  }
+
+  void recordHit() noexcept { ++passStats.hitCalls; }
+
+  bool shouldCountFallback(int slot) const noexcept {
+    return enabled && inPass && slot >= 0;
+  }
+
+  void recordFallback() noexcept { ++passStats.fallbackCalls; }
+
+  int populatedCount() const noexcept {
+    int c = 0;
+    for (int i = 0; i < numSlots; ++i) {
+      if (slots[static_cast<size_t>(i)].generation == generation) ++c;
+    }
+    return c;
+  }
+
+  void printTrace(uint32_t mask) const noexcept {
+    const uint64_t total = foldStats.selectCalls + foldStats.hitCalls + foldStats.fallbackCalls;
+    const double elimPct = total > 0u ? (100.0 * static_cast<double>(foldStats.hitCalls) / static_cast<double>(total)) : 0.0;
+    std::fprintf(stderr,
+                 "sg80-reuse: n=%d heads=%d slots=%d/%d vram=%.1fMiB mask=0x%x "
+                 "SG80_REUSE_SELECT_CALLS=%llu SG80_REUSE_HIT_CALLS=%llu "
+                 "SG80_REUSE_FALLBACK_CALLS=%llu elim=%.1f%%\n",
+                 poolShape.n, poolShape.heads, numSlots, requestedSlots,
+                 static_cast<double>(allocBytes) / (1024.0 * 1024.0),
+                 static_cast<unsigned>(normalizePassMask(mask)),
+                 static_cast<unsigned long long>(foldStats.selectCalls),
+                 static_cast<unsigned long long>(foldStats.hitCalls),
+                 static_cast<unsigned long long>(foldStats.fallbackCalls),
+                 elimPct);
+  }
+};
+
+inline State& state() noexcept {
+  static LF_TLS State s{};
+  return s;
+}
+
+inline void sg80ReuseFoldReset() noexcept { state().foldReset(); }
+
+}  // namespace reuse
+
+using reuse::sg80ReuseFoldReset;
+
+}  // namespace sparsegrid80
+#endif  // LF_SPARSE_GRID80_REUSE
 
 #if LF_SPARSE_GRID80
 #include "sparsegrid80_long_common.h"
@@ -350,6 +976,9 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
+#if LF_SPARSE_GRID80_REUSE && LF_SPARSE_GRID80_REUSE_LAST_DENSE
+  if (reuse::state().forceDensePass) return false;
+#endif
 #if LF_SPARSE_GRID80_LONG
   if (n > LONG_SHORT_MAX_N) return eligibleWideLong(cc, n, heads, d, rows, pre);
 #endif
@@ -592,5 +1221,34 @@ inline bool launchWide(const half* qkvg, const half* bias, int stride, OT* out,
     return launchWideBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
   }
 }
+#if LF_SPARSE_GRID80_REUSE
+bool launchWideF16Reuse(const half* qkvg, const half* bias, int stride, half* out,
+                        int n, int heads, size_t rows, float scale, bool trOut,
+                        void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                        const WideBiasReuse* reuse, int reuseSlot, size_t rowOffset);
+bool launchWideBf16Reuse(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
+                         int n, int heads, size_t rows, float scale, bool trOut,
+                         void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                         const WideBiasReuse* reuse, int reuseSlot, size_t rowOffset);
+
+template <class OT>
+inline bool launchWideReuse(const half* qkvg, const half* bias, int stride, OT* out,
+                            int n, int heads, size_t rows, float scale, bool trOut,
+                            void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                            const WideBiasReuse* reuse, int reuseSlot, size_t rowOffset) {
+  static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
+#if LF_SPARSE_GRID80_LONG
+  if (n > LONG_SHORT_MAX_N) {
+    return launchWide(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
+  }
+#endif
+  if constexpr (std::is_same_v<OT, half>)
+    return launchWideF16Reuse(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                              metaBuf, pvOvf, stream, reuse, reuseSlot, rowOffset);
+  else
+    return launchWideBf16Reuse(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                               metaBuf, pvOvf, stream, reuse, reuseSlot, rowOffset);
+}
+#endif
 }  // namespace sparsegrid80
 #endif

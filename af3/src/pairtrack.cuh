@@ -5116,15 +5116,25 @@ struct GridWideBias {
 
   template<class OT>
   bool launch(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads,
+#if LF_SPARSE_GRID80_REUSE
+              size_t step, size_t r0, size_t rows, float scale, bool trOut, const char* pre = nullptr) {
+#else
               size_t step, size_t r0, size_t rows, float scale, bool trOut) {
+#endif
     if (r0 != nextRow) reuse = {};
     const size_t capacity = reuse.layoutRows(rows);
     char* meta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, capacity, heads));
     if (LF_SPARSE_GRID80_WIDE_REUSE_BIAS && step < (size_t)n &&
         (SCRATCH_NS || !SHARED_SLOT.count("grid.sp.meta"))) reuse.retain(meta, capacity);
     else reuse = {};
+#if LF_SPARSE_GRID80_REUSE
+    const int reuseSlot = sparsegrid80::reuse::parsePairformerSlot(pre);
+    reuse.ready = sparsegrid80::launchWideReuse<OT>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                                    meta, fl90::pvOvfDev(), STREAM, &reuse, reuseSlot, r0);
+#else
     reuse.ready = sparsegrid80::launchWide<OT>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
                                                meta, fl90::pvOvfDev(), STREAM, &reuse);
+#endif
     nextRow = r0 + rows;
     return reuse.ready;
   }
@@ -6121,7 +6131,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
                  r0 % sparsegrid80::WIDE_RB == 0 && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
                  sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
+#if LF_SPARSE_GRID80_REUSE
+          if (gridWideBias.launch(qkvgOut, bias, stride, gathered, n, heads, R, r0, rows, scale, false, pre.c_str())) {
+#else
           if (gridWideBias.launch(qkvgOut, bias, stride, gathered, n, heads, R, r0, rows, scale, false)) {
+#endif
             fl90::PV_HACC_USED = true;
             CK(cudaGetLastError());
           } else {
@@ -7918,7 +7932,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
             (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
             sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
+#if LF_SPARSE_GRID80_REUSE
+          if (gridWideBias.launch(qkvgOut, bias, stride, g16, n, heads, R, r0, rows, scale, trOut, pre.c_str())) {
+#else
           if (gridWideBias.launch(qkvgOut, bias, stride, g16, n, heads, R, r0, rows, scale, trOut)) {
+#endif
             fl90::PV_HACC_USED = true;
             CK(cudaGetLastError());
             directDone = true;

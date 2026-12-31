@@ -209,6 +209,71 @@ static void applyNativeSampler(const std::string& family, bool setUpdate, bool s
   if (name == "chai1") CHAI_SECOND_ORDER = true;
 }
 
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+static sparsegrid80::reuse::DeviceOps sg80ReuseCudaOps() noexcept {
+  struct CudaOpsImpl {
+    static bool isCapturing(void*, void* streamPtr) noexcept {
+      cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+      cudaStream_t s = streamPtr ? static_cast<cudaStream_t>(streamPtr) : STREAM;
+      if (cudaStreamIsCapturing(s, &st) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;  // fail closed on status query error
+      }
+      return st != cudaStreamCaptureStatusNone;
+    }
+    static int getDevice(void*) noexcept {
+      int dev = -1;
+      if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+      }
+      return dev;
+    }
+    static bool setDevice(void*, int dev) noexcept {
+      if (cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      return true;
+    }
+    static bool memGetInfo(void*, size_t* freeBytes, size_t* totalBytes) noexcept {
+      if (cudaMemGetInfo(freeBytes, totalBytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      return true;
+    }
+    static void* allocBytes(void*, size_t bytes) noexcept {
+      void* ptr = nullptr;
+      ++MEM_GEN;
+      const cudaError_t err = lfMalloc(&ptr, bytes);
+      if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+      }
+      return ptr;
+    }
+    static void freeBytes(void*, void* ptr) noexcept {
+      if (!ptr) return;
+      (void)lfFree(ptr);
+      ++MEM_GEN;
+    }
+  };
+  sparsegrid80::reuse::DeviceOps ops{};
+  ops.isCapturing = &CudaOpsImpl::isCapturing;
+  ops.getDevice = &CudaOpsImpl::getDevice;
+  ops.setDevice = &CudaOpsImpl::setDevice;
+  ops.memGetInfo = &CudaOpsImpl::memGetInfo;
+  ops.allocBytes = &CudaOpsImpl::allocBytes;
+  ops.freeBytes = &CudaOpsImpl::freeBytes;
+  return ops;
+}
+
+static void sg80ReuseReleaseNow() noexcept {
+  sparsegrid80::reuse::state().release(sg80ReuseCudaOps());
+}
+#endif
+
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb]\n"); return 1; }
   for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--family=ofold")) return ofo::ofoldMain(argc, argv);
@@ -744,6 +809,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_USED = false;
     fl90::PV_HACC_HOLD = false;
     fl90::SPARSE_PASS = false;
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+    sg80ReuseReleaseNow();
+    sparsegrid80::sg80ReuseFoldReset();
+#endif
 #if LF_FL16_SEER_ADAPT != 0
     fl90::SP_PASS = 0;
     fl90::SP_NBLKS = 48;
@@ -1797,6 +1866,10 @@ static int foldMain(int argc, char** argv) {
         if (g) { cudaGraphExecDestroy(g); g = nullptr; }
       }
     } trunkGraphGuard{trunkGraph};
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+    cudaGraphExec_t trunkGraphSg80Reuse = nullptr;
+    GraphExecGuard trunkGraphSg80ReuseGuard{trunkGraphSg80Reuse};
+#endif
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
@@ -2290,6 +2363,66 @@ static int foldMain(int argc, char** argv) {
       ~D64PassGuard() { if (on) sparsegrid80_d64::setPassConfig(false, STREAM); }
     } d64PassGuard{sparsegrid80_d64::ON};
 #endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+    const uint32_t sg80ReuseMask = sparsegrid80::reuse::passMask();
+    const int sg80SpLimit = LF_SPARSE_GRID80_REUSE_LAST_DENSE ? lastPass : (lastPass + 1);
+    bool sg80ReuseJob = false;
+    bool sg80EmitTrace = false;
+    sparsegrid80::reuse::PassStats sg80SelectGraphStats{};
+    sparsegrid80::reuse::PassStats sg80ReuseGraphStats{};
+    struct Sg80ReuseGuard {
+      bool active = false;
+      cudaGraphExec_t& selGraph;
+      cudaGraphExec_t& reuseGraph;
+      ~Sg80ReuseGuard() noexcept {
+        if (!active) return;
+        if (selGraph) { (void)cudaGraphExecDestroy(selGraph); selGraph = nullptr; }
+        if (reuseGraph) { (void)cudaGraphExecDestroy(reuseGraph); reuseGraph = nullptr; }
+        (void)lfDeviceSynchronize();
+        sg80ReuseReleaseNow();
+      }
+    } sg80ReuseGuard{false, trunkGraph, trunkGraphSg80Reuse};
+    sparsegrid80::sg80ReuseFoldReset();
+    if (sparsegrid80::WIDE_ON && fast && lfmath::allowApprox() && !sharded(t) &&
+        !shortPair((size_t)t.n * t.n, t.C) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        (MASK_ALL_ONES || !t.pairMask) && lastPass > 0 &&
+        sparsegrid80::reuse::hasAnyReusePass(sg80SpLimit, sg80ReuseMask)) {
+      int nPbSg80 = 0;
+      while (M.has("trunk.pairformerBlocks." + std::to_string(nPbSg80) + ".pairAttention1.heads") ||
+             M.has("trunk.pairformerBlocks." + std::to_string(nPbSg80) + ".singleChannels")) ++nPbSg80;
+      const int pfHeadsSg80 = M.has("trunk.pairformerBlocks.0.pairAttention1.heads")
+          ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") : 0;
+      const int pfDSg80 = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
+          ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 0;
+      const int reqSlots = sparsegrid80::reuse::requestedSlotsForBlocks(nPbSg80);
+      const std::string probePre = "trunk.pairformerBlocks." + std::to_string(LF_SPARSE_GRID80_SKIP_BLOCKS) + ".pairAttention1";
+      const bool widePairOk = (t.C == 128) || (t.p16 && !hasW(probePre + ".outputProjectionBias"));
+      if (reqSlots > 0 && widePairOk &&
+          sparsegrid80::eligibleWide(ccOf(), t.n, pfHeadsSg80, pfDSg80, (size_t)t.n, probePre.c_str())) {
+        static LF_TLS bool sg80ReuseHooked = false;
+        if (!sg80ReuseHooked) {
+          FORGET_HOOKS.push_back([] {
+            if (sparsegrid80::reuse::state().buf) (void)lfDeviceSynchronize();
+            sg80ReuseReleaseNow();
+          });
+          sg80ReuseHooked = true;
+        }
+        const bool adapt = sparsegrid80::wideAdaptActive();
+        const int kKeep = adapt ? sparsegrid80::WIDE_ADAPT_K_MAX : sparsegrid80::wideKKeep(t.n);
+        const sparsegrid80::reuse::SlotShape shape =
+            sparsegrid80::reuse::makeShape(t.n, pfHeadsSg80, kKeep, (size_t)t.n, adapt);
+        const uint64_t mKey = sparsegrid80::reuse::computeModelKey(
+            family.c_str(), nPbSg80, pfHeadsSg80, ccOf(), adapt);
+        const size_t capBytes = static_cast<size_t>(sparsegrid80::reuse::maxBudgetMb()) << 20;
+        if (sparsegrid80::reuse::state().prepare(shape, reqSlots, mKey, capBytes,
+                                                 static_cast<void*>(STREAM), sg80ReuseCudaOps())) {
+          sg80ReuseJob = true;
+          sg80ReuseGuard.active = true;
+          sg80EmitTrace = sparsegrid80::reuse::traceEnabled();
+        }
+      }
+    }
+#endif
 #if LF_TRILSE16
     trilse16::clearChainFloor();
     struct TriLse16Guard {
@@ -2372,6 +2505,15 @@ static int foldMain(int argc, char** argv) {
         CK(cudaGraphExecDestroy(trunkGraph));
         trunkGraph = nullptr;
       }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+      if (pass == pair_mla::LATE_PASS_MIN &&
+          pair_mla::lateEligible(fast, t.p16, t.n, t.C, !(MASK_ALL_ONES || !t.pairMask),
+                                 M.flag("trunk.dialect.bf16TriAttBias"), sharded(t))) {
+        if (trunkGraphSg80Reuse) { CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr; }
+        sg80SelectGraphStats = {};
+        sg80ReuseGraphStats = {};
+      }
+#endif
 #endif
 #if LF_FL_SP_PASSES != 0
 #if LF_FL_SP_SEER != 0
@@ -2403,6 +2545,12 @@ static int foldMain(int argc, char** argv) {
       // SPARSE_PASS stays false during QK selection, so neither fused writer emits SEER metadata.
       if (qkJob) {
         if (pass == flSpLimit && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        if (pass == flSpLimit && trunkGraphSg80Reuse) {
+          CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr;
+          sg80SelectGraphStats = {}; sg80ReuseGraphStats = {};
+        }
+#endif
         fl90::SPARSE_QK_PASS = pass < flSpLimit;
       } else
 #endif
@@ -2410,6 +2558,12 @@ static int foldMain(int argc, char** argv) {
         fl90::SPARSE_PASS = wantFlSp;
       } else if (wantFlSp != fl90::SPARSE_PASS) {
         if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        if (trunkGraphSg80Reuse) {
+          CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr;
+          sg80SelectGraphStats = {}; sg80ReuseGraphStats = {};
+        }
+#endif
         fl90::SPARSE_PASS = wantFlSp;
       }
 #if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
@@ -2429,6 +2583,11 @@ static int foldMain(int argc, char** argv) {
           seer_sm89::SPARSE_PASS = wantSm89Sp;
         } else if (wantSm89Sp != seer_sm89::SPARSE_PASS) {
           if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+          if (trunkGraphSg80Reuse) { CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr; }
+          sg80SelectGraphStats = {};
+          sg80ReuseGraphStats = {};
+#endif
           seer_sm89::SPARSE_PASS = wantSm89Sp;
         }
       }
@@ -2437,6 +2596,13 @@ static int foldMain(int argc, char** argv) {
       if (triquad::ST.foldOn) {
         // Keep lastPass 100% dense: split graph before lastPass.
         if (pass == lastPass && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        if (pass == lastPass) {
+          if (trunkGraphSg80Reuse) { CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr; }
+          sg80SelectGraphStats = {};
+          sg80ReuseGraphStats = {};
+        }
+#endif
         triquad::beginPass(pass, lastPass);
       }
 #endif
@@ -2446,8 +2612,33 @@ static int foldMain(int argc, char** argv) {
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       } else if (wantFlashD16Sp != flash_d16_sp::STATE.passActive) {
         if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        if (trunkGraphSg80Reuse) { CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr; }
+        sg80SelectGraphStats = {};
+        sg80ReuseGraphStats = {};
+#endif
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       }
+#endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+      auto& sg80St = sparsegrid80::reuse::state();
+#if LF_SPARSE_GRID80_REUSE_LAST_DENSE
+      if (sg80ReuseJob && pass == lastPass) {
+        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        if (trunkGraphSg80Reuse) { CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr; }
+        sg80SelectGraphStats = {};
+        sg80ReuseGraphStats = {};
+      }
+#endif
+      const bool sg80ReuseActive = sg80ReuseJob && (pass == 0 || sg80St.hasValidSelectPass);
+      const auto sg80Role = sg80ReuseActive
+          ? sparsegrid80::reuse::passRoleFor(pass, sg80SpLimit, sg80ReuseMask, sg80St.hasValidSelectPass)
+          : (sg80ReuseJob && pass >= sg80SpLimit ? sparsegrid80::reuse::PassRole::Dense
+                                                 : sparsegrid80::reuse::PassRole::Select);
+      const bool sg80UseReuseGraph = sg80ReuseActive && (sg80Role == sparsegrid80::reuse::PassRole::Reuse);
+      const int sg80RemRolePasses = sg80ReuseActive
+          ? sparsegrid80::reuse::remainingRolePasses(pass, sg80SpLimit, sg80ReuseMask, sg80Role, sg80St.hasValidSelectPass)
+          : 0;
 #endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
@@ -2456,11 +2647,17 @@ static int foldMain(int argc, char** argv) {
         // AF3-family model byte-identical, gate 49 ok; worth <1% of a fold on an A100)
         SCRATCH_ASKED.clear();
         TRI_PROD8.beginPass(0, fast && t.C == 128 && (prod8Tokens(t.n) || (t.n > 384 && t.n <= 400)) && lastPass > 0);
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        if (sg80ReuseJob) sg80St.beginPass(sg80Role);
+#endif
 #if LF_MOL1_NARROW_GRAPH
         if (narrowGraph) runTrunk<half>(t, none, narrowGraph);
         else
 #endif
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        if (sg80ReuseJob) sg80St.endPassEager();
+#endif
         recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
@@ -2473,6 +2670,58 @@ static int foldMain(int argc, char** argv) {
       // (several GPUs on a sharded pair: the pass captured too - its fences count their generations on the device - where
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+      if (sg80ReuseJob) {
+        cudaGraphExec_t& activeGraph = sg80UseReuseGraph ? trunkGraphSg80Reuse : trunkGraph;
+        auto& activeStats = sg80UseReuseGraph ? sg80ReuseGraphStats : sg80SelectGraphStats;
+        const bool sg80SkipSingleCap = !activeGraph && sg80ReuseActive &&
+                                       (sg80Role != sparsegrid80::reuse::PassRole::Dense) &&
+                                       (sg80RemRolePasses <= 1);
+        if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+            sg80SkipSingleCap ||
+#if LF_SPARSE_GRID80_REUSE_LAST_DENSE
+            (!activeGraph && pass == lastPass) ||
+#endif
+#if LF_SEER_SM89
+            (seerSm89Job && !activeGraph && pass == lastPass) ||
+#endif
+#if LF_TRI_QUAD
+            (triquad::ST.foldOn && !activeGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
+#endif
+            (!activeGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
+            (!activeGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
+          SCRATCH_ASKED.clear();
+          sg80St.beginPass(sg80Role);
+          recyclePass();
+          sg80St.endPassEager();
+          recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
+        }
+        if (!activeGraph) {
+#if LF_GLU256_80
+          if (fast && t.C == 256) glu256_80::prepare();
+#endif
+          pdlClearPack();
+          sg80St.beginPass(sg80Role);
+          cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
+          activeStats = sg80St.endPassCaptured();
+          const cudaError_t made = cudaGraphInstantiate(&activeGraph, g, 0);
+          CK(cudaGraphDestroy(g));
+          if (made == cudaErrorMemoryAllocation && !shardGraph) {
+            cudaGetLastError(); activeGraph = nullptr; activeStats = {}; graphRefused = true;
+            t.pass = pass;
+            sg80St.beginPass(sg80Role);
+            recyclePass();
+            sg80St.endPassEager();
+            afterPass(pass); if (converged(pass)) break; continue;
+          }
+          CK(made);
+        }
+        CK(cudaGraphLaunch(activeGraph, STREAM));
+        sg80St.recordGraphLaunch(activeStats, sg80Role);
+        afterPass(pass); if (converged(pass)) break;
+        continue;
+      }
+#endif
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
@@ -2540,7 +2789,17 @@ static int foldMain(int argc, char** argv) {
     molGraph.drop();
 #endif
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+    if (trunkGraphSg80Reuse) { CK(cudaGraphExecDestroy(trunkGraphSg80Reuse)); trunkGraphSg80Reuse = nullptr; }
+#endif
     CK(cudaDeviceSynchronize());
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+    if (sg80ReuseGuard.active) {
+      if (sg80EmitTrace) sparsegrid80::reuse::state().printTrace(sg80ReuseMask);
+      sg80ReuseReleaseNow();
+      sg80ReuseGuard.active = false;
+    }
+#endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
     if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
 #endif
@@ -4018,6 +4277,9 @@ static int foldMain(int argc, char** argv) {
         tout90::FUSE_TIN8 = {};
         tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_REUSE
+        sg80ReuseReleaseNow();
+#endif
 #if LF_TOUTW90_TIN8
         toutw90::FUSE_TIN8 = {};
 #endif
