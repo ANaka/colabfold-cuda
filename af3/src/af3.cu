@@ -1030,9 +1030,23 @@ static int foldMain(int argc, char** argv) {
     //  explicit AF3_FL_SP_MODE or AF3_TOMA_WITH_SPARSE=1 did under --toma. AF3_FL_SP_MODE=0 still forces dense.)
     const bool spAllowedByMode = lfmath::allowSpatt();
     if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+      if (fl90::spLong64Len(t.n)) {
+        (void)fl90::spBuf64Dev();
+        (void)fl90::spAux64Dev();
+        (void)fl90::spSmp64Dev();
+        fl90::spFoldReset64();
+        fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n);
+      } else {
+        (void)fl90::spBufDev();
+        fl90::spFoldReset();
+        fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n);
+      }
+#else
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
       fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n);
+#endif
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
         const int bD0 = (t.n + 7) & ~7;
@@ -1357,9 +1371,18 @@ static int foldMain(int argc, char** argv) {
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+        const int spTilesHere = (t.n + 63) / 64;
+        const int spMaxTilesHere = fl90::spLong64Active() ? fl90::sp64::MAX_TILES : 32;
+        const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
+                                recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
+                                fl90::spLenOk(t.n, fp8TriHopper()) && spTilesHere >= 4 && spTilesHere <= spMaxTilesHere &&
+                                !(spTilesHere > 32 && fl90::spLm64Env() > 0);
+#else
         const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
                                 recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
                                 fl90::spLenOk(t.n, fp8TriHopper()) && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
+#endif
         const bool spPassesSet = fl90::spPassesSetEnv();
         const int spPassesCfg = fl90::spPassesEnv();
         const int spDefHi = (spMode == 2)
@@ -1376,7 +1399,11 @@ static int foldMain(int argc, char** argv) {
         }
         const bool wantSp = spEligible && !wantTK && !(pass >= spGatePass && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+        wantSpReuse = wantSp && (fl90::spLong64Len(t.n) ? fl90::spReuse64() : fl90::spReuse());
+#else
         wantSpReuse = wantSp && fl90::spReuse();
+#endif
         const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper(), t.n);
         wantSpSel = !wantSpReuse || (((spSelMask >> std::min(spPassIdx, 31)) & 1u) != 0u);
         if (wantSpReuse && wantSpSel) {
@@ -1572,6 +1599,73 @@ static int foldMain(int argc, char** argv) {
       fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d calls=%u lm64=%u lm64_qkvg=%u plain_sparse=%u dense=%u\n",
               t.n, fl90::spModeEnv(), fl90::spLm64Env(),
               fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+      const bool trace64 = fl90::spLong64Len(t.n);
+      const uint32_t* spTraceBuf = trace64
+          ? (fl90::spReuse64() ? ((fl90::SP_SLOT >= 0) ? fl90::spCur64Dev() : nullptr) : fl90::spBuf64Dev())
+          : (fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev());
+      if (spTr >= 2 && fl90::SPARSE_CALLS && spTraceBuf) {
+        uint32_t hHdr[16] = {};
+        CK(cudaStreamSynchronize(STREAM));
+        CK(cudaMemcpy(hHdr, spTraceBuf, sizeof(hHdr), cudaMemcpyDeviceToHost));
+        if (trace64 && hHdr[7] == fl90::sp64::MAGIC_W64) {
+          const uint32_t tilesT = hHdr[2] <= 64u ? hHdr[2] : 64u;
+          const uint32_t nRg = (hHdr[0] == 2u) ? (uint32_t)((t.n + 3) / 4) : 1u;
+          std::vector<uint32_t> hSp(16u + (size_t)nRg * 4u * 64u * 2u, 0u);
+          CK(cudaMemcpy(hSp.data(), spTraceBuf, hSp.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+          const uint64_t* m64 = reinterpret_cast<const uint64_t*>(hSp.data() + 16u);
+          const uint64_t fullMT = fl90::sp64::fullMask((int)tilesT);
+          unsigned long long popSum = 0, skipCnt = 0;
+          for (uint32_t rg = 0; rg < nRg; ++rg)
+            for (uint32_t hh = 0; hh < 4u; ++hh)
+              for (uint32_t qq = 0; qq < tilesT; ++qq) {
+                const uint64_t w = m64[((size_t)rg * 4u + (size_t)hh) * 64u + (size_t)qq];
+                popSum += (unsigned)__builtin_popcountll(w);
+                if ((w & fullMT) != fullMT) ++skipCnt;
+              }
+          const double den = tilesT ? (double)nRg * 4.0 * (double)tilesT : 1.0;
+          const double avgKeep = tilesT ? (double)popSum / den : 0.0;
+          const double skipPct = tilesT ? (double)skipCnt * 100.0 / den : 0.0;
+          fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u lm=%u rg=%u avgKeep=%.2f/%u skip=%.1f%% h0q0=%016llx h0qL=%016llx\n",
+                  t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[6], nRg, avgKeep, tilesT, skipPct,
+                  (unsigned long long)m64[0], tilesT ? (unsigned long long)m64[tilesT - 1u] : 0ull);
+          if (spTr >= 3) {
+            for (uint32_t hh = 0; hh < 4u; ++hh) {
+              fprintf(stderr, "[FL_SP_WORDS] h=%u", hh);
+              for (uint32_t qq = 0; qq < tilesT; ++qq) fprintf(stderr, " %016llx", (unsigned long long)m64[(size_t)hh * 64u + (size_t)qq]);
+              fprintf(stderr, "\n");
+            }
+          }
+        } else {
+          const uint32_t tilesT = hHdr[2] <= 32u ? hHdr[2] : 32u;
+          const uint32_t nRg = (hHdr[0] == 2u) ? (uint32_t)((t.n + 3) / 4) : 1u;
+          std::vector<uint32_t> hSp(16u + (size_t)nRg * 4u * 32u, 0u);
+          CK(cudaMemcpy(hSp.data(), spTraceBuf, hSp.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+          const uint32_t fullMT = (tilesT >= 32u) ? 0xffffffffu : ((1u << tilesT) - 1u);
+          unsigned long long popSum = 0, skipCnt = 0;
+          for (uint32_t rg = 0; rg < nRg; ++rg)
+            for (uint32_t hh = 0; hh < 4u; ++hh)
+              for (uint32_t qq = 0; qq < tilesT; ++qq) {
+                const uint32_t w = hSp[16u + (rg * 4u + hh) * 32u + qq];
+                popSum += (unsigned)__builtin_popcount(w);
+                if ((w & fullMT) != fullMT) ++skipCnt;
+              }
+          const double den = tilesT ? (double)nRg * 4.0 * (double)tilesT : 1.0;
+          const double avgKeep = tilesT ? (double)popSum / den : 0.0;
+          const double skipPct = tilesT ? (double)skipCnt * 100.0 / den : 0.0;
+          fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u lm=%u rg=%u avgKeep=%.2f/%u skip=%.1f%% h0q0=%08x h0qL=%08x\n",
+                  t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[6], nRg, avgKeep, tilesT, skipPct,
+                  hSp[16], tilesT ? hSp[16u + tilesT - 1u] : 0u);
+          if (spTr >= 3) {
+            for (uint32_t hh = 0; hh < 4u; ++hh) {
+              fprintf(stderr, "[FL_SP_WORDS] h=%u", hh);
+              for (uint32_t qq = 0; qq < tilesT; ++qq) fprintf(stderr, " %08x", hSp[16u + hh * 32u + qq]);
+              fprintf(stderr, "\n");
+            }
+          }
+        }
+      }
+#else
       const uint32_t* spTraceBuf = fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev();
       if (spTr >= 2 && fl90::SPARSE_CALLS && spTraceBuf) {
         uint32_t hHdr[16] = {};
@@ -1604,6 +1698,7 @@ static int foldMain(int argc, char** argv) {
           }
         }
       }
+#endif
     }
     fl90::TRI_KEY_PLAN.ready = false;
     fl90::TRI_KEY_PLAN.fusedReady = false;
@@ -2447,12 +2542,32 @@ static int foldMain(int argc, char** argv) {
       if (useConfP8) triP8BeginConf(true, t.n, wantConfSp ? (int)cn - 1 : 0);     // (AF3_CONF_TCI8 only where the sparse confidence head runs)
       const unsigned confSpCalls0 = fl90::SPARSE_CALLS;
       if (wantConfSp) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+        if (fl90::spLong64Len(t.n)) {
+          (void)fl90::spBuf64Dev();
+          (void)fl90::spAux64Dev();
+          (void)fl90::spSmp64Dev();
+          if (fl90::spSoftWgmmaPrealloc64) (void)fl90::spSoftWgmmaPrealloc64(STREAM);
+          if (fl90::spReuse64()) {
+            for (int si = fl90::SP_CONF_SLOT_BASE; si < fl90::SP_CONF_SLOT_BASE + fl90::SP_CONF_SLOT_CNT; ++si)
+              fl90::SP_CHOSEN[si] = false;
+          }
+        } else {
+          (void)fl90::spBufDev();
+          if (fl90::spReuse()) {
+            (void)fl90::spSlotBase();
+            for (int si = fl90::SP_CONF_SLOT_BASE; si < fl90::SP_CONF_SLOT_BASE + fl90::SP_CONF_SLOT_CNT; ++si)
+              fl90::SP_CHOSEN[si] = false;
+          }
+        }
+#else
         (void)fl90::spBufDev();
         if (fl90::spReuse()) {
           (void)fl90::spSlotBase();
           for (int si = fl90::SP_CONF_SLOT_BASE; si < fl90::SP_CONF_SLOT_BASE + fl90::SP_CONF_SLOT_CNT; ++si)
             fl90::SP_CHOSEN[si] = false;
         }
+#endif
         fl90::SPARSE_PASS = true;
       }
       cudaGraphExec_t confGraph = nullptr;

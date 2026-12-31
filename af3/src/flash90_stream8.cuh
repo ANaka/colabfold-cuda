@@ -849,10 +849,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool PV8, bool V8T, bool BT, int QSL, bool PV8_E5>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
   constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+  constexpr bool SPARSE64 = (EXPF >= 300 && EXPF < 400);
+  constexpr bool SPARSE = (EXPF >= 200 && EXPF < 300) || SPARSE64;
+#else
   constexpr bool SPARSE = (EXPF >= 200 && EXPF < 300);
+#endif
   static_assert(!SPARSE || V8T, "SPARSE 8-bit requires V8T (convV non-V8T uses per-step u&1)");
   constexpr bool HOIST_U = SPARSE && (!PV8 || V8T);
 #if LF_FL90
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+  using SpMaskT = std::conditional_t<SPARSE64, uint64_t, uint32_t>;
+#endif
   constexpr int D = 32, NST = 3, QSLOTS = QSL;
   // (fable, ChatGPT #477, mirroring Gemini's 16-bit P8: EXP_FMA == 26 is the EXP_FMA 24 kernel for QT = 4q + 2 with no triples - a group of
   //  EIGHT rows runs q quads on rows 0..3, q quads on rows 4..7 and ONE pair item of 8 rows x 2 query tiles: warpgroup wg takes query
@@ -1118,6 +1126,91 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
     return true;
   };
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+  auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> SpMaskT {
+    if constexpr (!SPARSE) { return (SpMaskT)0xffffffffu; }
+    else if constexpr (SPARSE64) {
+      if (row0 >= p.rows) {
+        const uint64_t padFull = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+        uint64_t mPad = 7ull;
+        if constexpr (LAST < 64) { mPad |= (1ull << (tiles - 1)); }
+        return mPad & padFull;
+      }
+      const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
+      const bool isRg4 = (buf[0] == 2u);
+      const int qt0 = q0 >> 6;
+      const int nq = (P8 && isPair) ? 2 : ((P8T ? isTri(isPair, q0) : (!P8 && isPair)) ? 3 : 4);
+      const uint64_t* base = reinterpret_cast<const uint64_t*>(buf + 16) + ((size_t)(isRg4 ? ((row0 >> 2) * heads) : 0) + (size_t)h) * 64u + (size_t)qt0;
+      uint64_t m = base[0];
+      if (qt0 + 1 < qt1) m |= base[1];
+      if (nq > 2 && qt0 + 2 < qt1) m |= base[2];
+      if (nq > 3 && qt0 + 3 < qt1) m |= base[3];
+      if constexpr (P8) {
+        if (isRg4 && isPair && row0 + 4 < p.rows) {
+          const uint64_t* base2 = base + (size_t)heads * 64u;
+          m |= base2[0];
+          if (qt0 + 1 < qt1) m |= base2[1];
+        }
+      }
+      const uint32_t spDiag = buf[1];
+      if (spDiag & 2u) {
+        const int rt = row0 >> 6;
+        if (rt < tiles) m |= (1ull << rt);
+        if (spDiag & 8u) { if (rt > 0) m |= (1ull << (rt - 1)); if (rt + 1 < tiles) m |= (1ull << (rt + 1)); }
+        if (P8 && isPair && row0 + 4 < p.rows) {
+          const int rt2 = (row0 + 4) >> 6;
+          if (rt2 < tiles) m |= (1ull << rt2);
+          if (spDiag & 8u) { if (rt2 > 0) m |= (1ull << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1ull << (rt2 + 1)); }
+        }
+      }
+      if constexpr (LAST < 64) { m |= (1ull << (tiles - 1)); }
+      const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+      m &= fullM;
+      if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+      return m;
+    } else {
+      if (row0 >= p.rows) {
+        const uint32_t padFull = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+        uint32_t mPad = 7u;
+        if constexpr (LAST < 64) { mPad |= (1u << (tiles - 1)); }
+        return mPad & padFull;
+      }
+      const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
+      const bool isRg4 = (buf[0] == 2u);
+      const int qt0 = q0 >> 6;
+      const int nq = (P8 && isPair) ? 2 : ((P8T ? isTri(isPair, q0) : (!P8 && isPair)) ? 3 : 4);
+      const uint32_t* base = buf + 16 + ((isRg4 ? ((row0 >> 2) * heads) : 0) + h) * 32 + qt0;
+      uint32_t m = base[0];
+      if (qt0 + 1 < qt1) m |= base[1];
+      if (nq > 2 && qt0 + 2 < qt1) m |= base[2];
+      if (nq > 3 && qt0 + 3 < qt1) m |= base[3];
+      if constexpr (P8) {
+        if (isRg4 && isPair && row0 + 4 < p.rows) {
+          const uint32_t* base2 = base + heads * 32;
+          m |= base2[0];
+          if (qt0 + 1 < qt1) m |= base2[1];
+        }
+      }
+      const uint32_t spDiag = buf[1];
+      if (spDiag & 2u) {
+        const int rt = row0 >> 6;
+        if (rt < tiles) m |= (1u << rt);
+        if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
+        if (P8 && isPair && row0 + 4 < p.rows) {
+          const int rt2 = (row0 + 4) >> 6;
+          if (rt2 < tiles) m |= (1u << rt2);
+          if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
+        }
+      }
+      if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
+      const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+      m &= fullM;
+      const int minPop = (buf[6] != 0u) ? 2 : 3;
+      if (__popc(m) < minPop) m = (m | ((minPop == 2) ? 3u : 7u)) & fullM;
+      return m;
+    }
+  };
+#else
   auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
     if constexpr (!SPARSE) { return 0xffffffffu; }
     if (row0 >= p.rows) {
@@ -1161,9 +1254,26 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     if (__popc(m) < minPop) m = (m | ((minPop == 2) ? 3u : 7u)) & fullM;
     return m;
   };
+#endif
   if (wg == 4) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+    auto spPop = [](SpMaskT m) __attribute__((always_inline)) -> uint32_t {
+      if constexpr (SPARSE64) { return (uint32_t)__popcll(m); }
+      else { return (uint32_t)__popc(m); }
+    };
+    auto spFfs = [](SpMaskT m) __attribute__((always_inline)) -> int {
+      if constexpr (SPARSE64) { return __ffsll((long long)m) - 1; }
+      else { return __ffs((int)m) - 1; }
+    };
+    const SpMaskT spFullM = [&]() -> SpMaskT {
+      if constexpr (SPARSE64) { return (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull); }
+      else { return (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u); }
+    }();
+    const bool spLmCfg = (SPARSE && !SPARSE64) ? (reinterpret_cast<const uint32_t*>(p.qBias)[6] != 0u) : false;
+#else
     const uint32_t spFullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
     const bool spLmCfg = SPARSE ? (reinterpret_cast<const uint32_t*>(p.qBias)[6] != 0u) : false;
+#endif
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     // (fable #673, 8-bit: the bias plane is re-read by every row group of a head - last out of L2 while Q / K / V stream past.
     //  The policy is made inside the request's asm block: held in a C++ variable it cost a 64-bit register for the whole body)
@@ -1185,8 +1295,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         int q0, row0, h; bool isPair;
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
           const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+          SpMaskT spRem0 = SPARSE ? getItemMask(q0, row0, h, isPair) : (SpMaskT)0;
+          if constexpr (SPARSE && !SPARSE64) {
+#else
           uint32_t spRem0 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
+#endif
             if (spLmCfg && spRem0 != spFullM) {
               const int s = (int)(u % NST);
               if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
@@ -1208,8 +1323,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             }
           }
 #pragma unroll 1
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+          for (int t = SPARSE ? spFfs(spRem0) : kvPre; SPARSE ? (spRem0 != (SpMaskT)0) : (t < tiles);
+               spRem0 &= (spRem0 - (SpMaskT)1), t = SPARSE ? spFfs(spRem0) : (t + 1), ++u) {
+#else
           for (int t = SPARSE ? (__ffs(spRem0) - 1) : kvPre; SPARSE ? (spRem0 != 0u) : (t < tiles);
                spRem0 &= (spRem0 - 1u), t = SPARSE ? (__ffs(spRem0) - 1) : (t + 1), ++u) {
+#endif
             const int s = (int)(u % NST);
             if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
             const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -1260,8 +1380,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         int q0, row0, h; bool isPair;
         constexpr uint32_t kvBytes = (uint32_t)K_BLK + V_TX;   // (one box; a P8 pair stage brings two)
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+          SpMaskT spRem32 = SPARSE ? getItemMask(q0, row0, h, isPair) : (SpMaskT)0;
+          if constexpr (SPARSE && !SPARSE64) {
+#else
           uint32_t spRem32 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
+#endif
             if (spLmCfg && spRem32 != spFullM) {
               const int s = (int)(u % NST);
               if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
@@ -1273,8 +1398,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             }
           }
 #pragma unroll 1
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+          for (int t = SPARSE ? spFfs(spRem32) : kvPre; SPARSE ? (spRem32 != (SpMaskT)0) : (t < tiles);
+               spRem32 &= (spRem32 - (SpMaskT)1), t = SPARSE ? spFfs(spRem32) : (t + 1), ++u) {
+#else
           for (int t = SPARSE ? (__ffs(spRem32) - 1) : kvPre; SPARSE ? (spRem32 != 0u) : (t < tiles);
                spRem32 &= (spRem32 - 1u), t = SPARSE ? (__ffs(spRem32) - 1) : (t + 1), ++u) {
+#endif
             const int s = (int)(u % NST);
             if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
             const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -1328,10 +1458,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
           if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
           if constexpr (SPARSE) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+            const SpMaskT mTmp = getItemMask(q0, row0, h, isPair);
+            const bool useLm = spLmCfg && (mTmp != spFullM);
+            wrSpMeta(qs, ((spPop(mTmp) + (useLm ? 1u : 0u)) << 1) | (uint32_t)((mTmp >> (tiles - 1)) & (SpMaskT)1));
+            if constexpr (!SPARSE64) { wrSpMeta(4 + qs, useLm ? (uint32_t)mTmp : 0u); }
+#else
             const uint32_t mTmp = getItemMask(q0, row0, h, isPair);
             const bool useLm = spLmCfg && (mTmp != spFullM);
             wrSpMeta(qs, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
             wrSpMeta(4 + qs, useLm ? mTmp : 0u);
+#endif
           }
           barExpect(qFull + qs, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
           tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,          row0 + h * qHpK);
@@ -1360,6 +1497,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int qs = QSLOTS == 2 ? (k & 1) : 0;
         const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
         if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+        SpMaskT spRem1 = (SpMaskT)0;
+        if constexpr (SPARSE) {
+          spRem1 = getItemMask(q0, row0, h, isPair);
+          const bool useLm = spLmCfg && (spRem1 != spFullM);
+          wrSpMeta(qs, ((spPop(spRem1) + (useLm ? 1u : 0u)) << 1) | (uint32_t)((spRem1 >> (tiles - 1)) & (SpMaskT)1));
+          if constexpr (!SPARSE64) { wrSpMeta(4 + qs, useLm ? (uint32_t)spRem1 : 0u); }
+        }
+#else
         uint32_t spRem1 = 0u;
         if constexpr (SPARSE) {
           spRem1 = getItemMask(q0, row0, h, isPair);
@@ -1367,6 +1513,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           wrSpMeta(qs, (((uint32_t)__popc(spRem1) + (useLm ? 1u : 0u)) << 1) | ((spRem1 >> (tiles - 1)) & 1u));
           wrSpMeta(4 + qs, useLm ? spRem1 : 0u);
         }
+#endif
         barExpect(qFull + qs, ((!P8 && isPair) || isTri(isPair, q0)) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
         tma3H(hintQ1, polQ1, qDst,          &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,      row0 + h * qHpK);
         tma3H(hintQ1, polQ1, qDst + Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ, row0 + h * qHpK);
@@ -1379,7 +1526,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         const uint32_t stgBytes = P8 ? (uint32_t)(4 * BIAS_B + K_BLK) + V_TX - (isTri(isPair, q0) ? (uint32_t)BIAS_B : 0u)   // (P8: 4 bias + one box, or 2 bias + two boxes - the same bytes)
                                     : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX;
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+        if constexpr (SPARSE && !SPARSE64) {
+#else
         if constexpr (SPARSE) {
+#endif
           if (spLmCfg && spRem1 != spFullM) {
             const int s = (int)(u % NST);
             if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
@@ -1402,8 +1553,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           }
         }
 #pragma unroll 1
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+        for (int t = SPARSE ? spFfs(spRem1) : kvPre; SPARSE ? (spRem1 != (SpMaskT)0) : (t < tiles);
+             spRem1 &= (spRem1 - (SpMaskT)1), t = SPARSE ? spFfs(spRem1) : (t + 1), ++u) {
+#else
         for (int t = SPARSE ? (__ffs(spRem1) - 1) : kvPre; SPARSE ? (spRem1 != 0u) : (t < tiles);
              spRem1 &= (spRem1 - 1u), t = SPARSE ? (__ffs(spRem1) - 1) : (t + 1), ++u) {
+#endif
           const int s = (int)(u % NST);
           if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -1557,7 +1713,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       return (__shfl_sync(~0u, rdSpMeta(qs), 0) & 1u) ? (tiles - 1) : 0;
     };
     auto applyLmMask = [&](uint32_t (&S)[16], auto nb0Tag, auto nb1Tag) __attribute__((always_inline)) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+      if constexpr (SPARSE && !SPARSE64) {
+#else
       if constexpr (SPARSE) {
+#endif
         const uint32_t lmMask = __shfl_sync(~0u, rdSpMeta(4 + qs), 0);
         constexpr int NB0 = decltype(nb0Tag)::value;
         constexpr int NB1 = decltype(nb1Tag)::value;

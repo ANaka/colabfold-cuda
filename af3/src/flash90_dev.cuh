@@ -12,6 +12,9 @@
 #include <cuda.h>
 
 #include <map>
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+#include "flash90_sp_long64.h"
+#endif
 namespace fl90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_FL90 1
@@ -1179,6 +1182,310 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
     }
   }
 }
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+// 64-tile (N = 2049..4096, tiles = 33..64) Stage-1 bias selector body.
+// Writes sampled bias to spSmp64Dev() ([h][64 qt][4 samples][4096 keys]), auxiliary biasLse64/biasBad64 to aux64,
+// and uint64_t qtMaskG[h * 64 + qt] to (uint64_t*)(buf + 16) for Mode 1/9. LM64 is disabled for tiles > 32.
+template <bool BT>
+FL90_DEVI void spSelBody64(const Params& p, uint32_t* aux64, int selKInfo) {
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int n = p.n, tiles = (n + 63) / 64;
+  uint32_t* buf = reinterpret_cast<uint32_t*>(p.out);
+  uint64_t* qtMaskG = reinterpret_cast<uint64_t*>(buf + 16);
+  const int spMode = p.tailE, spK = p.tailHA, spDiag = p.tailHB;
+  const bool softOnly = (spMode == 2 && p.qBias != nullptr && (selKInfo == -2 || selKInfo == -3));
+  const int smpStep = (selKInfo <= -3) ? 1 : 2;
+  const float spTau = p.pv8Th, rowTileFrac = p.scale;
+  auto warpMax = [](float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, off));
+    return v;
+  };
+  auto warpSum = [](float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(~0u, v, off);
+    return v;
+  };
+  const uint64_t fullM = sp64::fullMask(tiles);
+  const int h = (int)blockIdx.x / tiles, qt = (int)blockIdx.x - h * tiles;
+  const int qcnt = (qt * 64 + 64 <= n) ? 64 : (n - qt * 64);
+  uint64_t* sBar  = reinterpret_cast<uint64_t*>(smem + 65536);
+  float* sLse     = reinterpret_cast<float*>(smem + 65536 + 64);       // [64] tile-level log2 LSE (256 B)
+  uint32_t* sMeta = reinterpret_cast<uint32_t*>(smem + 65536 + 320);   // [0]=bad, [1..2]=baseM lo/hi, [3..4]=rescueM lo/hi
+  constexpr int rowPitch = 65;                                         // 512 + 64*65*4 = 17152 <= 17408
+  float* sRowLse  = reinterpret_cast<float*>(smem + 65536 + 512);      // [64][65]
+  if (tid == 0) {
+    barInit(sBar, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    for (int i = 0; i < 5; ++i) sMeta[i] = 0u;
+  }
+  __syncthreads();
+  PDL_WAIT();
+  uint32_t ph = 0u, localBad = 0u;
+  for (int kt0 = 0; kt0 < tiles; kt0 += 8, ph ^= 1u) {
+    const int cnt = (tiles - kt0 < 8) ? (tiles - kt0) : 8;
+    if (tid == 0) {
+      barExpect(sBar, (uint32_t)(cnt * 8192));
+      for (int j = 0; j < cnt; ++j) {
+        if constexpr (BT) { tma3(su(smem) + (uint32_t)(j * 8192), &p.mb, sBar, qt * 64, (kt0 + j) * 64, h); }
+        else              { tma3(su(smem) + (uint32_t)(j * 8192), &p.mb, sBar, (kt0 + j) * 64, qt * 64, h); }
+      }
+    }
+    barWait(sBar, ph);
+    if (warp < cnt) {
+      const int kt = kt0 + warp;
+      const int kcnt = (kt * 64 + 64 <= n) ? 64 : (n - kt * 64);
+      const uint8_t* tPtr = smem + warp * 8192;
+      if (p.qBias != nullptr) {
+        half* smp = reinterpret_cast<half*>(const_cast<float*>(p.qBias));
+        for (int q = 0; q < 4; q += smpStep) {
+          const int ql = (q * 16 + 8 < qcnt) ? q * 16 + 8 : qcnt - 1;
+          for (int e = 0; e < 2; ++e) {
+            const int kl = lane * 2 + e;
+            if (kl >= kcnt) break;
+            half v;
+            if constexpr (BT) { v = *reinterpret_cast<const half*>(tPtr + kl * 128 + ((((ql >> 3) ^ (kl & 7)) << 4) + ((ql & 7) << 1))); }
+            else              { v = *reinterpret_cast<const half*>(tPtr + ql * 128 + ((((kl >> 3) ^ (ql & 7)) << 4) + ((kl & 7) << 1))); }
+            smp[((size_t)((h * 64 + qt) * 4 + q)) * 4096u + (size_t)(kt * 64 + kl)] = v;
+          }
+        }
+      }
+      if (softOnly) {
+        auto isBadH = [](uint16_t u) -> uint32_t { return ((u & 0x7fffu) > 0x7c00u) | (u == 0x7c00u); };
+        auto checkU4 = [&](uint4 v) -> uint32_t {
+          return isBadH((uint16_t)(v.x & 0xffffu)) | isBadH((uint16_t)(v.x >> 16)) |
+                 isBadH((uint16_t)(v.y & 0xffffu)) | isBadH((uint16_t)(v.y >> 16)) |
+                 isBadH((uint16_t)(v.z & 0xffffu)) | isBadH((uint16_t)(v.z >> 16)) |
+                 isBadH((uint16_t)(v.w & 0xffffu)) | isBadH((uint16_t)(v.w >> 16));
+        };
+        const int nRows = BT ? kcnt : qcnt;
+        const int nCols = BT ? qcnt : kcnt;
+        uint32_t b = 0u;
+        if (nCols == 64) {
+          const uint4* p4 = reinterpret_cast<const uint4*>(tPtr);
+          const int tot4 = nRows * 8;
+          for (int idx = lane; idx < tot4; idx += 32) b |= checkU4(p4[idx]);
+        } else {
+          const int tig = lane & 3;
+          for (int r0 = 0; r0 < nRows; r0 += 8) {
+            const int r = r0 + (lane >> 2);
+            if (r < nRows) {
+              for (int sub = 0; sub < 2; ++sub) {
+                const int colBlk = tig * 2 + sub;
+                const int col0 = colBlk * 8;
+                if (col0 >= nCols) continue;
+                const uint4 v = *reinterpret_cast<const uint4*>(tPtr + r * 128 + ((colBlk ^ (r & 7)) << 4));
+                if (col0 + 8 <= nCols) {
+                  b |= checkU4(v);
+                } else {
+                  const uint16_t* h16 = reinterpret_cast<const uint16_t*>(&v);
+                  const int rem = nCols - col0;
+                  for (int e = 0; e < rem; ++e) b |= isBadH(h16[e]);
+                }
+              }
+            }
+          }
+        }
+        if (b) localBad = 1u;
+      } else if constexpr (!BT) {
+        const int tig = lane & 3;
+        for (int r0 = 0; r0 < qcnt; r0 += 8) {
+          const int q_loc = r0 + (lane >> 2);
+          const bool qValid = (q_loc < qcnt);
+          const int c0 = tig * 2, c1 = tig * 2 + 1;
+          uint4 u0{}, u1{};
+          if (qValid) {
+            u0 = *reinterpret_cast<const uint4*>(tPtr + q_loc * 128 + ((c0 ^ (q_loc & 7)) << 4));
+            u1 = *reinterpret_cast<const uint4*>(tPtr + q_loc * 128 + ((c1 ^ (q_loc & 7)) << 4));
+          }
+          const half* h0 = reinterpret_cast<const half*>(&u0);
+          const half* h1 = reinterpret_cast<const half*>(&u1);
+          float rmx = -1e30f;
+          int hasFin = 0;
+          if (qValid) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              if (c0 * 8 + e < kcnt) {
+                const float v = __half2float(h0[e]);
+                if (isnan(v) || (isinf(v) && v > 0.f)) localBad = 1u;
+                else if (!isinf(v)) { rmx = fmaxf(rmx, v); hasFin = 1; }
+              }
+              if (c1 * 8 + e < kcnt) {
+                const float v = __half2float(h1[e]);
+                if (isnan(v) || (isinf(v) && v > 0.f)) localBad = 1u;
+                else if (!isinf(v)) { rmx = fmaxf(rmx, v); hasFin = 1; }
+              }
+            }
+          }
+          const float rmxSub = fmaxf(rmx, __shfl_xor_sync(~0u, rmx, 1));
+          const int hasFinSub = hasFin | __shfl_xor_sync(~0u, hasFin, 1);
+          float esumSub = 0.f;
+          if (qValid && hasFinSub) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              if (c0 * 8 + e < kcnt) {
+                const float v = __half2float(h0[e]);
+                if (!isnan(v) && !isinf(v)) esumSub += exp2f(v - rmxSub);
+              }
+              if (c1 * 8 + e < kcnt) {
+                const float v = __half2float(h1[e]);
+                if (!isnan(v) && !isinf(v)) esumSub += exp2f(v - rmxSub);
+              }
+            }
+          }
+          esumSub += __shfl_xor_sync(~0u, esumSub, 1);
+          const float rmxFull = fmaxf(rmxSub, __shfl_xor_sync(~0u, rmxSub, 2));
+          const int hasFinFull = hasFinSub | __shfl_xor_sync(~0u, hasFinSub, 2);
+          const float eScaled = (hasFinSub && esumSub > 0.f) ? (esumSub * exp2f(rmxSub - rmxFull)) : 0.f;
+          const float esumFull = eScaled + __shfl_xor_sync(~0u, eScaled, 2);
+          if (qValid && tig == 0) {
+            sRowLse[q_loc * rowPitch + kt] = (hasFinFull && esumFull > 0.f) ? (rmxFull + log2f(esumFull)) : -1e30f;
+          }
+        }
+      } else {
+        for (int s = 0; s < 2; ++s) {
+          const int q_loc = lane + s * 32;
+          if (q_loc >= qcnt) continue;
+          const int qBlk = q_loc >> 3, qEl = q_loc & 7;
+          float rmx = -1e30f;
+          int hasFin = 0;
+          for (int k_loc = 0; k_loc < kcnt; ++k_loc) {
+            const half hv = *reinterpret_cast<const half*>(tPtr + k_loc * 128 + (((qBlk ^ (k_loc & 7)) << 4) + (qEl << 1)));
+            const float v = __half2float(hv);
+            if (isnan(v) || (isinf(v) && v > 0.f)) localBad = 1u;
+            else if (!isinf(v)) { rmx = fmaxf(rmx, v); hasFin = 1; }
+          }
+          float esum = 0.f;
+          if (hasFin) {
+            for (int k_loc = 0; k_loc < kcnt; ++k_loc) {
+              const half hv = *reinterpret_cast<const half*>(tPtr + k_loc * 128 + (((qBlk ^ (k_loc & 7)) << 4) + (qEl << 1)));
+              const float v = __half2float(hv);
+              if (!isnan(v) && !isinf(v)) esum += exp2f(v - rmx);
+            }
+          }
+          sRowLse[q_loc * rowPitch + kt] = (hasFin && esum > 0.f) ? (rmx + log2f(esum)) : -1e30f;
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (localBad) atomicOr(&sMeta[0], 1u);
+  __syncthreads();
+
+  if (softOnly) {
+    if (tid == 0 && aux64 != nullptr) {
+      aux64[sp64::AUX_BAD_OFF + (size_t)h * 64u + (size_t)qt] = (sMeta[0] != 0u) ? 1u : 0u;
+    }
+    return;
+  }
+
+  for (int kt = warp; kt < tiles; kt += 20) {
+    float mxR = -1e30f;
+    for (int r = lane; r < qcnt; r += 32) mxR = fmaxf(mxR, sRowLse[r * rowPitch + kt]);
+    mxR = warpMax(mxR);
+    float sumR = 0.f;
+    if (mxR > -1e20f) {
+      for (int r = lane; r < qcnt; r += 32) {
+        const float v = sRowLse[r * rowPitch + kt];
+        if (v > -1e20f) sumR += exp2f(v - mxR);
+      }
+      sumR = warpSum(sumR);
+    }
+    if (lane == 0) {
+      const float massDen = (float)(qcnt > 0 ? (qcnt * 64) : 1);
+      sLse[kt] = (mxR > -1e20f && sumR > 0.f) ? (mxR + log2f(sumR / massDen + 1e-12f)) : -1e30f;
+    }
+  }
+  __syncthreads();
+
+  // Mode 2 Stage 1 (non-fast): publish per-(h, qt, kt) bias log2 LSE + per-(h, qt) bad flag to aux64.
+  if (spMode == 2) {
+    if (aux64 != nullptr) {
+      float* biasLseG = reinterpret_cast<float*>(aux64);
+      if (tid < tiles) biasLseG[((size_t)h * 64u + (size_t)qt) * 64u + (size_t)tid] = sLse[tid];
+      if (tid == 0) aux64[sp64::AUX_BAD_OFF + (size_t)h * 64u + (size_t)qt] = (sMeta[0] != 0u) ? 1u : 0u;
+    }
+    return;
+  }
+
+  // Initial 64-tile bias rank + tau mask (warp 0, two tiles per lane: t0 = lane, t1 = lane + 32).
+  if (warp == 0) {
+    const int t0 = lane, t1 = lane + 32;
+    const float v0 = (t0 < tiles) ? sLse[t0] : -1e30f;
+    const float v1 = (t1 < tiles) ? sLse[t1] : -1e30f;
+    const float gMaxLse = warpMax(fmaxf(v0, v1));
+    int rk0 = 0, rk1 = 0;
+    for (int j = 0; j < tiles; ++j) {
+      const float vj = sLse[j];
+      if (t0 < tiles) rk0 += (vj > v0) || (vj == v0 && j < t0);
+      if (t1 < tiles) rk1 += (vj > v1) || (vj == v1 && j < t1);
+    }
+    const int effK = (spK > 0) ? spK : 3;
+    const float rel0 = (t0 < tiles && v0 > -1e20f && gMaxLse > -1e20f) ? (v0 - gMaxLse) : -1e30f;
+    const float rel1 = (t1 < tiles && v1 > -1e20f && gMaxLse > -1e20f) ? (v1 - gMaxLse) : -1e30f;
+    const bool keep0 = (t0 < tiles) && ((spTau > 0.f && rel0 >= -spTau) || (rk0 < effK));
+    const bool keep1 = (t1 < tiles) && ((spTau > 0.f && rel1 >= -spTau) || (rk1 < effK));
+    uint64_t m = (uint64_t)__ballot_sync(~0u, keep0) | ((uint64_t)__ballot_sync(~0u, keep1) << 32);
+    if (spDiag & 1) m |= (1ull << qt);
+    if (spDiag & 4) {
+      if (qt > 0) m |= (1ull << (qt - 1));
+      if (qt + 1 < tiles) m |= (1ull << (qt + 1));
+    }
+    m &= fullM;
+    if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+    if (sMeta[0] != 0u || !(gMaxLse > -1e20f)) m = fullM;
+    if (lane == 0) {
+      sMeta[1] = (uint32_t)m;
+      sMeta[2] = (uint32_t)(m >> 32);
+    }
+  }
+  __syncthreads();
+
+  // Per-row tile rescue across all 64 tiles.
+  const uint64_t baseM = (uint64_t)sMeta[1] | ((uint64_t)sMeta[2] << 32);
+  if (baseM != fullM && rowTileFrac > 0.f && rowTileFrac < 1.f) {
+    uint64_t myRescue = 0ull;
+    const int t0 = lane, t1 = lane + 32;
+    for (int r = warp; r < qcnt; r += 20) {
+      const float rl0 = (t0 < tiles) ? sRowLse[r * rowPitch + t0] : -1e30f;
+      const float rl1 = (t1 < tiles) ? sRowLse[r * rowPitch + t1] : -1e30f;
+      const int badLane = ((t0 < tiles) && (isnan(rl0) || isinf(rl0))) ||
+                          ((t1 < tiles) && (isnan(rl1) || isinf(rl1)));
+      const float rowMax = warpMax(fmaxf(rl0, rl1));
+      const float w0 = (t0 < tiles && rl0 > -1e20f && rowMax > -1e20f) ? exp2f(rl0 - rowMax) : 0.f;
+      const float w1 = (t1 < tiles && rl1 > -1e20f && rowMax > -1e20f) ? exp2f(rl1 - rowMax) : 0.f;
+      const float zAll = warpSum(w0 + w1);
+      if (__any_sync(~0u, badLane) || !(rowMax > -1e20f) || !(zAll > 0.f) || isnan(zAll) || isinf(zAll)) {
+        myRescue = fullM;
+        break;
+      }
+      myRescue |= (uint64_t)__ballot_sync(~0u, (t0 < tiles) && (w0 >= rowTileFrac * zAll));
+      myRescue |= ((uint64_t)__ballot_sync(~0u, (t1 < tiles) && (w1 >= rowTileFrac * zAll)) << 32);
+    }
+    if (lane == 0 && myRescue != 0ull) {
+      atomicOr(&sMeta[3], (uint32_t)myRescue);
+      atomicOr(&sMeta[4], (uint32_t)(myRescue >> 32));
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    const uint64_t rescM = (uint64_t)sMeta[3] | ((uint64_t)sMeta[4] << 32);
+    uint64_t m = (baseM | rescM) & fullM;
+    if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+    if (spMode == 9 || ((buf[4] >> h) & 1u)) m = fullM;
+    qtMaskG[(size_t)h * 64u + (size_t)qt] = m;
+    if (blockIdx.x == 0) {
+      buf[0] = (uint32_t)spMode; buf[1] = (uint32_t)spDiag;
+      buf[2] = (uint32_t)tiles;  buf[3] = (uint32_t)p.heads;
+      buf[5] = 0u;
+      buf[6] = 0u;
+      buf[7] = sp64::MAGIC_W64;
+    }
+  }
+}
+#endif
 #endif
 
 // (claude #1247) Mode 2 stage 2 from true softmax rows: 2 queries of every 64-query tile (8, 40) of row 0 of every 4 against EVERY key, one
@@ -1321,6 +1628,15 @@ extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
     int n, int heads, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll, int poolPct, int thrPct,
     float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag);
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+extern "C" __attribute__((weak)) bool spSoftWgmmaPrealloc64(cudaStream_t stream);
+extern "C" __attribute__((weak)) bool spSoftWgmmaSelect64(
+    const void* smpPtr, const void* qPtr, const void* kPtr,
+    int qLayout, int kInfo, int kvRg4, uint32_t* spBuf, const uint32_t* aux64,
+    int n, int heads, int spDiag, int minKeep,
+    uint64_t shKey, uint64_t shAll, int poolPct, int thrPct,
+    float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag);
+#endif
 
 __device__ __forceinline__ int tkV8tOff(int r, int d, int k) {
   const int kChunk = k >> 4;

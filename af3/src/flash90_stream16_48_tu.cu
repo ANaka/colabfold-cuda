@@ -178,5 +178,51 @@ template __global__ void streamRows16_4x4K<48, true, 4328, false, false, false, 
 template __global__ void streamRows16_4x4K<48, true, 4328, false, false, true, true>(const __grid_constant__ Params p);
 template __global__ void streamRows16_4x4K<48, true, 4328, false, true, false, true>(const __grid_constant__ Params p);
 template __global__ void streamRows16_4x4K<48, true, 4328, false, true, true, true>(const __grid_constant__ Params p);
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+template __global__ void streamRows16_4x3K<48, false, 6124>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x3K<48, false, 6128>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x3K<48, false, 8128>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x3K<48, true, 6124>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x3K<48, true, 6128>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x3K<48, true, 8128>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6124, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6124, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6124, false, true, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6124, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6128, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6128, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6128, false, true, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 6128, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 8128, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 8128, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 8128, false, true, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, false, 8128, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6124, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6124, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6124, false, false, true, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, false, true, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, true, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, true, true, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6128, false, true, true, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6328, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6328, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6328, false, false, true, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6328, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 6328, false, true, true, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, false, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, false, true, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, true, false, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, true, true, false>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8128, false, true, true, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8328, false, false, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8328, false, false, true, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8328, false, true, false, true>(const __grid_constant__ Params p);
+template __global__ void streamRows16_4x4K<48, true, 8328, false, true, true, true>(const __grid_constant__ Params p);
+#endif
 }
 #endif  // AF3_ONE_UNIT

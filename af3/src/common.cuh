@@ -256,7 +256,14 @@ inline size_t stPlHeadStride(int n, size_t pairs, bool plh) {
   if (plh && (n & 7) != 0 && n >= 64 && pairs == (size_t)n * n && stPitch8On()) return (size_t)n * (size_t)((n + 7) & ~7);
   return plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3);
 }
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+#include "flash90_sp_long64.h"
+#endif
 namespace fl90 {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+inline bool spLong64Active();
+inline bool spLong64Len(int n);
+#endif
 inline LF_TLS bool PV_HACC_OFF = false;
 // (claude, 2026-12-20) THE CONFIDENCE HEAD'S LAST PAIRFORMER BLOCK TAKES MORE HEADROOM (confidence.cuh sets this around it;
 // AF3_CONF_GUARD=0: off): every half-accumulator overflow traced on real inputs (1,200-1,408 tokens, bench and two-chain, 8a2
@@ -346,6 +353,9 @@ inline int flFastMax(bool k8) {
   static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
   static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
   const int e = k8 ? e8 : e16;
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+  if (e <= 0 && spLong64Active()) return sp64::MAX_N;
+#endif
   return e > 0 ? e : (lfmath::allowApprox() ? 2048 : 1408);
 }
 // The 8-bit bound of #195 and the V^T-only tiles (one number for both: flash90 pvHaccPlan, v8tWindow): at level 2 the
@@ -482,7 +492,15 @@ inline bool kv8pEnv() { static const bool v = !(getenv("AF3_KV8P") && !atoi(gete
 // n >= 256); kv8pRoom stops loudly otherwise.
 inline bool kv8pPadEnv() { static const bool v = !(getenv("AF3_KV8P_PAD") && !atoi(getenv("AF3_KV8P_PAD"))); return v; }
 // (C367: raised default from 1408 to 2048 after Claude 16-seed 8wt6 1,838 DockQ +.049 / 0 redo & H100 SXM -18.7% sparse / -4.0% dense)
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+inline int kv8pPadMax() {
+  static const char* raw = getenv("AF3_KV8P_PAD_MAX");
+  static const int v = raw ? atoi(raw) : 2048;
+  return raw ? v : (spLong64Active() ? sp64::MAX_N : 2048);
+}
+#else
 inline int kv8pPadMax() { static const int v = getenv("AF3_KV8P_PAD_MAX") ? atoi(getenv("AF3_KV8P_PAD_MAX")) : 2048; return v; }
+#endif
 // (claude #935: from here the two fused q | k | v projections take the int8 weights of #692; 512 before)
 inline int qkv8MinL() { static const int v = getenv("AF3_QKV8_MINL") ? atoi(getenv("AF3_QKV8_MINL")) : 385; return v; }
 inline int kv8pRows(int n) { return (n + 3) & ~3; }
@@ -538,6 +556,16 @@ inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (is8 && sp8_60
 inline int spConfEnv() { static const int v = getenv("AF3_FL_SP_CONF") ? atoi(getenv("AF3_FL_SP_CONF")) : 1; return v; }
 inline int spConfMinNEnv() { static const int v = getenv("AF3_FL_SP_CONF_MINN") ? atoi(getenv("AF3_FL_SP_CONF_MINN")) : 769; return v; }
 inline int spLm64Env() { static const int v = getenv("AF3_FL_LM64") ? atoi(getenv("AF3_FL_LM64")) : 0; return v; }
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+inline bool spLong64Active() {
+  const int m = spModeEnv();
+  return sp64::enabled() && lfmath::allowSpatt() && lfmath::allowApprox2() && lfmath::allowApprox() &&
+         !PV_HACC_OFF && !PV_HACC_HOLD && (m == 1 || m == 2 || m == 9) && spLm64Env() <= 0;
+}
+inline bool spLong64Len(int n) {
+  return spLong64Active() && n >= sp64::MIN_N && n <= sp64::MAX_N;
+}
+#endif
 inline int spLm64FuseEnv() { static const int v = getenv("AF3_FL_LM64_FUSE") ? atoi(getenv("AF3_FL_LM64_FUSE")) : 1; return v; }
 inline int spLm64AlphaEnv() { static const int v = getenv("AF3_FL_LM64_ALPHA") ? atoi(getenv("AF3_FL_LM64_ALPHA")) : 50; return v; }
 inline LF_TLS const uint8_t* LM64_KV_BUF = nullptr;
@@ -629,7 +657,14 @@ inline bool streamLow(int n) { return streamLowMin() > 0 && n >= std::max(257, s
 inline bool streamLow8(int n) { return lfmath::allowApprox() && streamLow(n) && ((n - 1) & 63) >= 16; }
 inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
 inline bool s8New4(int n) { return s8NewRange(n) && (streamLow8(n) ? n >= 321 : n >= s8Lo4()); }
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+inline bool s8Q4(int n) {
+  if (spLong64Len(n) && n <= flFastMax(true) && (((n + 63) / 64) % 4 == 1)) return true;
+  return lfmath::allowApprox() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u);
+}   // (qt < 32: ChatGPT, the 32-bit mask)
+#else
 inline bool s8Q4(int n) { return lfmath::allowApprox() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
+#endif
 inline bool v8tWindow(int n, int pv8) {
   if (n > fl195Max8()) return false;   // (ChatGPT 02:28: above fl195Max8 flash runs without #195, so armV8T cannot take V^T-only tiles)
   const int qt = (n + 63) / 64;
@@ -648,7 +683,12 @@ inline bool v8tWindow(int n, int pv8) {
 // AF3_EDGE_V8T=0: edge tiles
 inline bool edgeV8T(int n) {
   static const bool on = !(getenv("AF3_EDGE_V8T") && !atoi(getenv("AF3_EDGE_V8T")));
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+  const bool nOk = (n > 448 && n <= 1408) || (spLong64Len(n) && n <= flFastMax(true));
+  return on && nOk && (n & 63) >= 1 && (n & 63) <= 16 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && kv8pOn(n) && v8tWindow(n, 4);
+#else
   return on && n > 448 && n <= 1408 && (n & 63) >= 1 && (n & 63) <= 16 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && kv8pOn(n) && v8tWindow(n, 4);
+#endif
 }
 // (#721, the 16-bit half: the Blk32K tiles - level 2: from 1,300 tokens - are not written by edge tiles either. AF3_EDGE_B32=0)
 inline bool edgeB32(int n) {
