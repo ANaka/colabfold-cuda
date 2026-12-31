@@ -1025,6 +1025,9 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
+#if LF_FL_SP_DYN
+    fl90::SP_DYN_LAUNCHES = 0; fl90::SP_LIST_HITS = 0;
+#endif
     fl90::SPARSE_TRUNK_PASSES = 0; fl90::SPARSE_TRUNK_TOTAL = lastPass + 1; fl90::SPARSE_TRUNK_REASON = "none";
     // (--spatt is the one permission. --toma alone stays dense as before; --spatt --toma allows both on eligible shapes - what an
     //  explicit AF3_FL_SP_MODE or AF3_TOMA_WITH_SPARSE=1 did under --toma. AF3_FL_SP_MODE=0 still forces dense.)
@@ -1573,6 +1576,10 @@ static int foldMain(int argc, char** argv) {
       fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d calls=%u lm64=%u lm64_qkvg=%u plain_sparse=%u dense=%u\n",
               t.n, fl90::spModeEnv(), fl90::spLm64Env(),
               fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
+#if LF_FL_SP_DYN
+      fprintf(stderr, "[FL_SP_DYN_TRACE] dyn_launches=%u list_hits=%u\n",
+              fl90::SP_DYN_LAUNCHES, fl90::SP_LIST_HITS);
+#endif
       const uint32_t* spTraceBuf = fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev();
       if (spTr >= 2 && fl90::SPARSE_CALLS && spTraceBuf) {
         uint32_t hHdr[16] = {};
@@ -2447,6 +2454,9 @@ static int foldMain(int argc, char** argv) {
                               nConfBlocks == t.n && t.n >= fl90::spConfMinNEnv() && t.n <= fl90::flFastMax(!proc().noFp8);
       if (useConfP8) triP8BeginConf(true, t.n, wantConfSp ? (int)cn - 1 : 0);     // (AF3_CONF_TCI8 only where the sparse confidence head runs)
       const unsigned confSpCalls0 = fl90::SPARSE_CALLS;
+#if LF_FL_SP_DYN
+      const unsigned confSpDyn0 = fl90::SP_DYN_LAUNCHES, confSpList0 = fl90::SP_LIST_HITS;
+#endif
       if (wantConfSp) {
         (void)fl90::spBufDev();
         if (fl90::spReuse()) {
@@ -2521,6 +2531,10 @@ static int foldMain(int argc, char** argv) {
         if (getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
           fprintf(stderr, "[FL_SP_CONF_TRACE] n=%d conf_sp_calls=%u conf_tci8=%d\n",
                   t.n, fl90::SPARSE_CALLS - confSpCalls0, (int)(useConfP8 && confTci8Env() > 0));
+#if LF_FL_SP_DYN
+          fprintf(stderr, "[FL_SP_DYN_CONF_TRACE] dyn_launches=%u list_hits=%u\n",
+                  fl90::SP_DYN_LAUNCHES - confSpDyn0, fl90::SP_LIST_HITS - confSpList0);
+#endif
         }
       }
       if (useConfGraph) releaseConcatCopies();

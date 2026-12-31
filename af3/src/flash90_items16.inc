@@ -13,6 +13,12 @@
     if constexpr (P8) {
       const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
       int item;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+      if (DYN_T && dynOn) {
+        item = dynItem;
+        if ((unsigned)item >= (unsigned)p.items) return false;
+      } else
+#endif
       if (k < p.fullWaves) {
         const int rm = (int)p.rotMode;
         const uint32_t t = (uint32_t)(c + k * rm);
@@ -38,8 +44,13 @@
     }
     if constexpr (SPLIT) {
       if constexpr (QUAD_Q6) {
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        const int item = (DYN_T && dynOn) ? dynItem : (c + k * G);
+        if ((unsigned)item >= (unsigned)p.items) return false;
+#else
         const int item = c + k * G;
         if (item >= p.items) return false;
+#endif
         const uint32_t grp = (uint32_t)(item >> 2);
         const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, p.invH);
         // (#1256, ChatGPT's deal + fable's test: G is a multiple of 4 here, so item & 3 gave every CTA ONE query quarter for the whole
@@ -48,10 +59,20 @@
         h = (int)grp - rg * heads; row0 = rg * 4; q0 = ((SPARSE ? (item - rg) : item) & 3) * (4 * BQ); isPair = false;
         return true;
       }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+      if constexpr (DYN_T) { if (dynOn) return split16ItemDyn(p, dynItem, heads, q0, row0, h, isPair); }
+#endif
       return split16Item(p, k, c, G, heads, q0, row0, h, isPair);
     }
     uint32_t grp;
     int qi;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+    if (DYN_T && dynOn) {
+      if ((unsigned)dynItem >= (unsigned)p.items) return false;
+      grp = __umulhi((uint32_t)dynItem + 1u, p.invQ);
+      qi = dynItem - (int)grp * qtp;
+    } else
+#endif
     if (k < p.tailP) {
       const int rm = (int)p.rotMode;
       const uint32_t t = (uint32_t)(c + k * rm);

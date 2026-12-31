@@ -883,7 +883,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   constexpr int O_Q = O_ONES + 2048;               // 174080
   constexpr int O_BARS = O_Q + QSLOTS * Q_TRIPLE;  // 206848
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8; // 206912 <= 232448
+#if LF_FL_SP_DYN
+  constexpr bool DYN_T = SPARSE && !LIST;
+  static_assert(((TOTAL_B + 15) & ~15) + (SPARSE ? 64 : 0) + (LIST ? 512 : (DYN_T ? 32 : 0)) <= 232448, "streamRows8_4x4K smem");
+#else
   static_assert(TOTAL_B + (SPARSE ? 64 : 0) + (LIST ? 512 : 0) <= 232448, "streamRows8_4x4K smem");
+#endif
   constexpr int V8_BUF = 40 * 64;                  // (PV8) a warpgroup's e4m3 [40][64] V tile, 2 per warpgroup
   constexpr int O_V8 = (TOTAL_B + 1023) / 1024 * 1024;
   static_assert(!PV8 || V8T || O_V8 + 8 * V8_BUF <= 232448, "streamRows8_4x4K PV8 smem");
@@ -893,6 +898,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
   uint32_t* spMeta = reinterpret_cast<uint32_t*>(smem + ((TOTAL_B + 15) & ~15));
+#if LF_FL_SP_DYN
+  [[maybe_unused]] uint64_t* dynFull = DYN_T ? reinterpret_cast<uint64_t*>(spMeta + 16) : nullptr;
+#endif
   auto rdSpMeta = [&](int slot) __attribute__((always_inline)) -> uint32_t {
     uint32_t v;
     asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(su(spMeta + slot)));
@@ -918,6 +926,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, MULTI_PROD ? 2 : 1); barInit(empty + s, 16); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
+#if LF_FL_SP_DYN
+    if constexpr (DYN_T && MULTI_PROD) { for (int s = 0; s < 4; ++s) barInit(dynFull + s, 1); }
+#endif
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? true : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
@@ -962,6 +973,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     __syncthreads();
     jobs = j;
   }
+#if LF_FL_SP_DYN
+  int dynItem = 0;
+  bool dynOn = false;
+  if constexpr (DYN_T) dynOn = (p.spDynTicket != nullptr);
+  (void)dynItem; (void)dynOn;
+#endif
 #include "flash90_items8.inc"
   auto itemMask = [&](int k, int q0, int row0, int h, bool isPair) __attribute__((always_inline)) -> uint32_t {
     if constexpr (LIST) return jobs[64 + k]; else return getItemMask(q0, row0, h, isPair);
@@ -988,7 +1005,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       if (pt == 0) {
         uint32_t u = 0; int kvPre = 0;
         int q0, row0, h; bool isPair;
+#if LF_FL_SP_DYN
+        for (int k = 0; ; ++k) {
+          if constexpr (DYN_T) {
+            if (dynOn) {
+              const int dr = k & 3;
+              barWait(dynFull + dr, (uint32_t)((k >> 2) & 1));
+              dynItem = (int)rdSpMeta(8 + dr);
+            }
+          }
+          if (!itemAt(k, q0, row0, h, isPair)) break;
+#else
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
+#endif
           const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
           uint32_t spRem0 = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
@@ -1064,7 +1093,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t u = 0; int kvPre = 0;
         int q0, row0, h; bool isPair;
         constexpr uint32_t kvBytes = (uint32_t)K_BLK + V_TX;   // (one box; a P8 pair stage brings two)
+#if LF_FL_SP_DYN
+        for (int k = 0; ; ++k) {
+          if constexpr (DYN_T) {
+            if (dynOn) {
+              const int dr = k & 3;
+              barWait(dynFull + dr, (uint32_t)((k >> 2) & 1));
+              dynItem = (int)rdSpMeta(8 + dr);
+            }
+          }
+          if (!itemAt(k, q0, row0, h, isPair)) break;
+#else
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
+#endif
           uint32_t spRem32 = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
             if (spLmCfg && spRem32 != spFullM) {
@@ -1128,8 +1169,32 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         // (fable #664c: packed Q is read once, by this CTA only - first out of L2, so the re-read planes stay)
         const bool hintQ = qHintK;
         uint64_t polQ = 0; if (hintQ) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ));
+#if LF_FL_SP_DYN
+        for (int k = 0; ; ++k) {
+          const int qs = QSLOTS == 2 ? (k & 1) : 0;
+          if constexpr (DYN_T) {
+            if (dynOn) {
+              dynItem = (int)atomicAdd(p.spDynTicket, 1u);
+              const bool ok = itemAt(k, q0, row0, h, isPair);
+              const int dr = k & 3;
+              wrSpMeta(8 + dr, ok ? (uint32_t)dynItem : 0x7fffffffu);
+              barArrive(dynFull + dr);
+              if (!ok) {
+                if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
+                wrSpMeta(2 + qs, 0x7fffffffu);
+                barExpect(qFull + qs, 0u);
+                break;
+              }
+            } else {
+              if (!itemAt(k, q0, row0, h, isPair)) break;
+            }
+          } else {
+            if (!itemAt(k, q0, row0, h, isPair)) break;
+          }
+#else
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
           const int qs = QSLOTS == 2 ? (k & 1) : 0;
+#endif
           const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
           if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
           if constexpr (SPARSE) {
@@ -1137,6 +1202,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             const bool useLm = spLmCfg && (mTmp != spFullM);
             wrSpMeta(qs, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
             wrSpMeta(4 + qs, useLm ? mTmp : 0u);
+#if LF_FL_SP_DYN
+            if constexpr (DYN_T) if (dynOn) wrSpMeta(2 + qs, (uint32_t)dynItem);
+#endif
           }
           barExpect(qFull + qs, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
           tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,          row0 + h * qHpK);
@@ -1161,8 +1229,28 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t qDst0 = su(smem) + O_Q;
       const bool hintQ1 = qHintK;   // (fable #664c, as in the multi-producer path)
       uint64_t polQ1 = 0; if (hintQ1) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ1));
+#if LF_FL_SP_DYN
+      for (int k = 0; ; ++k) {
+        const int qs = QSLOTS == 2 ? (k & 1) : 0;
+        if constexpr (DYN_T) {
+          if (dynOn) {
+            dynItem = (int)atomicAdd(p.spDynTicket, 1u);
+            if (!itemAt(k, q0, row0, h, isPair)) {
+              if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
+              wrSpMeta(2 + qs, 0x7fffffffu);
+              barExpect(qFull + qs, 0u);
+              break;
+            }
+          } else {
+            if (!itemAt(k, q0, row0, h, isPair)) break;
+          }
+        } else {
+          if (!itemAt(k, q0, row0, h, isPair)) break;
+        }
+#else
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         const int qs = QSLOTS == 2 ? (k & 1) : 0;
+#endif
         const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
         if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
         uint32_t spRem1 = 0u;
@@ -1171,6 +1259,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const bool useLm = spLmCfg && (spRem1 != spFullM);
           wrSpMeta(qs, (((uint32_t)__popc(spRem1) + (useLm ? 1u : 0u)) << 1) | ((spRem1 >> (tiles - 1)) & 1u));
           wrSpMeta(4 + qs, useLm ? spRem1 : 0u);
+#if LF_FL_SP_DYN
+          if constexpr (DYN_T) if (dynOn) wrSpMeta(2 + qs, (uint32_t)dynItem);
+#endif
         }
         barExpect(qFull + qs, ((!P8 && isPair) || isTri(isPair, q0)) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
         tma3H(hintQ1, polQ1, qDst,          &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,      row0 + h * qHpK);
@@ -1348,11 +1439,31 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
   };
   int q0, row0, h; bool isPair;
+#if LF_FL_SP_DYN
+  for (int k = 0; ; ++k) {
+    const int qs = QSLOTS == 2 ? (k & 1) : 0;
+    const uint64_t qSlotOff = QSLOTS == 2 ? (uint64_t)((uint32_t)__shfl_sync(~0u, qs, 0) * ((uint32_t)Q_TRIPLE >> 4)) : 0ull;   // (address field, 16 B units)
+    const uint64_t qd0 = qd0s + qSlotOff, qdBS0 = qdBS0s + qSlotOff;
+    if constexpr (DYN_T) {
+      if (dynOn) {
+        barWait(qFull + qs, (uint32_t)((k / QSLOTS) & 1));
+        dynItem = (int)__shfl_sync(~0u, rdSpMeta(2 + qs), 0);
+        if (!itemAt(k, q0, row0, h, isPair)) break;
+      } else {
+        if (!itemAt(k, q0, row0, h, isPair)) break;
+        barWait(qFull + qs, (uint32_t)((k / QSLOTS) & 1));
+      }
+    } else {
+      if (!itemAt(k, q0, row0, h, isPair)) break;
+      barWait(qFull + qs, (uint32_t)((k / QSLOTS) & 1));
+    }
+#else
   for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
     const int qs = QSLOTS == 2 ? (k & 1) : 0;
     const uint64_t qSlotOff = QSLOTS == 2 ? (uint64_t)((uint32_t)__shfl_sync(~0u, qs, 0) * ((uint32_t)Q_TRIPLE >> 4)) : 0ull;   // (address field, 16 B units)
     const uint64_t qd0 = qd0s + qSlotOff, qdBS0 = qdBS0s + qSlotOff;
     barWait(qFull + qs, (uint32_t)((k / QSLOTS) & 1));
+#endif
     auto loadSpCnt = [&]() __attribute__((always_inline)) -> int {
       if constexpr (!SPARSE) return tiles;
       return (int)(__shfl_sync(~0u, rdSpMeta(qs), 0) >> 1);
@@ -2082,6 +2193,10 @@ __global__ void __launch_bounds__(64) itemTable8K(const __grid_constant__ Params
 #if LF_FL90
   constexpr bool ROW_HEADS = true;
   LF_ITEM8_NAMES
+#if LF_FL_SP_DYN
+  constexpr bool DYN_T = false, dynOn = false; constexpr int dynItem = 0;
+  (void)DYN_T; (void)dynOn; (void)dynItem;
+#endif
   const int G = (int)gridDim.x;
 #include "flash90_items8.inc"
   const int k = threadIdx.x, c0 = (int)blockIdx.x;
@@ -2103,6 +2218,10 @@ __global__ void __launch_bounds__(640) itemPlan8K(const __grid_constant__ Params
   uint32_t* slot = slots + (size_t)ids[blockIdx.x] * SP_SLOT_WORDS;
   Params p = pIn; p.qBias = reinterpret_cast<const float*>(slot);
   LF_ITEM8_NAMES
+#if LF_FL_SP_DYN
+  constexpr bool DYN_T = false, dynOn = false; constexpr int dynItem = 0;
+  (void)DYN_T; (void)dynOn; (void)dynItem;
+#endif
 #include "flash90_items8.inc"
   (void)itemAt;
   itemPlanBody(M, table, slot, G, [&](uint32_t d) -> uint32_t {

@@ -13,6 +13,20 @@
     const int c = (int)blockIdx.x;
     if constexpr (EXP_FMA == 28) {
       // DANIAL (@Danialgharaie): 19 query tiles per four rows = four quads and a triple (grid coprime to 5, R2UR=2).
+#if LF_FL_SP_DYN
+      if constexpr (DYN_T) {
+        if (dynOn) {
+          if ((unsigned)dynItem >= (unsigned)p.items) return false;
+          const int g = (int)((unsigned)dynItem / 5u);
+          const int qi = dynItem - 5 * g;
+          const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
+          h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
+          isPair = qi == 4;
+          q0 = qi * 4 * BQ;
+          return true;
+        }
+      }
+#endif
       const int raw = k * G + c;
       if (raw >= p.items) return false;
       int g, qi;
@@ -36,6 +50,12 @@
     if constexpr (P8T) {
       const int qF = qt1 / 4, nQ = 2 * (qF - 1), per = nQ + 3;
       int grp, kd;
+#if LF_FL_SP_DYN
+      if (DYN_T && dynOn) {
+        if ((unsigned)dynItem >= (unsigned)p.items) return false;
+        grp = (int)__umulhi((uint32_t)dynItem + 1u, p.invQ); kd = dynItem - per * grp;
+      } else
+#endif
       if (p.tailHA == 0) {
         int item;
         if (k < p.fullWaves) {
@@ -76,6 +96,12 @@
     if constexpr (P8) {
       const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
       int item;
+#if LF_FL_SP_DYN
+      if (DYN_T && dynOn) {
+        item = dynItem;
+        if ((unsigned)item >= (unsigned)p.items) return false;
+      } else
+#endif
       if (k < p.fullWaves) {
         const int rm = (int)p.rotMode;
         const uint32_t t = (uint32_t)(c + k * rm);
@@ -113,6 +139,19 @@
       return true;
     }
     if constexpr (SPLIT) {
+#if LF_FL_SP_DYN
+      if constexpr (DYN_T) {
+        if (dynOn) {
+          if (!split16ItemDyn(p, dynItem, heads, q0, row0, h, isPair)) return false;
+          if (heads == 4 && qOrdK) {
+            const int g = row0 + h;
+            const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
+            h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
+          }
+          return true;
+        }
+      }
+#endif
       if (!split16Item(p, k, c, G, heads, q0, row0, h, isPair)) return false;
       if (heads == 4 && qOrdK) {
         const int g = row0 + h;
@@ -130,6 +169,13 @@
     }
     uint32_t grp;
     int qi;
+#if LF_FL_SP_DYN
+    if (DYN_T && dynOn) {
+      if ((unsigned)dynItem >= (unsigned)p.items) return false;
+      grp = __umulhi((uint32_t)dynItem + 1u, p.invQ);
+      qi = dynItem - (int)grp * qtp;
+    } else
+#endif
     if (k < p.tailP) {
       const int rm = (int)p.rotMode;
       const uint32_t t = (uint32_t)(c + k * rm);

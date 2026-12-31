@@ -81,6 +81,152 @@ inline float* spSmpDev() {
   return d;
 }
 inline int spQkScalePctEnv() { static const int v = getenv("AF3_FL_SP_QK_SCALE_PCT") ? atoi(getenv("AF3_FL_SP_QK_SCALE_PCT")) : 100; return v; }
+#if LF_FL_SP_DYN
+// Opt-in bit-exact dynamic atomic-ticket work-stealing for sparse Hopper streamRows kernels.
+// Default-OFF at compile time (LF_FL_SP_DYN=0, LF_FL_SP_DYN_ENV=0, LF_FL_SP_DYN_16=0).
+inline LF_TLS unsigned SP_DYN_LAUNCHES = 0;
+inline LF_TLS unsigned SP_LIST_HITS = 0;
+inline bool spDynEnabled() {
+#if LF_FL_SP_DYN_ENV
+  static const bool v = !(getenv("AF3_FL_SP_DYN") && !atoi(getenv("AF3_FL_SP_DYN")));
+  return v;
+#else
+  return true;
+#endif
+}
+template <class Ops>
+struct SpDynTicketPool {
+  static constexpr int MAX_DEVS = 16;
+  static constexpr size_t TICKET_BYTES = 256;   // dedicated L2 cache sector (zero false sharing with spBuf[0..15])
+  uint32_t* dTicket[MAX_DEVS] = {};
+  bool inited[MAX_DEVS] = {};
+  bool hooked = false;
+
+  void registerHookOnce(Ops& ops) {
+    if (!hooked) {
+      ops.addForgetHook([this, ops]() mutable {
+        const int fe = this->forget(ops);
+        if (fe != Ops::SUCCESS) ops.onForgetError(fe);
+      });
+      hooked = true;
+    }
+  }
+  int prepare(Ops& ops, typename Ops::Stream stream) {
+    int dev = 0;
+    int err = ops.getDevice(&dev);
+    if (err != Ops::SUCCESS) return err;
+    if (dev < 0 || dev >= MAX_DEVS) return Ops::ERR_INVALID_DEV;
+    if (inited[dev] && dTicket[dev] != nullptr) return Ops::SUCCESS;
+    bool capturing = false;
+    err = ops.isCapturing(stream, &capturing);
+    if (err != Ops::SUCCESS) return err;
+    if (capturing) return Ops::ERR_CAPTURE;     // NEVER call cudaMalloc inside CUDA Graph capture
+    registerHookOnce(ops);
+    uint32_t* d = nullptr;
+    err = ops.mallocDev(&d, TICKET_BYTES);
+    if (err != Ops::SUCCESS || d == nullptr) return (err != Ops::SUCCESS) ? err : Ops::ERR_OOM;
+    err = ops.memsetAsync(d, 0, sizeof(uint32_t), stream);
+    if (err != Ops::SUCCESS) {
+      (void)ops.freeDev(d);
+      return err;
+    }
+    dTicket[dev] = d;
+    inited[dev] = true;
+    return Ops::SUCCESS;
+  }
+  int arm(Ops& ops, typename Ops::Stream stream, uint32_t** outTicket) {
+    *outTicket = nullptr;
+    int dev = 0;
+    int err = ops.getDevice(&dev);
+    if (err != Ops::SUCCESS) return err;
+    if (dev < 0 || dev >= MAX_DEVS) return Ops::ERR_INVALID_DEV;
+    if (!inited[dev] || dTicket[dev] == nullptr) {
+      err = prepare(ops, stream);
+      if (err != Ops::SUCCESS) return err;
+    }
+    err = ops.memsetAsync(dTicket[dev], 0, sizeof(uint32_t), stream);
+    if (err != Ops::SUCCESS) return err;
+    *outTicket = dTicket[dev];
+    return Ops::SUCCESS;
+  }
+  int forget(Ops& ops) {
+    int firstErr = Ops::SUCCESS;
+    int curDev = -1;
+    const int ge = ops.getDevice(&curDev);
+    const bool haveCur = (ge == Ops::SUCCESS);
+    if (!haveCur) firstErr = ge;
+    for (int d = 0; d < MAX_DEVS; ++d) {
+      if (!dTicket[d]) { inited[d] = false; continue; }
+      const bool needSwitch = haveCur && curDev != d;
+      bool switched = false;
+      if (needSwitch) {
+        const int se = ops.setDevice(d);
+        if (se == Ops::SUCCESS) switched = true;
+        else if (firstErr == Ops::SUCCESS) firstErr = se;
+      }
+      if (!needSwitch || switched) {
+        const int fe = ops.freeDev(dTicket[d]);
+        if (fe != Ops::SUCCESS && firstErr == Ops::SUCCESS) firstErr = fe;
+      }
+      if (switched) {
+        const int re = ops.setDevice(curDev);
+        if (re != Ops::SUCCESS && firstErr == Ops::SUCCESS) firstErr = re;
+      }
+      dTicket[d] = nullptr;
+      inited[d] = false;
+    }
+    return firstErr;
+  }
+};
+[[noreturn]] inline void spDynFail(const char* what, int err) {
+  fprintf(stderr, "%s: %s\n", what, cudaGetErrorString((cudaError_t)err));
+  lfExit(1);
+}
+struct CudaSpDynOps {
+  using Stream = cudaStream_t;
+  static constexpr int SUCCESS = (int)cudaSuccess;
+  static constexpr int ERR_INVALID_DEV = (int)cudaErrorInvalidDevice;
+  static constexpr int ERR_CAPTURE = (int)cudaErrorStreamCaptureUnsupported;
+  static constexpr int ERR_OOM = (int)cudaErrorMemoryAllocation;
+  int getDevice(int* dev) const { return (int)cudaGetDevice(dev); }
+  int setDevice(int dev) const { return (int)cudaSetDevice(dev); }
+  int isCapturing(cudaStream_t s, bool* cap) const {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    const cudaError_t e = cudaStreamIsCapturing(s, &st);
+    if (e != cudaSuccess) return (int)e;
+    *cap = (st != cudaStreamCaptureStatusNone);
+    return (int)cudaSuccess;
+  }
+  int mallocDev(uint32_t** p, size_t bytes) const { return (int)lfMalloc(p, bytes); }
+  int freeDev(uint32_t* p) const { return (int)lfFree(p); }
+  int memsetAsync(uint32_t* p, int v, size_t bytes, cudaStream_t s) const {
+    return (int)cudaMemsetAsync(p, v, bytes, s);
+  }
+  void addForgetHook(std::function<void()> fn) const { FORGET_HOOKS.push_back(std::move(fn)); }
+  void onForgetError(int err) const { spDynFail("flash90: spDynTicket free failed", err); }
+};
+inline SpDynTicketPool<CudaSpDynOps>& spDynPool() {
+  static LF_TLS SpDynTicketPool<CudaSpDynOps> pool;
+  return pool;
+}
+inline void spDynPrepare() {
+  if (!spDynEnabled()) return;
+  CudaSpDynOps ops;
+  const int err = spDynPool().prepare(ops, STREAM);
+  if (err != CudaSpDynOps::SUCCESS) spDynFail("flash90: spDynTicket prepare failed", err);
+}
+inline void spDynArm(Params& ps, bool is8) {
+  ps.spDynTicket = nullptr;
+  if (!spDynEnabled()) return;
+  if ((trunkPdlMask(is8, ps.n) & (1 << 3)) != 0) return;
+  CudaSpDynOps ops;
+  uint32_t* tk = nullptr;
+  const int err = spDynPool().arm(ops, STREAM, &tk);
+  if (err != CudaSpDynOps::SUCCESS) spDynFail("flash90: spDynTicket arm failed", err);
+  ps.spDynTicket = tk;
+  ++SP_DYN_LAUNCHES;
+}
+#endif
 inline uint32_t* spBufDev() {
   static LF_TLS uint32_t* d = nullptr;
   // Deterministic pre-capture 1,048,640 B scratch ((16 + 512 * 16 * 32) * sizeof(uint32_t), covers n <= 2048, H <= 16):
@@ -89,6 +235,9 @@ inline uint32_t* spBufDev() {
   //   mode 2 (per-rg4)   : buf + 16 holds itemMask[(g * heads + h) * 32 + qt] (g = row0 >> 2 < 512, H <= 16, qt < 32)
   constexpr size_t kSpBufBytes = (size_t)(16u + 512u * 16u * 32u) * sizeof(uint32_t);   // 1,048,640 B
   if (!d) { CK(cudaMalloc(&d, kSpBufBytes)); CK(cudaMemset(d, 0, (size_t)64)); }
+#if LF_FL_SP_DYN
+  spDynPrepare();
+#endif
   return d;
 }
 // (claude #1245: chains shorter than AF3_FL_SP_SHORT tokens - peptides, oligonucleotides, ligands - are averaged away in the selector's
@@ -164,6 +313,9 @@ inline uint32_t* spSlotBase() {
 inline uint32_t* spCurDev() { return (spReuse() && SP_SLOT >= 0) ? (spSlotBase() + (size_t)SP_SLOT * SP_SLOT_WORDS) : spBufDev(); }
 inline LF_TLS bool SP_LIST_RESET = false;      // (the lists of the fold before are void: splist below)
 inline void spFoldReset() {
+#if LF_FL_SP_DYN
+  spDynPrepare();
+#endif
   if (!spReuse()) return;
   (void)spSlotBase();
   SP_SLOT = -1;
@@ -308,6 +460,9 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
   SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_LM64_QKVG_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
+#if LF_FL_SP_DYN
+  SP_DYN_LAUNCHES = 0; SP_LIST_HITS = 0;
+#endif
   V8T_MISS = false;
   void* vp = nullptr;
   CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
@@ -1900,6 +2055,9 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
         constexpr size_t SMEM_SP = SMEM + 64;
         static LF_TLS bool readySp = false;
         if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        spDynArm(ps, false);
+#endif
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
         return;
@@ -1909,6 +2067,9 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
         constexpr size_t SMEM_SP = SMEM + 64;
         static LF_TLS bool readySpN = false;
         if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        spDynArm(ps, false);
+#endif
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
         return;
@@ -2040,6 +2201,9 @@ template <int LAST, bool RHV, int EXPF, bool SPLIT, bool BTV, bool HPV, bool QPV
     if (!lk) return false;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(lk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem + 512))); ready = true; }
+#if LF_FL_SP_DYN
+    ++SP_LIST_HITS;
+#endif
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), lk, dim3((unsigned)grid), dim3(640), smem + 512, ps);
     return true;
   }
@@ -2070,19 +2234,36 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
         auto kernel = streamRows16_4x4K<LAST, true, flFz(decltype(efTag)::value) + 2000, true, BTV, false, QPV>;
         constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        constexpr size_t SMEM_SP_DYN = SMEM + 96;
+        static LF_TLS bool readySp = false;
+        if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+        if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+        if (splist::run16<LAST, true, flFz(decltype(efTag)::value) + 2000, true, BTV, false, QPV>(ps, sms, SMEM_SP)) return;
+        spDynArm(ps, false);
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
         static LF_TLS bool readySp = false;
         if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
         if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
         if (splist::run16<LAST, true, flFz(decltype(efTag)::value) + 2000, true, BTV, false, QPV>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
         return;
       }
       if constexpr (decltype(efTag)::value == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
         auto kernel = streamRows16_4x4K<LAST, true, flFz(decltype(efTag)::value) + 4000, true, BTV, false, QPV>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        constexpr size_t SMEM_SP = SMEM + 96;
+#else
         constexpr size_t SMEM_SP = SMEM + 64;
+#endif
         static LF_TLS bool readySpN = false;
         if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
         if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        spDynArm(ps, false);
+#endif
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         return;
       }
@@ -2134,19 +2315,36 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, RHV, flFz(decltype(efTag)::value) + 2000, false, BTV, false, decltype(qpkTag)::value>;
               constexpr size_t SMEM_SP = SMEM_P8 + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP_DYN = SMEM_P8 + 96;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+              if constexpr (BTV) ++BIAST16_LAUNCHES;
+              if (splist::run16<LAST, RHV, flFz(decltype(efTag)::value) + 2000, false, BTV, false, decltype(qpkTag)::value>(ps, sms, SMEM_SP)) return;
+              spDynArm(ps, false);
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               if constexpr (BTV) ++BIAST16_LAUNCHES;
               if (splist::run16<LAST, RHV, flFz(decltype(efTag)::value) + 2000, false, BTV, false, decltype(qpkTag)::value>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
               return;
             }
             if constexpr (decltype(efTag)::value == 30) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, RHV, flFz(decltype(efTag)::value) + 4000, false, BTV, false, decltype(qpkTag)::value>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP = SMEM_P8 + 96;
+#else
               constexpr size_t SMEM_SP = SMEM_P8 + 64;
+#endif
               static LF_TLS bool readySpN = false;
               if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
               if constexpr (BTV) ++BIAST16_LAUNCHES;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              spDynArm(ps, false);
+#endif
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2192,19 +2390,36 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, false, flFz(EF) + 2000, false, true, false, decltype(qpkTag)::value>;
               constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP_DYN = SMEM + 96;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+              ++BIAST16_LAUNCHES;
+              if (splist::run16<LAST, false, flFz(EF) + 2000, false, true, false, decltype(qpkTag)::value>(ps, sms, SMEM_SP)) return;
+              spDynArm(ps, false);
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               ++BIAST16_LAUNCHES;
               if (splist::run16<LAST, false, flFz(EF) + 2000, false, true, false, decltype(qpkTag)::value>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
               return;
             }
             if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, false, flFz(EF) + 4000, false, true, false, decltype(qpkTag)::value>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP = SMEM + 96;
+#else
               constexpr size_t SMEM_SP = SMEM + 64;
+#endif
               static LF_TLS bool readySpN = false;
               if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
               ++BIAST16_LAUNCHES;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              spDynArm(ps, false);
+#endif
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2236,19 +2451,36 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, true, HPV, QPV>;
               constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP_DYN = SMEM + 96;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+              ++BIAST16_LAUNCHES;
+              if (splist::run16<LAST, true, flFz(EF) + 2000, false, true, HPV, QPV>(ps, sms, SMEM_SP)) return;
+              spDynArm(ps, false);
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               ++BIAST16_LAUNCHES;
               if (splist::run16<LAST, true, flFz(EF) + 2000, false, true, HPV, QPV>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
               return;
             }
             if constexpr (EF == 28 || EF == 228) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, true, HPV, QPV>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP = SMEM + 96;
+#else
               constexpr size_t SMEM_SP = SMEM + 64;
+#endif
               static LF_TLS bool readySpN = false;
               if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
               ++BIAST16_LAUNCHES;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              spDynArm(ps, false);
+#endif
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2280,17 +2512,33 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, false, true, true>;
               constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP_DYN = SMEM + 96;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+              if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, true, true>(ps, sms, SMEM_SP)) return;
+              spDynArm(ps, false);
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, true, true>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
               return;
             }
             if constexpr (EF == 228) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, false, true, true>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP = SMEM + 96;
+#else
               constexpr size_t SMEM_SP = SMEM + 64;
+#endif
               static LF_TLS bool readySpN = false;
               if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              spDynArm(ps, false);
+#endif
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2310,17 +2558,33 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, false, false, true>;
               constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP_DYN = SMEM + 96;
+              static LF_TLS bool readySp = false;
+              if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+              if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, false, true>(ps, sms, SMEM_SP)) return;
+              spDynArm(ps, false);
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, false, true>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
               return;
             }
             if constexpr (EF == 228) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
               auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, false, false, true>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              constexpr size_t SMEM_SP = SMEM + 96;
+#else
               constexpr size_t SMEM_SP = SMEM + 64;
+#endif
               static LF_TLS bool readySpN = false;
               if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              spDynArm(ps, false);
+#endif
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2345,17 +2609,33 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
             auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 2000, false, false, true>;
             constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            constexpr size_t SMEM_SP_DYN = SMEM + 96;
+            static LF_TLS bool readySp = false;
+            if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+            if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, true, false>(ps, sms, SMEM_SP)) return;
+            spDynArm(ps, false);
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
             static LF_TLS bool readySp = false;
             if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
             if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, true, false>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
             return;
           }
           if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
             auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, false, true>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            constexpr size_t SMEM_SP = SMEM + 96;
+#else
             constexpr size_t SMEM_SP = SMEM + 64;
+#endif
             static LF_TLS bool readySpN = false;
             if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            spDynArm(ps, false);
+#endif
             trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
             return;
           }
@@ -2379,17 +2659,33 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
             auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(EF) + 2000, false, false, false, true>;
             constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            constexpr size_t SMEM_SP_DYN = SMEM + 96;
+            static LF_TLS bool readySp = false;
+            if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+            if (splist::run16<LAST, decltype(rhTag)::value, flFz(EF) + 2000, false, false, false, true>(ps, sms, SMEM_SP)) return;
+            spDynArm(ps, false);
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
             static LF_TLS bool readySp = false;
             if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
             if (splist::run16<LAST, decltype(rhTag)::value, flFz(EF) + 2000, false, false, false, true>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
             return;
           }
           if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
             auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(EF) + 4000, false, false, false, true>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            constexpr size_t SMEM_SP = SMEM + 96;
+#else
             constexpr size_t SMEM_SP = SMEM + 64;
+#endif
             static LF_TLS bool readySpN = false;
             if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            spDynArm(ps, false);
+#endif
             trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
             return;
           }
@@ -2412,17 +2708,33 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       if (ps.qBias != nullptr && flFrozen16(ps, true, true)) {
         auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 2000>;
         constexpr size_t SMEM_SP = SMEM + 64;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        constexpr size_t SMEM_SP_DYN = SMEM + 96;
+        static LF_TLS bool readySp = false;
+        if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP_DYN)); readySp = true; }
+        if (splist::run16<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 2000, false, false, false, false>(ps, sms, SMEM_SP)) return;
+        spDynArm(ps, false);
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP_DYN, ps);
+#else
         static LF_TLS bool readySp = false;
         if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
         if (splist::run16<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 2000, false, false, false, false>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+#endif
         return;
       }
       if constexpr (decltype(efTag)::value == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
         auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 4000>;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        constexpr size_t SMEM_SP = SMEM + 96;
+#else
         constexpr size_t SMEM_SP = SMEM + 64;
+#endif
         static LF_TLS bool readySpN = false;
         if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+        spDynArm(ps, false);
+#endif
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         return;
       }
@@ -2592,7 +2904,11 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     if (sp) {
       static LF_TLS bool spReady = false;
       if (!spReady) {
+#if LF_FL_SP_DYN
+        CK(cudaFuncSetAttribute(twoFzSp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem1 + QS2_MORE + 96)));
+#else
         CK(cudaFuncSetAttribute(twoFzSp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem1 + QS2_MORE + 64)));
+#endif
         CK(cudaFuncSetAttribute(twoFz, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem1 + QS2_MORE)));
         spReady = true;
       }
@@ -2603,10 +2919,17 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
         else if (splist::Kern lk = splist::choose(ps, sl, grid)) {
           static LF_TLS bool lkReady = false;
           if (!lkReady) { CK(cudaFuncSetAttribute(lk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem1 + QS2_MORE + 512))); lkReady = true; }
+#if LF_FL_SP_DYN
+          ++SP_LIST_HITS;
+#endif
           trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), lk, dim3((unsigned)grid), dim3(640), smem1 + QS2_MORE + 512, ps);
           return;
         }
       }
+#if LF_FL_SP_DYN
+      smem1 += 32;
+      spDynArm(ps, true);
+#endif
     }
     auto kernel = fz ? (two ? twoFz : oneFz) : (two ? twoSlots : oneSlot);
     const size_t smem = smem1 + (two ? QS2_MORE : 0);

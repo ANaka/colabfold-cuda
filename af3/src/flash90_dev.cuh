@@ -18,6 +18,15 @@ namespace fl90 {
 #else
 #define LF_FL90 0
 #endif
+#ifndef LF_FL_SP_DYN
+#define LF_FL_SP_DYN 0
+#endif
+#ifndef LF_FL_SP_DYN_ENV
+#define LF_FL_SP_DYN_ENV 0
+#endif
+#ifndef LF_FL_SP_DYN_16
+#define LF_FL_SP_DYN_16 0
+#endif
 constexpr int BQ = 64, BK = 64;
 constexpr int BIAS_B = BQ * BK * 2;                           // a bias tile 8 KB
 // D: the head's width - 32 (the trunk's), or 16 (the template stack's): a K or V tile is 64 keys of D halves, 4 KB or 2
@@ -82,6 +91,9 @@ struct Params {
   uint8_t rotMode = 0;
   uint32_t invG = 0, invQ = 0, invF = 0, invS = 0, invH = 0, invRg = 0;
   int fullWaves = 0, tailG0 = 0;
+#if LF_FL_SP_DYN
+  uint32_t* spDynTicket = nullptr;   // (per-device atomic work-stealing ticket for sparse consumers; fits in alignment gap before mk8t)
+#endif
   CUtensorMap mk8t;          // (K8T, #332) the producer's e4m3 K blocks [rg][h][t][4 rows][64 keys][32 B]: box {32, 256, 1}, 32B swizzle
   CUtensorMap mv8t;          // (PV8T, #323) toutGin's e4m3 V^T tiles [row][tile * 128 + h * 32 + d][64 keys, permuted]: box {64, 32, 1}, 64B swizzle
   bool pv8t = false;
@@ -207,6 +219,30 @@ FL90_DEVI bool split16Item(const Params& p, int k, int c, int G, int heads, int&
   q0 = qStart * BQ;
   return true;
 }
+#if LF_FL_SP_DYN
+FL90_DEVI bool split16ItemDyn(const Params& p, int dynItem, int heads, int& q0, int& row0, int& h, bool& isPair) {
+  const int rSplit = p.tailTotS >> 1;
+  const int nQuads = p.tailHA + rSplit;
+  const int totalSplit = nQuads + 2 * p.tailTotS;
+  if ((unsigned)dynItem >= (unsigned)totalSplit) return false;
+  int grp, qStart;
+  if (dynItem < nQuads) {
+    if (dynItem < p.tailHA) { grp = dynItem >> 2; qStart = (dynItem & 3) * 4; }
+    else                    { grp = p.tailHB + (dynItem - p.tailHA); qStart = 0; }
+    isPair = false;
+  } else {
+    const int t = dynItem - nQuads;
+    grp = p.tailHB + (t >> 2);
+    qStart = 4 + 3 * (t & 3);
+    isPair = true;
+  }
+  const int rg = (heads == 4) ? (grp >> 2) : (int)__umulhi((uint32_t)grp + 1u, p.invH);
+  h = grp - rg * heads;
+  row0 = rg * 4;
+  q0 = qStart * BQ;
+  return true;
+}
+#endif
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 FL90_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
