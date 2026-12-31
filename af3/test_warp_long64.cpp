@@ -15,8 +15,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 #include "src/flash90_sp_long64.h"
@@ -177,9 +179,9 @@ static void testEligibilityAndFallbacks() {
   for (int n : {4097, 4098, 5000, 8192}) {
     assert(!eligibleN(n, true, true, true, 2, 0));
   }
-  // Required lengths N = 2049, 2560, 3000, 4095, 4096 under --approx=2 --spatt (modes 1, 2, 9).
+  // Required lengths N = 2049, 2560, 3000, 4033, 4095, 4096 under --approx=2 --spatt (modes 1, 2, 9).
   const bool expectOn = enabled();
-  for (int n : {2049, 2560, 3000, 4095, 4096}) {
+  for (int n : {2049, 2560, 3000, 4033, 4095, 4096}) {
     assert(eligibleN(n, true, true, true, 2, 0) == expectOn);
     assert(eligibleN(n, true, true, true, 1, 0) == expectOn);
     assert(eligibleN(n, true, true, true, 9, 0) == expectOn);
@@ -319,8 +321,8 @@ static void testPartitionsAndBoundaryLengths() {
     }
   }
 
-  // Test the 5 required boundary lengths: N = 2049, 2560, 3000, 4095, 4096 (plus P8 length N = 2144).
-  const int testLens[] = {2049, 2144, 2560, 3000, 4095, 4096};
+  // Test the required boundary lengths: N = 2049, 2560, 3000, 4033, 4095, 4096 (plus P8 length N = 2144).
+  const int testLens[] = {2049, 2144, 2560, 3000, 4033, 4095, 4096};
   for (int n : testLens) {
     const int tiles = (n + 63) / 64;
     const int last = (n - 1) % 64 + 1;
@@ -396,7 +398,379 @@ static void testPartitionsAndBoundaryLengths() {
     assert(((sh >> 0) & 1ull) == 0ull);
     assert((sh & ~fullMask(tiles)) == 0ull);
   }
-  std::printf("[PASS] testPartitionsAndBoundaryLengths (N=2049,2144,2560,3000,4095,4096)\n");
+  std::printf("[PASS] testPartitionsAndBoundaryLengths (N=2049,2144,2560,3000,4033,4095,4096)\n");
+}
+
+static void testSoftWgState64Lifecycle() {
+  // Verify exact SoftWgState64 allocation sizes (8.5 MiB + 16 B per worker/device).
+  static_assert(SOFT_WG_BIAS_BYTES == 4u * 1024u * 1024u, "dBiasWg must be 4 MiB");
+  static_assert(SOFT_WG_MASK_BYTES == 256u * 1024u, "dNegInfMask must be 256 KiB");
+  static_assert(SOFT_WG_BAD_BYTES == 16u, "dBadHead must be 16 B");
+  static_assert(SOFT_WG_TOTAL_BYTES == 8u * 1024u * 1024u + 512u * 1024u + 16u, "total must be 8.5 MiB + 16 B");
+
+  // Verify preallocation gating predicate across all spMode / softOn / softWgmmaOn combinations.
+  for (int spMode : {0, 1, 2, 9}) {
+    for (bool softOn : {false, true}) {
+      for (bool softWgmmaOn : {false, true}) {
+        const bool expected = (spMode == 2) && softOn && softWgmmaOn;
+        assert(softPreallocNeeded(spMode, softOn, softWgmmaOn) == expected);
+      }
+    }
+  }
+
+  // Mock CUDA runtime state mirroring fp8pair.cu SoftWgState64 + spSoftWgmmaPrealloc64 + spSoftWgmmaForget64 + FORGET_HOOKS.
+  struct MockCuda {
+    int curDev = 0;
+    bool capturing = false;
+    int failOnMallocIdx = -1;  // 0-based malloc counter at which to simulate OOM
+    int mallocCalls = 0;
+    int freeCalls = 0;
+    int getDevCalls = 0;
+    int setDevCalls = 0;
+    uintptr_t nextAddr = 0x10000u;
+    std::unordered_map<uintptr_t, std::pair<int, size_t>> live;  // ptr -> (dev, bytes)
+
+    bool getDevice(int* d) { ++getDevCalls; *d = curDev; return true; }
+    bool setDevice(int d) { ++setDevCalls; curDev = d; return true; }
+    bool mallocBuf(void** out, size_t bytes) {
+      const int idx = mallocCalls++;
+      if (failOnMallocIdx == idx) { *out = nullptr; return false; }
+      const uintptr_t addr = nextAddr;
+      nextAddr += ((bytes + 255u) & ~size_t(255u));
+      live[addr] = {curDev, bytes};
+      *out = reinterpret_cast<void*>(addr);
+      return true;
+    }
+    bool freeBuf(void* p) {
+      ++freeCalls;
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+      auto it = live.find(addr);
+      assert(it != live.end());
+      assert(it->second.first == curDev);  // freed on the owning device!
+      live.erase(it);
+      return true;
+    }
+    size_t liveBytes() const {
+      size_t sum = 0;
+      for (const auto& kv : live) sum += kv.second.second;
+      return sum;
+    }
+  };
+
+  struct SimSoftWgState64 {
+    bool inited = false;
+    void* dBiasWg = nullptr;
+    void* dNegInfMask = nullptr;
+    void* dBiasWg2 = nullptr;
+    void* dNegInfMask2 = nullptr;
+    void* dBadHead = nullptr;
+
+    bool hasAny() const {
+      return inited || dBiasWg || dNegInfMask || dBadHead || dBiasWg2 || dNegInfMask2;
+    }
+    void reset(MockCuda& cu) {
+      auto freePtr = [&](void*& p) {
+        if (p) { (void)cu.freeBuf(p); p = nullptr; }
+      };
+      freePtr(dBiasWg);
+      freePtr(dNegInfMask);
+      freePtr(dBadHead);
+      freePtr(dBiasWg2);
+      freePtr(dNegInfMask2);
+      inited = false;
+    }
+    bool ensureAlloc(MockCuda& cu) {
+      if (inited) return true;
+      if (cu.capturing) return false;
+      auto fail = [&]() { reset(cu); return false; };
+      if (!cu.mallocBuf(&dBiasWg, SOFT_WG_BIAS_BYTES)) return fail();
+      if (!cu.mallocBuf(&dNegInfMask, SOFT_WG_MASK_BYTES)) return fail();
+      if (!cu.mallocBuf(&dBadHead, SOFT_WG_BAD_BYTES)) return fail();
+      if (!cu.mallocBuf(&dBiasWg2, SOFT_WG_BIAS_BYTES)) return fail();
+      if (!cu.mallocBuf(&dNegInfMask2, SOFT_WG_MASK_BYTES)) return fail();
+      inited = true;
+      return true;
+    }
+  };
+
+  MockCuda cu;
+  SimSoftWgState64 st[16];
+  std::vector<std::function<void()>> forgetHooks;
+  bool hooked = false;
+
+  auto spSoftWgmmaForget64Sim = [&]() {
+    bool any = false;
+    for (int d = 0; d < 16; ++d) {
+      if (st[d].hasAny()) { any = true; break; }
+    }
+    if (!any) return;
+    int curDev = -1;
+    const bool haveCur = cu.getDevice(&curDev);
+    int activeDev = curDev;
+    for (int d = 0; d < 16; ++d) {
+      if (!st[d].hasAny()) continue;
+      if (haveCur && d != activeDev) {
+        if (cu.setDevice(d)) activeDev = d;
+      }
+      st[d].reset(cu);
+    }
+    if (haveCur && activeDev != curDev) (void)cu.setDevice(curDev);
+  };
+
+  auto maybePrealloc = [&](int spMode, bool softOn, bool softWgmmaOn) -> bool {
+    if (!softPreallocNeeded(spMode, softOn)) return false;
+    if (!hooked) {
+      forgetHooks.push_back([&]() { spSoftWgmmaForget64Sim(); });
+      hooked = true;
+    }
+    if (!softWgmmaOn) return false;
+    int dev = 0;
+    if (!cu.getDevice(&dev) || dev < 0 || dev >= 16) return false;
+    return st[dev].ensureAlloc(cu);
+  };
+
+  // 1. Uninitialized forget is a pure no-op (0 CUDA calls).
+  spSoftWgmmaForget64Sim();
+  assert(cu.getDevCalls == 0 && cu.setDevCalls == 0 && cu.freeCalls == 0 && cu.live.empty());
+
+  // 2. Mode 1, Mode 9, soft disabled, or soft-WGMMA disabled -> zero allocations!
+  assert(!maybePrealloc(1, true, true));
+  assert(!maybePrealloc(9, true, true));
+  assert(!maybePrealloc(2, false, true));
+  assert(!maybePrealloc(2, true, false));
+  assert(cu.mallocCalls == 0 && cu.live.empty() && !st[0].inited);
+
+  // 3. Stream capture active -> zero allocations, inited stays false.
+  cu.capturing = true;
+  assert(!maybePrealloc(2, true, true));
+  assert(cu.mallocCalls == 0 && cu.live.empty() && !st[0].inited);
+  cu.capturing = false;
+
+  // 4. OOM rollback at every single one of the 5 malloc steps -> 0 leaked allocations, all ptrs null, inited=false.
+  for (int failStep = 0; failStep < 5; ++failStep) {
+    cu.failOnMallocIdx = cu.mallocCalls + failStep;
+    assert(!maybePrealloc(2, true, true));
+    assert(cu.live.empty());
+    assert(!st[0].hasAny());
+  }
+  cu.failOnMallocIdx = -1;
+
+  // 5. Normal init on dev 0 -> allocates 5 buffers (8.5 MiB + 16 B) and registers hook once.
+  assert(maybePrealloc(2, true, true));
+  assert(st[0].inited);
+  assert(st[0].dBiasWg && st[0].dNegInfMask && st[0].dBadHead && st[0].dBiasWg2 && st[0].dNegInfMask2);
+  assert(cu.live.size() == 5u && cu.liveBytes() == SOFT_WG_TOTAL_BYTES);
+  assert(forgetHooks.size() == 1u);
+
+  // 6. Reuse on persistent worker -> 0 new allocations, same pointers, hook still registered once.
+  const void* p0 = st[0].dBiasWg;
+  const int mallocsAfterInit = cu.mallocCalls;
+  assert(maybePrealloc(2, true, true));
+  assert(cu.mallocCalls == mallocsAfterInit);
+  assert(st[0].dBiasWg == p0);
+  assert(forgetHooks.size() == 1u);
+
+  // 7. Multi-device init on dev 2, then run FORGET_HOOKS while active device is dev 3 -> frees all 10 buffers & restores dev 3.
+  cu.curDev = 2;
+  assert(maybePrealloc(2, true, true));
+  assert(st[2].inited && cu.live.size() == 10u && cu.liveBytes() == 2u * SOFT_WG_TOTAL_BYTES);
+  cu.curDev = 3;
+  for (auto& f : forgetHooks) f();
+  assert(cu.curDev == 3);
+  assert(cu.live.empty() && cu.liveBytes() == 0u);
+  assert(!st[0].hasAny() && !st[2].hasAny());
+
+  // 8. Redundant forget after cleanup -> pure no-op.
+  const int getBefore = cu.getDevCalls, setBefore = cu.setDevCalls, freeBefore = cu.freeCalls;
+  for (auto& f : forgetHooks) f();
+  assert(cu.getDevCalls == getBefore && cu.setDevCalls == setBefore && cu.freeCalls == freeBefore);
+
+  // 9. Clean re-init after forget + second cleanup cycle.
+  cu.curDev = 0;
+  assert(maybePrealloc(2, true, true));
+  assert(st[0].inited && cu.live.size() == 5u && cu.liveBytes() == SOFT_WG_TOTAL_BYTES);
+  assert(st[0].dBiasWg != p0);  // fresh allocation
+  for (auto& f : forgetHooks) f();
+  assert(cu.live.empty() && !st[0].hasAny());
+
+  // 10. Verify spSlotBase64 (256 MiB slab) lifecycle: skipped for mode 1/9, OOM fallback, reset on FORGET_HOOKS.
+  const size_t slabBytes = ((size_t)128u * SLOT_WORDS + 16u) * sizeof(uint32_t);
+  assert(slabBytes > 256u * 1024u * 1024u && slabBytes < 257u * 1024u * 1024u);
+  void* slabPtr = nullptr;
+  bool slabTried = false;
+  auto getSlab = [&](int spMode) -> void* {
+    if (spMode != 2) return nullptr;  // spReuse() requires spMode == 2
+    if (!slabPtr && !slabTried && !cu.capturing) {
+      slabTried = true;
+      if (!cu.mallocBuf(&slabPtr, slabBytes)) slabPtr = nullptr;
+    }
+    return slabPtr;
+  };
+  assert(getSlab(1) == nullptr && !slabTried);
+  assert(getSlab(9) == nullptr && !slabTried);
+  cu.failOnMallocIdx = cu.mallocCalls;
+  assert(getSlab(2) == nullptr && slabTried && cu.live.empty());
+  cu.failOnMallocIdx = -1;
+  // Simulate FORGET_HOOKS resetting tried=false so next fold can allocate once room is available.
+  if (slabPtr) { (void)cu.freeBuf(slabPtr); slabPtr = nullptr; }
+  slabTried = false;
+  assert(getSlab(2) != nullptr && cu.live.size() == 1u && cu.liveBytes() == slabBytes);
+  (void)cu.freeBuf(slabPtr);
+  slabPtr = nullptr;
+  slabTried = false;
+  assert(cu.live.empty());
+
+  std::printf("[PASS] testSoftWgState64Lifecycle\n");
+}
+
+static void testHighBitN4033() {
+  // High-bit corner case: N = 4033 -> tiles = 64 (bit 63 active!), 1-token partial last tile (last = 1, lastW = 16),
+  // rg4 = 1009 (last live row 4032, padded rows 4033..4035, last RG4 slot = 1008 < MAX_RG4 = 1024).
+  constexpr int N = 4033;
+  constexpr int TILES = (N + 63) / 64;
+  constexpr int LAST = (N - 1) % 64 + 1;
+  constexpr int LAST_W = 16;
+  constexpr int RG4 = (N + 3) / 4;
+  static_assert(TILES == 64 && LAST == 1 && RG4 == 1009 && RG4 <= MAX_RG4, "N=4033 geometry");
+
+  // 1. Exact item partitioning across all 64 tiles for 4x3 (kind 0) and 4x4 (kind 1), hitting tile 63.
+  for (int kind : {0, 1}) {
+    const int nItems = itemCount(TILES, kind);
+    uint64_t cov = 0ull;
+    int lastQtEnd = -1;
+    for (int it = 0; it < nItems; ++it) {
+      int qt0 = 0, nq = 0; bool isP8 = false;
+      itemPartition(TILES, kind, it, qt0, nq, isP8);
+      assert(!isP8);
+      for (int q = qt0; q < qt0 + nq; ++q) {
+        assert(((cov >> q) & 1ull) == 0ull);
+        cov |= (1ull << q);
+      }
+      lastQtEnd = qt0 + nq;
+    }
+    assert(cov == ~0ull && lastQtEnd == 64);
+  }
+
+  // 2. Bit 63 selection, cross-half tie breaking (tile 31 vs tile 63), and packMeta at tiles=64.
+  {
+    float rawP[64] = {};
+    rawP[0] = 0.30f;
+    rawP[31] = 0.35f;
+    rawP[63] = 0.35f;
+    const uint64_t mTie = gpuSimPickMask64(rawP, TILES, 0ull, false, false, 0.30f, 1, 0);
+    assert(mTie == pickMaskRef(rawP, TILES, 0ull, false, false, 0.30f, 1, 0));
+    // Must pick 31 first, then 63, then 0 (minKeep=3).
+    assert(mTie == ((1ull << 0) | (1ull << 31) | (1ull << 63)));
+    const uint32_t meta = packMeta(mTie, TILES);
+    assert(metaCnt(meta) == 3 && metaHasTail(meta));
+  }
+  {
+    float rawP[64] = {};
+    rawP[63] = 0.60f;
+    rawP[62] = 0.25f;
+    rawP[32] = 0.15f;
+    const uint64_t mHi = gpuSimPickMask64(rawP, TILES, 0ull, false, false, 0.80f, 3, 60);
+    assert(mHi == pickMaskRef(rawP, TILES, 0ull, false, false, 0.80f, 3, 60));
+    assert(mHi == ((1ull << 32) | (1ull << 62) | (1ull << 63)));
+    assert(metaCnt(packMeta(mHi, TILES)) == 3 && metaHasTail(packMeta(mHi, TILES)));
+  }
+
+  // 3. Mode-1 / Mode-9 bias ranking at qt = 63 (bit 63 diag + bit 62 neighbor, no shift-by-64 UB).
+  {
+    float lse[64];
+    for (int t = 0; t < 64; ++t) lse[t] = -12.f;
+    lse[5] = 4.0f;
+    lse[33] = 3.5f;
+    lse[63] = 3.0f;
+    const uint64_t m1 = biasRankMaskRef(lse, 64, 63, 3, 5, 2.6f, false, 1);
+    assert(m1 == ((1ull << 5) | (1ull << 33) | (1ull << 62) | (1ull << 63)));
+    assert(biasRankMaskRef(lse, 64, 63, 3, 5, 2.6f, false, 9) == ~0ull);
+  }
+
+  // 4. Last RG4 slot (rg = 1008, row0 = 4032, rt = 63) layout bounds & consumer mask parity.
+  const size_t maxSlotEndU32 = (size_t)HEADER_U32 + ((size_t)(RG4 - 1) * 4u + 3u) * 64u * 2u + 64u * 2u;
+  assert(maxSlotEndU32 <= SLOT_WORDS);
+  std::vector<uint32_t> spBuf(SLOT_WORDS, 0u);
+  spBuf[0] = 2u;
+  spBuf[1] = 2u | 32u;  // own-row tile (bit 1) + #1270 optional tail (bit 5)
+  spBuf[2] = (uint32_t)TILES;
+  spBuf[3] = 4u;
+  spBuf[6] = 0u;
+  spBuf[7] = MAGIC_W64;
+  uint64_t* masks = reinterpret_cast<uint64_t*>(spBuf.data() + HEADER_U32);
+  for (int rg = 0; rg < RG4; ++rg) {
+    for (int h = 0; h < 4; ++h) {
+      for (int qt = 0; qt < TILES; ++qt) {
+        // Deliberately omit bit 63 in synthetic masks to verify 8-bit forced tail vs 16-bit optional tail & own-row bit 63!
+        masks[((size_t)rg * 4u + (size_t)h) * 64u + (size_t)qt] = (1ull << 0) | (1ull << 31) | (1ull << 32);
+      }
+    }
+  }
+  // Row 0 (rt = 0): 8-bit MUST force bit 63 (lastW = 16 < 64); 16-bit (#1270 bit 32 set) MUST preserve bit 63 == 0.
+  const uint64_t m8Row0 = consumerMaskRef(spBuf.data(), N, N, 4, 60 * 64, 0, 0, 4, false, LAST_W, true);
+  assert(((m8Row0 >> 63) & 1ull) == 1ull);
+  const uint64_t m16Row0 = consumerMaskRef(spBuf.data(), N, N, 4, 60 * 64, 0, 0, 4, false, LAST_W, false);
+  assert(((m16Row0 >> 63) & 1ull) == 0ull);
+  assert(!metaHasTail(packMeta(m16Row0, TILES)));
+  // Last live RG4 slot (rg = 1008, row0 = 4032, rt = 63): BOTH 8-bit and 16-bit MUST set bit 63 via own-row tile (spDiag & 2)!
+  const uint64_t m8LastRg = consumerMaskRef(spBuf.data(), N, N, 4, 60 * 64, (RG4 - 1) * 4, 3, 4, false, LAST_W, true);
+  const uint64_t m16LastRg = consumerMaskRef(spBuf.data(), N, N, 4, 60 * 64, (RG4 - 1) * 4, 3, 4, false, LAST_W, false);
+  assert(((m8LastRg >> 63) & 1ull) == 1ull);
+  assert(((m16LastRg >> 63) & 1ull) == 1ull);
+  assert(metaHasTail(packMeta(m16LastRg, TILES)));
+  // OOB padded row (row0 = 4036 = RG4 * 4): safe pad mask 7ull | (1ull << 63).
+  const uint64_t mPad = consumerMaskRef(spBuf.data(), N, N, 4, 60 * 64, RG4 * 4, 0, 4, false, LAST_W, false);
+  assert(mPad == (7ull | (1ull << 63)));
+
+  // 5. 1-token ligand placed at the very last residue i = 4032 sets ONLY bit 63.
+  std::vector<int> asym(N, 0);
+  asym[N - 1] = 1;
+  assert(shortTilesFromAsym(asym.data(), N, 128) == (1ull << 63));
+
+  // 6. End-to-end numerical softmax-mass selector parity at N = 4033 (1-token partial tile 63).
+  {
+    const int rowsQ = 2 * TILES;
+    std::mt19937 rng(4033u);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    std::vector<float> Q((size_t)rowsQ * 32u), K((size_t)N * 32u), B((size_t)rowsQ * (size_t)N);
+    for (float& x : Q) x = nd(rng);
+    for (float& x : K) x = nd(rng);
+    for (float& x : B) x = -8.f + 0.1f * nd(rng);
+    for (int r = 0; r < rowsQ; ++r) {
+      B[(size_t)r * (size_t)N + (size_t)(4 * 64)] = 5.5f;
+      B[(size_t)r * (size_t)N + (size_t)(37 * 64)] = 5.0f;
+      B[(size_t)r * (size_t)N + (size_t)(N - 1)] = 6.5f;  // single live key k = 4032 in tile 63!
+    }
+    std::vector<float> tileP((size_t)TILES, 0.f);
+    for (int r = 0; r < rowsQ; ++r) {
+      std::vector<float> lse((size_t)TILES, -1e30f);
+      float gmx = -1e30f;
+      for (int kt = 0; kt < TILES; ++kt) {
+        const int k0 = kt * 64, k1 = std::min(N, k0 + 64);
+        float mx = -1e30f;
+        std::vector<float> sc((size_t)(k1 - k0));
+        for (int k = k0; k < k1; ++k) {
+          float dot = 0.f;
+          for (int d = 0; d < 32; ++d) dot += Q[(size_t)r * 32u + (size_t)d] * K[(size_t)k * 32u + (size_t)d];
+          sc[(size_t)(k - k0)] = dot + B[(size_t)r * (size_t)N + (size_t)k];
+          mx = std::max(mx, sc[(size_t)(k - k0)]);
+        }
+        float z = 0.f;
+        for (float v : sc) z += std::exp2f(v - mx);
+        lse[(size_t)kt] = mx + std::log2f(z);
+        gmx = std::max(gmx, lse[(size_t)kt]);
+      }
+      float zAll = 0.f;
+      for (int kt = 0; kt < TILES; ++kt) zAll += std::exp2f(lse[(size_t)kt] - gmx);
+      for (int kt = 0; kt < TILES; ++kt) tileP[(size_t)kt] += std::exp2f(lse[(size_t)kt] - gmx) / zAll;
+    }
+    const uint64_t m = gpuSimPickMask64(tileP.data(), TILES, 0ull, false, false, 0.70f, 3, 60);
+    assert(m == pickMaskRef(tileP.data(), TILES, 0ull, false, false, 0.70f, 3, 60));
+    assert(((m >> 4) & 1ull) && ((m >> 37) & 1ull) && ((m >> 63) & 1ull));
+    assert(popcount64(m) < TILES);
+  }
+
+  std::printf("[PASS] testHighBitN4033 (tiles=64, bit 63, last=1, rg4=1009)\n");
 }
 
 static void testEndToEndSelectorReference() {
@@ -464,6 +838,8 @@ int main() {
   testPickMask64AndTies();
   testBiasRankMode1AndMode9();
   testPartitionsAndBoundaryLengths();
+  testSoftWgState64Lifecycle();
+  testHighBitN4033();
   testEndToEndSelectorReference();
   std::printf("[ALL PASS] warp-hopper 64-tile host test suite (LF_FL_SP_LONG64=%d, LF_FL_SP_LONG64_ENV=%d)\n",
               LF_FL_SP_LONG64, LF_FL_SP_LONG64_ENV);

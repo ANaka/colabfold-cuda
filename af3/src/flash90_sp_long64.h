@@ -55,6 +55,13 @@ constexpr size_t AUX_LSE_FLOATS = (size_t)HEADS * (size_t)MAX_TILES * (size_t)MA
 constexpr size_t AUX_BAD_OFF    = AUX_LSE_FLOATS;
 constexpr size_t AUX_WORDS      = AUX_LSE_FLOATS + (size_t)HEADS * (size_t)MAX_TILES;
 
+// Soft WGMMA 64-tile per-worker/device scratch sizes (8.5 MiB + 16 B total):
+//   dBiasWg (4 MiB) + dNegInfMask (256 KiB) + dBadHead (16 B) + dBiasWg2 (4 MiB) + dNegInfMask2 (256 KiB).
+constexpr size_t SOFT_WG_BIAS_BYTES  = (size_t)HEADS * (size_t)MAX_TILES * 2u * 4u * 128u * 16u;
+constexpr size_t SOFT_WG_MASK_BYTES  = (size_t)HEADS * (size_t)MAX_TILES * 2u * 128u * sizeof(uint32_t);
+constexpr size_t SOFT_WG_BAD_BYTES   = (size_t)HEADS * sizeof(uint32_t);
+constexpr size_t SOFT_WG_TOTAL_BYTES = 2u * SOFT_WG_BIAS_BYTES + 2u * SOFT_WG_MASK_BYTES + SOFT_WG_BAD_BYTES;
+
 // Dynamic SMEM budgets for 64-tile selector kernels (all strictly <= 232,448 B Hopper max).
 constexpr size_t SEL64_SMEM         = 65536u + 17408u;      // 82,944 B: 8x8KB bias TMA + sBar + sLse[64] + sMeta + sRowLse[64][65]
 constexpr size_t WGMMA_LSE_BYTES    = 2u * 128u * 64u * 4u; // 65,536 B: sLse[2][128][64] (XOR-swizzled)
@@ -179,6 +186,11 @@ inline bool eligibleN(int n, bool allowSpatt, bool allowApprox2, bool allowAppro
   if (lm64 > 0) return false;
   const int tiles = (n + 63) / 64;
   return n >= MIN_N && n <= MAX_N && tiles >= MIN_TILES && tiles <= MAX_TILES;
+}
+
+// Host-side predicate: skip SoftWgState64 / spSmp64Dev preallocation for mode 1/9 or when soft selection is disabled.
+inline bool softPreallocNeeded(int spMode, bool softOn, bool softWgmmaOn = true) {
+  return spMode == 2 && softOn && softWgmmaOn;
 }
 
 inline uint64_t shortTilesFromAsym(const int* asym, int n, int shortLen) {

@@ -1630,6 +1630,7 @@ extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
     float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag);
 #if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
 extern "C" __attribute__((weak)) bool spSoftWgmmaPrealloc64(cudaStream_t stream);
+extern "C" __attribute__((weak)) void spSoftWgmmaForget64();
 extern "C" __attribute__((weak)) bool spSoftWgmmaSelect64(
     const void* smpPtr, const void* qPtr, const void* kPtr,
     int qLayout, int kInfo, int kvRg4, uint32_t* spBuf, const uint32_t* aux64,

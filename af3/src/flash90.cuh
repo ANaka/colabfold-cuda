@@ -149,6 +149,21 @@ inline uint32_t* spSlotBase64() {
   }
   return d;
 }
+inline bool spSoftActive64() {
+  return sp64::softPreallocNeeded(spModeEnv(), spSoftEnv() != 0);
+}
+inline void spSoftWgmmaRegisterForget64() {
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { if (spSoftWgmmaForget64) spSoftWgmmaForget64(); });
+    hooked = true;
+  }
+}
+inline void spSoftWgmmaMaybePrealloc64() {
+  if (!spSoftActive64() || !spSoftWgmmaPrealloc64) return;
+  spSoftWgmmaRegisterForget64();
+  (void)spSoftWgmmaPrealloc64(STREAM);
+}
 #endif
 inline void spShortTiles(const int* asym, int n) {
   SP_SHORT_TILES = 0u;
@@ -232,7 +247,7 @@ inline uint32_t* spCur64Dev() {
   return spBuf64Dev();
 }
 inline void spFoldReset64() {
-  if (spSoftWgmmaPrealloc64) (void)spSoftWgmmaPrealloc64(STREAM);
+  spSoftWgmmaMaybePrealloc64();
   if (!spReuse()) return;
   (void)spSlotBase64();
   SP_SLOT = -1;
@@ -3778,7 +3793,7 @@ inline void launchSpSel64(const Params& pIn, const void* qPtr, const void* kPtr,
   Params psSel = pIn;
   psSel.out = spCur64Dev();
   psSel.tailE = spModeEnv();
-  psSel.qBias = spSoftEnv() ? spSmp64Dev() : nullptr;
+  psSel.qBias = (psSel.tailE == 2 && spSoftEnv()) ? spSmp64Dev() : nullptr;
   psSel.tailHA = spKEnv();
   const bool isConfSlot = GATE_OUT.spKey >= SP_CONF_SLOT_BASE && GATE_OUT.spKey < SP_CONF_SLOT_BASE + SP_CONF_SLOT_CNT;
   psSel.tailHB = ((!spDiagSetEnv() && isConfSlot && spModeEnv() == 2) ? 3 : ((spDiagEnv() | ((!isConfSlot && (spOwnEnv() & (is8 ? 1 : 2))) ? 2 : 0)) & ~96)) | ((!is8 && spTailEnv() > 0) ? (spTailEnv() >= 2 ? 96 : 32) : 0);
@@ -3844,7 +3859,7 @@ inline void launchSpSel64(const Params& pIn, const void* qPtr, const void* kPtr,
     }
     if (psSel.tailHA < 3) psSel.tailHA = 3;
   }
-  uint32_t* aux64 = spAux64Dev();
+  uint32_t* aux64 = (psSel.tailE == 2) ? spAux64Dev() : nullptr;
   auto runSel64K = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
     auto kernel = streamRows_spSel64K<BTV>;
@@ -3863,12 +3878,15 @@ inline void launchSpSel64(const Params& pIn, const void* qPtr, const void* kPtr,
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
-      if ((!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaSelect64 && spSoftWgmmaSelect64(
-              psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
-              reinterpret_cast<uint32_t*>(psSel.out), aux64, pIn.n, pIn.heads,
-              psSel.tailHB, psSel.tailHA, shKey64, shAll64,
-              spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
-        return;
+      if ((!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaSelect64) {
+        spSoftWgmmaRegisterForget64();
+        if (spSoftWgmmaSelect64(
+                psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
+                reinterpret_cast<uint32_t*>(psSel.out), aux64, pIn.n, pIn.heads,
+                psSel.tailHB, psSel.tailHA, shKey64, shAll64,
+                spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
+          return;
+        }
       }
       static LF_TLS bool wReady64 = false;
       if (!wReady64) { CK(cudaFuncSetAttribute(streamRows_spSoft64K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sp64::SOFT64_SMEM)); wReady64 = true; }

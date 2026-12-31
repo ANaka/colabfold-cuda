@@ -1033,8 +1033,8 @@ static int foldMain(int argc, char** argv) {
 #if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
       if (fl90::spLong64Len(t.n)) {
         (void)fl90::spBuf64Dev();
-        (void)fl90::spAux64Dev();
-        (void)fl90::spSmp64Dev();
+        if (fl90::spModeEnv() == 2) (void)fl90::spAux64Dev();
+        if (fl90::spSoftActive64()) (void)fl90::spSmp64Dev();
         fl90::spFoldReset64();
         fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n);
       } else {
@@ -1601,10 +1601,12 @@ static int foldMain(int argc, char** argv) {
               fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
 #if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
       const bool trace64 = fl90::spLong64Len(t.n);
-      const uint32_t* spTraceBuf = trace64
-          ? (fl90::spReuse64() ? ((fl90::SP_SLOT >= 0) ? fl90::spCur64Dev() : nullptr) : fl90::spBuf64Dev())
-          : (fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev());
-      if (spTr >= 2 && fl90::SPARSE_CALLS && spTraceBuf) {
+      const uint32_t* spTraceBuf = (spTr >= 2 && fl90::SPARSE_CALLS)
+          ? (trace64
+              ? (fl90::spReuse64() ? ((fl90::SP_SLOT >= 0) ? fl90::spCur64Dev() : nullptr) : fl90::spBuf64Dev())
+              : (fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev()))
+          : nullptr;
+      if (spTraceBuf) {
         uint32_t hHdr[16] = {};
         CK(cudaStreamSynchronize(STREAM));
         CK(cudaMemcpy(hHdr, spTraceBuf, sizeof(hHdr), cudaMemcpyDeviceToHost));
@@ -2545,9 +2547,9 @@ static int foldMain(int argc, char** argv) {
 #if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
         if (fl90::spLong64Len(t.n)) {
           (void)fl90::spBuf64Dev();
-          (void)fl90::spAux64Dev();
-          (void)fl90::spSmp64Dev();
-          if (fl90::spSoftWgmmaPrealloc64) (void)fl90::spSoftWgmmaPrealloc64(STREAM);
+          if (fl90::spModeEnv() == 2) (void)fl90::spAux64Dev();
+          if (fl90::spSoftActive64()) (void)fl90::spSmp64Dev();
+          fl90::spSoftWgmmaMaybePrealloc64();
           if (fl90::spReuse64()) {
             for (int si = fl90::SP_CONF_SLOT_BASE; si < fl90::SP_CONF_SLOT_BASE + fl90::SP_CONF_SLOT_CNT; ++si)
               fl90::SP_CHOSEN[si] = false;

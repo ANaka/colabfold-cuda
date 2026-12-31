@@ -750,6 +750,15 @@ struct SoftWgState {
 
 }  // namespace spsw
 
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+namespace spsw {
+inline int softWgmmaModeEnv() {
+  static const int mode = getenv("AF3_FL_SP_SOFT_WGMMA") ? atoi(getenv("AF3_FL_SP_SOFT_WGMMA")) : 1;
+  return mode;
+}
+}  // namespace spsw
+#endif
+
 extern "C" bool spSoftWgmmaSelect(
     const void* smpPtr,
     const void* qPtr, const void* kPtr,
@@ -759,8 +768,12 @@ extern "C" bool spSoftWgmmaSelect(
     uint32_t shKey, uint32_t shAll,
     int poolPct, int thrPct, float massFloor, float qkScale,
     bool is8, cudaStream_t stream, int nr, int stag) {
+#if defined(LF_FL_SP_LONG64) && LF_FL_SP_LONG64
+  if (spsw::softWgmmaModeEnv() <= 0) return false;
+#else
   static const int mode = getenv("AF3_FL_SP_SOFT_WGMMA") ? atoi(getenv("AF3_FL_SP_SOFT_WGMMA")) : 1;
   if (mode <= 0) return false;
+#endif
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
     (void)cudaGetLastError();
@@ -1482,6 +1495,25 @@ struct SoftWgState64 {
   uint32_t* dNegInfMask2 = nullptr;
   uint32_t* dBadHead = nullptr;
 
+  bool hasAny() const {
+    return inited || dBiasWg || dNegInfMask || dBadHead || dBiasWg2 || dNegInfMask2;
+  }
+
+  void reset() {
+    auto freePtr = [](auto*& p) {
+      if (p) {
+        if (cudaFree(p) != cudaSuccess) (void)cudaGetLastError();
+        p = nullptr;
+      }
+    };
+    freePtr(dBiasWg);
+    freePtr(dNegInfMask);
+    freePtr(dBadHead);
+    freePtr(dBiasWg2);
+    freePtr(dNegInfMask2);
+    inited = false;
+  }
+
   bool ensureAlloc(cudaStream_t stream) {
     if (inited) return true;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -1489,14 +1521,11 @@ struct SoftWgState64 {
       (void)cudaGetLastError();
       return false;
     }
-    const size_t biasBytes = 4u * 64u * 2u * 4u * 128u * 16u;       // 4 MiB
-    const size_t maskBytes = 4u * 64u * 2u * 128u * sizeof(uint32_t); // 256 KiB
+    const size_t biasBytes = fl90::sp64::SOFT_WG_BIAS_BYTES;
+    const size_t maskBytes = fl90::sp64::SOFT_WG_MASK_BYTES;
+    const size_t badBytes  = fl90::sp64::SOFT_WG_BAD_BYTES;
     auto fail = [&]() {
-      if (dBiasWg) { (void)cudaFree(dBiasWg); dBiasWg = nullptr; }
-      if (dNegInfMask) { (void)cudaFree(dNegInfMask); dNegInfMask = nullptr; }
-      if (dBadHead) { (void)cudaFree(dBadHead); dBadHead = nullptr; }
-      if (dBiasWg2) { (void)cudaFree(dBiasWg2); dBiasWg2 = nullptr; }
-      if (dNegInfMask2) { (void)cudaFree(dNegInfMask2); dNegInfMask2 = nullptr; }
+      reset();
       (void)cudaGetLastError();
       return false;
     };
@@ -1504,7 +1533,7 @@ struct SoftWgState64 {
     if (cudaMemsetAsync(dBiasWg, 0, biasBytes, stream) != cudaSuccess) return fail();
     if (cudaMalloc(&dNegInfMask, maskBytes) != cudaSuccess) return fail();
     if (cudaMemsetAsync(dNegInfMask, 0, maskBytes, stream) != cudaSuccess) return fail();
-    if (cudaMalloc(&dBadHead, 4 * sizeof(uint32_t)) != cudaSuccess) return fail();
+    if (cudaMalloc(&dBadHead, badBytes) != cudaSuccess) return fail();
     if (cudaMalloc(&dBiasWg2, biasBytes) != cudaSuccess) return fail();
     if (cudaMemsetAsync(dBiasWg2, 0, biasBytes, stream) != cudaSuccess) return fail();
     if (cudaMalloc(&dNegInfMask2, maskBytes) != cudaSuccess) return fail();
@@ -1541,6 +1570,7 @@ static bool checkDevOk64(int dev) {
 }  // namespace spsw
 
 extern "C" bool spSoftWgmmaPrealloc64(cudaStream_t stream) {
+  if (spsw::softWgmmaModeEnv() <= 0) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
     (void)cudaGetLastError();
@@ -1548,6 +1578,32 @@ extern "C" bool spSoftWgmmaPrealloc64(cudaStream_t stream) {
   }
   if (!spsw::checkDevOk64(dev)) return false;
   return spsw::gSoftWg64[dev].ensureAlloc(stream);
+}
+
+extern "C" void spSoftWgmmaForget64() {
+  bool any = false;
+  for (int d = 0; d < 16; ++d) {
+    if (spsw::gSoftWg64[d].hasAny()) { any = true; break; }
+  }
+  if (!any) return;
+  int curDev = -1;
+  const bool haveCur = (cudaGetDevice(&curDev) == cudaSuccess);
+  if (!haveCur) (void)cudaGetLastError();
+  int activeDev = curDev;
+  for (int d = 0; d < 16; ++d) {
+    if (!spsw::gSoftWg64[d].hasAny()) continue;
+    if (haveCur && d != activeDev) {
+      if (cudaSetDevice(d) == cudaSuccess) {
+        activeDev = d;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    spsw::gSoftWg64[d].reset();
+  }
+  if (haveCur && activeDev != curDev) {
+    if (cudaSetDevice(curDev) != cudaSuccess) (void)cudaGetLastError();
+  }
 }
 
 extern "C" bool spSoftWgmmaSelect64(
@@ -1559,6 +1615,7 @@ extern "C" bool spSoftWgmmaSelect64(
     uint64_t shKey, uint64_t shAll,
     int poolPct, int thrPct, float massFloor, float qkScale,
     bool is8, cudaStream_t stream, int nr, int stag) {
+  if (spsw::softWgmmaModeEnv() <= 0) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
     (void)cudaGetLastError();
