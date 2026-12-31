@@ -738,6 +738,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_USED = false;
     fl90::PV_HACC_HOLD = false;
     fl90::SPARSE_PASS = false;
+#if LF_SPARSE_GRID80_D64_FAST
+    sparsegrid80_d64::FAST_PASS_DENSE = false;
+    sparsegrid80_d64::FAST_CALLS = 0;
+#endif
 #if LF_FL16_SEER_ADAPT != 0
     fl90::SP_PASS = 0;
     fl90::SP_NBLKS = 48;
@@ -1189,6 +1193,23 @@ static int foldMain(int argc, char** argv) {
       if (!d64Hooked) {
         FORGET_HOOKS.push_back([] { sparsegrid80_d64::releaseCfg(); ++MEM_GEN; });
         d64Hooked = true;
+      }
+    }
+#endif
+#if LF_SPARSE_GRID80_D64_FAST
+    const bool d64FastModel = sparsegrid80_d64::fastModelMatches(m.c_str(), LF_SPARSE_GRID80_D64_FAST);
+    sparsegrid80_d64::FAST_ON = sparseAllowed() && !proc().f32 && d64FastModel &&
+                                sparsegrid80_d64::fastReady(STREAM);
+    sparsegrid80_d64::FAST_PASS_DENSE = false;
+    sparsegrid80_d64::FAST_CALLS = 0;
+    if (sparsegrid80_d64::FAST_ON) {
+      (void)sparsegrid80_d64::fastKKeep(1000);      // cache env K outside capture
+      (void)sparsegrid80_d64::fastTraceEnabled();   // cache env trace flag outside capture
+      (void)fl90::pvOvfDev();                       // allocate overflow flag before graph capture
+      static LF_TLS bool d64FastHooked = false;
+      if (!d64FastHooked) {
+        FORGET_HOOKS.push_back([] { sparsegrid80_d64::releaseFast(); ++MEM_GEN; });
+        d64FastHooked = true;
       }
     }
 #endif
@@ -2219,6 +2240,15 @@ static int foldMain(int argc, char** argv) {
       ~D64PassGuard() { if (on) sparsegrid80_d64::setPassConfig(false, STREAM); }
     } d64PassGuard{sparsegrid80_d64::ON};
 #endif
+#if LF_SPARSE_GRID80_D64_FAST
+    struct D64FastPassGuard {
+      ~D64FastPassGuard() { sparsegrid80_d64::FAST_PASS_DENSE = false; }
+    } d64FastPassGuard;
+    uint64_t d64FastGraphCalls = 0;
+    const bool d64FastLastDense = LF_SPARSE_GRID80_D64_FAST_LAST_DENSE && sparsegrid80_d64::FAST_ON;
+    sparsegrid80_d64::FAST_PASS_DENSE = false;
+    sparsegrid80_d64::FAST_CALLS = 0;
+#endif
 #if LF_TRILSE16
     trilse16::clearChainFloor();
     struct TriLse16Guard {
@@ -2292,6 +2322,19 @@ static int foldMain(int argc, char** argv) {
       if (sparsegrid80_d64::ON) {
         if (pass == 0) (void)sparsegrid80_d64::prepareCfg(STREAM);
         sparsegrid80_d64::setPassConfig(pass == lastPass, STREAM);
+      }
+#endif
+#if LF_SPARSE_GRID80_D64_FAST
+      if (sparsegrid80_d64::FAST_ON) {
+        const bool wantDense = d64FastLastDense && (pass == lastPass);
+        if (wantDense != sparsegrid80_d64::FAST_PASS_DENSE) {
+          if (trunkGraph) {
+            CK(cudaGraphExecDestroy(trunkGraph));
+            trunkGraph = nullptr;
+            d64FastGraphCalls = 0;
+          }
+          sparsegrid80_d64::FAST_PASS_DENSE = wantDense;
+        }
       }
 #endif
 #if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
@@ -2404,6 +2447,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI_QUAD
           (triquad::ST.foldOn && !trunkGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
 #endif
+#if LF_SPARSE_GRID80_D64_FAST
+          (d64FastLastDense && !trunkGraph && pass == lastPass) ||
+#endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
           (seerJob && !trunkGraph && pass == lastPass) ||
 #else
@@ -2423,17 +2469,30 @@ static int foldMain(int argc, char** argv) {
         if (fast && t.C == 256) glu256_80::prepare();
 #endif
         pdlClearPack();
+#if LF_SPARSE_GRID80_D64_FAST
+        const uint64_t d64FastBeforeCap = sparsegrid80_d64::FAST_CALLS;
+#endif
         cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
+#if LF_SPARSE_GRID80_D64_FAST
+        d64FastGraphCalls = sparsegrid80_d64::FAST_CALLS - d64FastBeforeCap;
+        sparsegrid80_d64::FAST_CALLS = d64FastBeforeCap;
+#endif
         const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
           cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
+#if LF_SPARSE_GRID80_D64_FAST
+          d64FastGraphCalls = 0;
+#endif
           t.pass = pass;     // (the capture advanced it, and ran nothing)
           recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
         }
         CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
+#if LF_SPARSE_GRID80_D64_FAST
+      sparsegrid80_d64::FAST_CALLS += d64FastGraphCalls;
+#endif
       afterPass(pass); if (converged(pass)) break;
     }
 #if LF_FL_SP_PASSES != 0
@@ -2455,6 +2514,15 @@ static int foldMain(int argc, char** argv) {
 #endif
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
+#if LF_SPARSE_GRID80_D64_FAST
+    sparsegrid80_d64::FAST_PASS_DENSE = false;
+    if (sparsegrid80_d64::fastTraceEnabled() &&
+        (sparsegrid80_d64::FAST_ON || sparsegrid80_d64::FAST_CALLS > 0)) {
+      fprintf(stderr, "[FL_SP_TRACE] n=%d k_keep=%d sg80_d64_fast_calls=%llu\n",
+              t.n, sparsegrid80_d64::fastKKeep(t.n),
+              (unsigned long long)sparsegrid80_d64::FAST_CALLS);
+    }
+#endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
     if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
 #endif
@@ -3840,6 +3908,10 @@ static int foldMain(int argc, char** argv) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
         fl90::resetJobPvHacc();
         fl90::PV_HACC_HOLD = false;
+#if LF_SPARSE_GRID80_D64_FAST
+        sparsegrid80_d64::FAST_PASS_DENSE = false;
+        sparsegrid80_d64::FAST_CALLS = 0;
+#endif
         FRAME_HOOK = nullptr;
         // A throw inside a pair update skips the normal resets. A later template
         // stack reads its float pair before the trunk sets PAIR16 again.

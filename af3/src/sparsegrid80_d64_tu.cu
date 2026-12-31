@@ -1,19 +1,21 @@
-// sparsegrid80_d64_tu.cu - Standalone TU for Chai-1 D=64 True-Softmax Sub-128 Adaptive-K Sparse Grid Attention.
+// sparsegrid80_d64_tu.cu - Standalone TU for Ampere (sm_80 / sm_86) D=64 Sparse Grid Attention:
+//   - LF_SPARSE_GRID80_D64      : True-Softmax Sub-128 Adaptive-K (Chai-1 / D=64)
+//   - LF_SPARSE_GRID80_D64_FAST : Lean RB=8 pooled Fixed-K (IntelliFold-2 / Chai-1 / D=64)
 //
-// Gated strictly behind LF_SPARSE_GRID80_D64 (empty TU when LF_SPARSE_GRID80_D64 == 0).
+// Gated strictly behind LF_SPARSE_GRID80_D64 || LF_SPARSE_GRID80_D64_FAST (empty TU when both == 0).
 // Device bodies guarded by SG80_D64_DEV (__CUDA_ARCH__ in [800, 890)) so multi-arch builds
 // including sm_75 (T4), sm_89 (Ada), sm_90a (Hopper), and sm_100a/120a (Blackwell) compile cleanly.
 
 #include "sparsegrid80_d64.cuh"
 
-#if LF_SPARSE_GRID80_D64
+#if LF_SPARSE_GRID80_D64 || LF_SPARSE_GRID80_D64_FAST
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
-#if LF_SPARSE_GRID80_D64_HIST
+#if LF_SPARSE_GRID80_D64 && LF_SPARSE_GRID80_D64_HIST
 #include <cstdio>
 #include <cstdlib>
 #endif
@@ -34,9 +36,15 @@ namespace sparsegrid80_d64 {
 namespace {
 
 constexpr float LOG2E = 1.4426950408889634f;
-
-// Persistent per-device 48-byte D64Config for zero-graph-break lastPass tightening.
 constexpr int MAX_DEVS = 64;
+
+inline bool validKernelImage(const cudaFuncAttributes& a) {
+  const int sm = a.binaryVersion > 0 ? a.binaryVersion : a.ptxVersion;
+  return a.ptxVersion >= 80 && a.ptxVersion < 89 && a.numRegs > 4 && sm >= 80 && sm < 89;
+}
+
+#if LF_SPARSE_GRID80_D64
+// Persistent per-device 48-byte D64Config for zero-graph-break lastPass tightening.
 std::atomic<D64Config*> g_devCfg[MAX_DEVS];
 std::atomic<int> g_devCfgMode[MAX_DEVS];  // -1=unset, 0=normal, 1=lastPass, 2=custom
 std::mutex g_cfgMutex;
@@ -89,6 +97,7 @@ inline void armD64Hist() {
   if (once.compare_exchange_strong(exp, true)) std::atexit(reportD64Hist);
 }
 #endif
+#endif  // LF_SPARSE_GRID80_D64
 
 #if SG80_D64_DEV
 __device__ __forceinline__ __half2 d64AsH2(uint32_t u) {
@@ -175,6 +184,7 @@ __device__ __forceinline__ void d64Ldsm4t(uint32_t* r, uint32_t addr) {
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr) : "memory");
 }
 
+#if LF_SPARSE_GRID80_D64
 __device__ __forceinline__ void d64Mma16816f32(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -182,6 +192,7 @@ __device__ __forceinline__ void d64Mma16816f32(float* d, const uint32_t* a, uint
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#endif
 
 __device__ __forceinline__ void d64Mma16816h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
@@ -221,6 +232,7 @@ __device__ __forceinline__ float d64SigmH(float x) {
   return __frcp_rn(1.0f + e);
 }
 
+#if LF_SPARSE_GRID80_D64
 __device__ __forceinline__ float d64Exp2f(float x) {
   float r;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
@@ -235,6 +247,21 @@ __device__ __forceinline__ float d64CombineLog2Mean(float a, float b, float wa, 
 }
 #endif
 
+#if LF_SPARSE_GRID80_D64_FAST
+__device__ __forceinline__ float d64DotU4(uint4 qv, const float2 kf[4]) {
+  const half2* qh = reinterpret_cast<const half2*>(&qv);
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 fq = __half22float2(qh[j]);
+    acc = fmaf(fq.x, kf[j].x, fmaf(fq.y, kf[j].y, acc));
+  }
+  return acc;
+}
+#endif
+#endif  // SG80_D64_DEV
+
+#if LF_SPARSE_GRID80_D64
 // ---------------------------------------------------------------------------
 // Kernel 1: Vectorized 8-Lane All-8-Row D=64 Q/K Pooler + V NaN/Inf Sentinel
 //   - Scans ALL rows r in [0, nRows) inside RB=8 and ALL tokens inside QB=32 / BK=8.
@@ -1288,18 +1315,573 @@ tsm64_select_k(
   (void)B; (void)N; (void)heads; (void)NQ_BLK; (void)NK_BLK; (void)scaleLog2;
 #endif
 }
+#endif  // LF_SPARSE_GRID80_D64
+
+#if LF_SPARSE_GRID80_D64_FAST
+// ---------------------------------------------------------------------------
+// Fast Kernel 1: Single-Pass Streaming RB=8 Pooled D=64 Q/K Pooler + V NaN/Inf Sentinel
+//   - Pools Q (arithmetic mean + exact RMS spread) per (rg8, h, qb) [D=64] in FP16 + float rad.
+//   - Pools K (norm-weighted mean + exact weighted RMS spread) per (rg8, h, kb) [D=64] in
+//     transposed [G*H, 8, NK_BLK, 8] FP16 layout for 100% coalesced uint4 loads in d64_fast_topk_k.
+//   - Scans ALL rows in RB=8 (stride LF_SPARSE_GRID80_D64_FAST_RSTRIDE=1 default) with bitwise
+//     FP16 non-finite checks on Q, K, and (when CHECK_V=1) V -> q_bad / k_bad.
+//   - 1,072 B SMEM, 0 B stack/local spills, unconditional full-warp shuffles.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 6)
+d64_fast_pool_qkv_k(
+    const half* __restrict__ qkvg,     // [B, N, 4*H, 64]
+    half* __restrict__ q_blk_out,      // [G*H, NQ_BLK, 64]
+    float* __restrict__ q_rad_out,     // [G*H, NQ_BLK]
+    uint8_t* __restrict__ q_bad_out,   // [G*H, NQ_BLK]
+    half* __restrict__ k_blk_out,      // [G*H, 8, NK_BLK, 8]
+    float* __restrict__ k_rad_out,     // [G*H, NK_BLK]
+    uint8_t* __restrict__ k_bad_out,   // [G*H, NK_BLK]
+    int B, int N, int heads, int NQ_BLK, int NK_BLK) {
+#if SG80_D64_DEV
+  constexpr int RSTRIDE = LF_SPARSE_GRID80_D64_FAST_RSTRIDE;
+  const int warp = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31);
+  const int tLane = lane >> 3;  // 0..3 (token lane inside BK=8)
+  const int g8 = lane & 7;      // 0..7 (8-channel group across D=64)
+  const int c0 = g8 * 8;
+
+  const int qb = (int)blockIdx.x;
+  const int gh = (int)blockIdx.y;
+  const int g = gh / heads;
+  const int h = gh % heads;
+
+  const int b0 = g * D64_RB;
+  const int b1 = min(B, b0 + D64_RB);
+  const int nRows = b1 - b0;
+  const int kb = qb * 4 + warp;
+  const int k0 = kb * D64_BK;
+  const int k1 = min(N, k0 + D64_BK);
+  const int nTok = (k0 < N) ? (k1 - k0) : 0;
+  const int nSampledRows = (nRows + RSTRIDE - 1) / RSTRIDE;
+  const int nSamples = nSampledRows * nTok;
+
+  const size_t Wd = (size_t)heads * D64_D;
+  const size_t posStride = 4 * Wd;
+  const size_t rowStride = (size_t)N * posStride;
+
+  __shared__ float sQsum[4][D64_D];  // 1,024 B
+  __shared__ float sQsq[4];          //    16 B
+  __shared__ int   sQcnt[4];         //    16 B
+  __shared__ int   sQbad[4];         //    16 B
+
+  float qAcc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float kAcc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float qSqSum = 0.0f;
+  float kWsum = 0.0f;
+  float kWSqSum = 0.0f;
+  int qBadWarp = 0;
+  int kBadWarp = 0;
+
+  for (int r = 0; r < D64_RB; r += RSTRIDE) {
+    const bool rOk = (r < nRows);
+    const size_t rowBase = (size_t)(rOk ? (b0 + r) : 0) * rowStride + (size_t)h * D64_D + c0;
+
+#pragma unroll
+    for (int tp = 0; tp < 2; ++tp) {
+      const int tok = tLane + tp * 4;
+      const bool live = rOk && (tok < nTok);
+      float kf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      float n2 = 0.0f;
+      if (live) {
+        const half* p = qkvg + rowBase + (size_t)(k0 + tok) * posStride;
+        const uint4 qv = __ldg(reinterpret_cast<const uint4*>(p));
+        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(p + Wd));
+        if (d64Uint4HasNonFiniteF16(qv)) qBadWarp = 1;
+        if (d64Uint4HasNonFiniteF16(kv)) kBadWarp = 1;
+#if LF_SPARSE_GRID80_D64_FAST_CHECK_V
+        const uint4 vv = __ldg(reinterpret_cast<const uint4*>(p + 2 * Wd));
+        if (d64Uint4HasNonFiniteF16(vv)) kBadWarp = 1;
+#endif
+        const half2* qh = reinterpret_cast<const half2*>(&qv);
+        const half2* kh = reinterpret_cast<const half2*>(&kv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 fq = __half22float2(qh[j]);
+          const float2 fk = __half22float2(kh[j]);
+          qAcc[2 * j]     += fq.x;
+          qAcc[2 * j + 1] += fq.y;
+          qSqSum = fmaf(fq.x, fq.x, fmaf(fq.y, fq.y, qSqSum));
+          kf[2 * j]     = fk.x;
+          kf[2 * j + 1] = fk.y;
+          n2 = fmaf(fk.x, fk.x, fmaf(fk.y, fk.y, n2));
+        }
+      }
+      // Reduce ||K||^2 across the 8 channel groups (g8 = 0..7 -> XOR masks 1, 2, 4).
+#pragma unroll
+      for (int mask = 1; mask <= 4; mask <<= 1) {
+        n2 += __shfl_xor_sync(0xffffffffu, n2, mask);
+      }
+      if (live) {
+        const float w = sqrtf(n2 + 1e-8f);
+        kWsum += w;
+        kWSqSum = fmaf(w, n2, kWSqSum);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+          kAcc[c] = fmaf(kf[c], w, kAcc[c]);
+        }
+      }
+    }
+  }
+
+  // Reduce across the 4 token lanes (tLane = 0..3 -> XOR masks 8, 16).
+#pragma unroll
+  for (int mask = 8; mask <= 16; mask <<= 1) {
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      qAcc[c] += __shfl_xor_sync(0xffffffffu, qAcc[c], mask);
+      kAcc[c] += __shfl_xor_sync(0xffffffffu, kAcc[c], mask);
+    }
+    qSqSum  += __shfl_xor_sync(0xffffffffu, qSqSum, mask);
+    kWsum   += __shfl_xor_sync(0xffffffffu, kWsum, mask);
+    kWSqSum += __shfl_xor_sync(0xffffffffu, kWSqSum, mask);
+  }
+  // Finish reducing qSqSum across the 8 channel groups (g8 = 0..7 -> XOR masks 1, 2, 4).
+#pragma unroll
+  for (int mask = 1; mask <= 4; mask <<= 1) {
+    qSqSum += __shfl_xor_sync(0xffffffffu, qSqSum, mask);
+  }
+
+  if (kb < NK_BLK) {
+    const float invKw = (nSamples > 0 && !(kWsum <= 1e-8f) && isfinite(kWsum)) ? (1.0f / kWsum) : 0.0f;
+    float kMu[8];
+    float muKsq = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      kMu[c] = kAcc[c] * invKw;
+      muKsq = fmaf(kMu[c], kMu[c], muKsq);
+    }
+#pragma unroll
+    for (int mask = 1; mask <= 4; mask <<= 1) {
+      muKsq += __shfl_xor_sync(0xffffffffu, muKsq, mask);
+    }
+    if (tLane == 0) {
+      uint4 kPack;
+      half2* dstH2 = reinterpret_cast<half2*>(&kPack);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        dstH2[j] = __floats2half2_rn(kMu[2 * j], kMu[2 * j + 1]);
+      }
+      if (d64Uint4HasNonFiniteF16(kPack)) kBadWarp = 1;
+      *reinterpret_cast<uint4*>(k_blk_out + (((size_t)gh * 8 + g8) * NK_BLK + kb) * 8) = kPack;
+    }
+    const float kVar = fmaxf(0.0f, kWSqSum * invKw - muKsq);
+    const float kRad = (nSamples > 0) ? sqrtf(kVar) : 0.0f;
+    if (lane == 0 && nSamples > 0 && !isfinite(kRad)) kBadWarp = 1;
+    const int anyKBad = __any_sync(0xffffffffu, kBadWarp != 0) ? 1 : 0;
+    if (lane == 0) {
+      k_rad_out[(size_t)gh * NK_BLK + kb] = isfinite(kRad) ? kRad : 0.0f;
+      k_bad_out[(size_t)gh * NK_BLK + kb] = (uint8_t)anyKBad;
+    }
+  }
+
+  const int anyQBadW = __any_sync(0xffffffffu, qBadWarp != 0) ? 1 : 0;
+  if (tLane == 0) {
+#pragma unroll
+    for (int c = 0; c < 8; ++c) sQsum[warp][c0 + c] = qAcc[c];
+  }
+  if (lane == 0) {
+    sQsq[warp] = qSqSum;
+    sQcnt[warp] = nSamples;
+    sQbad[warp] = anyQBadW;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int totCnt = sQcnt[0] + sQcnt[1] + sQcnt[2] + sQcnt[3];
+    const float invTot = (totCnt > 0) ? (1.0f / (float)totCnt) : 0.0f;
+    float mq[8];
+    float muQsq = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      mq[c] = (sQsum[0][c0 + c] + sQsum[1][c0 + c] + sQsum[2][c0 + c] + sQsum[3][c0 + c]) * invTot;
+      muQsq = fmaf(mq[c], mq[c], muQsq);
+    }
+#pragma unroll
+    for (int mask = 1; mask <= 4; mask <<= 1) {
+      muQsq += __shfl_xor_sync(0xffffffffu, muQsq, mask);
+    }
+    int qMomBad = 0;
+    if (tLane == 0) {
+      uint4 qPack;
+      half2* dstH2 = reinterpret_cast<half2*>(&qPack);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        dstH2[j] = __floats2half2_rn(mq[2 * j], mq[2 * j + 1]);
+      }
+      if (totCnt > 0 && d64Uint4HasNonFiniteF16(qPack)) qMomBad = 1;
+      *reinterpret_cast<uint4*>(q_blk_out + ((size_t)gh * NQ_BLK + qb) * D64_D + c0) = qPack;
+    }
+    const float totQsq = sQsq[0] + sQsq[1] + sQsq[2] + sQsq[3];
+    const float qRad = (totCnt > 0) ? sqrtf(fmaxf(0.0f, totQsq * invTot - muQsq)) : 0.0f;
+    if (lane == 0 && totCnt > 0 && !isfinite(qRad)) qMomBad = 1;
+    const int anyQMomBad = __any_sync(0xffffffffu, qMomBad != 0) ? 1 : 0;
+    if (lane == 0) {
+      q_rad_out[(size_t)gh * NQ_BLK + qb] = isfinite(qRad) ? qRad : 0.0f;
+      q_bad_out[(size_t)gh * NQ_BLK + qb] = (uint8_t)((sQbad[0] | sQbad[1] | sQbad[2] | sQbad[3] | anyQMomBad) != 0);
+    }
+  }
+#else
+  (void)qkvg; (void)q_blk_out; (void)q_rad_out; (void)q_bad_out;
+  (void)k_blk_out; (void)k_rad_out; (void)k_bad_out;
+  (void)B; (void)N; (void)heads; (void)NQ_BLK; (void)NK_BLK;
+#endif
+}
 
 // ---------------------------------------------------------------------------
-// Kernel 4: 0-B-Static-SMEM 4-CTA/SM D=64 5-Tier Sparse Flash Attention Consumer
-//   - Consumes BlkCnt in {8 (K=64, 2 slabs), 16 (K=128, 4 slabs), 24 (K=192, 6 slabs),
-//                         32 (K=256, 8 slabs), 0 (DENSE, ceil(N/32) slabs)}.
+// Fast Kernel 2: Vectorized uint4 PairBias Block Aggregator (mirrors wide_agg_bias_k)
+//   - Computes b_lse, b_mean, and b_pmass per (h, qb, kb) for H in [4..16], NK_BLK <= 512.
+//   - Strict bitwise FP16 non-finite guard catches NaN, +Inf, AND -Inf without poisoning
+//     finite blocks' gmax/gsum, forcing +Inf into b_lse/b_pmass so top-K always selects it.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 4)
+d64_fast_agg_bias_k(
+    const half* __restrict__ bias_log2,  // [H, N, stride]
+    float* __restrict__ b_lse_out,       // [H, NQ_BLK, NK_BLK]
+    float* __restrict__ b_mean_out,      // [H, NQ_BLK, NK_BLK]
+    float* __restrict__ b_pmass_out,     // [H, NQ_BLK, NK_BLK]
+    int N, int stride, int NQ_BLK, int NK_BLK) {
+#if SG80_D64_DEV
+  const int qb = (int)blockIdx.x;
+  const int h = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const int q0 = qb * D64_QB;
+  const int q1 = min(N, q0 + D64_QB);
+  const half* bHead = bias_log2 + (size_t)h * N * stride;
+
+  __shared__ float s_lse_t[D64_MAX_NK_BLK];  // 2,048 B
+  __shared__ float s_wmax[4];                //    16 B
+  __shared__ float s_wsum[4];                //    16 B
+
+  const float pinf = __int_as_float(0x7f800000);
+  float local_max_t = -1e30f;
+
+  for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
+    const int k0 = kb * D64_BK;
+    const int k1 = min(N, k0 + D64_BK);
+    float mx = -1e30f;
+    float sum = 0.0f;
+    int cnt = 0;
+    int bad = 0;
+    if (k0 + D64_BK <= N) {
+      for (int q = q0; q < q1; ++q) {
+        const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(bHead + (size_t)q * stride + k0));
+        if (d64Uint4HasNonFiniteF16(v4)) {
+          bad = 1;
+        } else {
+          const half2* h2 = reinterpret_cast<const half2*>(&v4);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h2[j]);
+            const float v0 = f.x * D64_FAST_INV_LOG2E;
+            const float v1 = f.y * D64_FAST_INV_LOG2E;
+            mx = fmaxf(mx, fmaxf(v0, v1));
+            sum += v0 + v1;
+          }
+        }
+      }
+      cnt = (q1 - q0) * D64_BK;
+    } else {
+      for (int q = q0; q < q1; ++q) {
+        const half* row = bHead + (size_t)q * stride;
+        for (int k = k0; k < k1; ++k) {
+          const float v = __half2float(row[k]) * D64_FAST_INV_LOG2E;
+          if (!isfinite(v)) bad = 1;
+          else {
+            mx = fmaxf(mx, v);
+            sum += v;
+          }
+          ++cnt;
+        }
+      }
+    }
+
+    const size_t o = ((size_t)h * NQ_BLK + qb) * NK_BLK + kb;
+    if (bad != 0) {
+      b_lse_out[o] = pinf;
+      b_mean_out[o] = 0.0f;
+      s_lse_t[kb] = pinf;
+      continue;
+    }
+
+    float esum = 0.0f;
+    if (k0 + D64_BK <= N) {
+      for (int q = q0; q < q1; ++q) {
+        const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(bHead + (size_t)q * stride + k0));
+        const half2* h2 = reinterpret_cast<const half2*>(&v4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(h2[j]);
+          esum += __expf(f.x * D64_FAST_INV_LOG2E - mx) + __expf(f.y * D64_FAST_INV_LOG2E - mx);
+        }
+      }
+    } else {
+      for (int q = q0; q < q1; ++q) {
+        const half* row = bHead + (size_t)q * stride;
+        for (int k = k0; k < k1; ++k) {
+          esum += __expf(__half2float(row[k]) * D64_FAST_INV_LOG2E - mx);
+        }
+      }
+    }
+
+    const float lse = mx + logf(esum / (float)max(cnt, 1) + 1e-12f);
+    const float mean = sum / (float)max(cnt, 1);
+    b_lse_out[o] = lse;
+    b_mean_out[o] = mean;
+    const float lt = lse * D64_FAST_INV_T_PM;
+    s_lse_t[kb] = lt;
+    if (isfinite(lt)) local_max_t = fmaxf(local_max_t, lt);
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max_t = fmaxf(local_max_t, __shfl_down_sync(0xffffffffu, local_max_t, off));
+  }
+  if ((tid & 31) == 0) s_wmax[tid >> 5] = local_max_t;
+  __syncthreads();
+  const float gmax = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+  __syncthreads();
+
+  float local_esum = 0.0f;
+  for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
+    const float lt = s_lse_t[kb];
+    const bool fin = isfinite(lt);
+    const float e = fin ? __expf(lt - gmax) : 0.0f;
+    s_lse_t[kb] = fin ? e : lt;
+    local_esum += e;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_esum += __shfl_down_sync(0xffffffffu, local_esum, off);
+  }
+  if ((tid & 31) == 0) s_wsum[tid >> 5] = local_esum;
+  __syncthreads();
+  const float gsum = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3] + 1e-12f;
+
+  for (int kb = tid; kb < NK_BLK; kb += blockDim.x) {
+    const size_t o = ((size_t)h * NQ_BLK + qb) * NK_BLK + kb;
+    const float v = s_lse_t[kb];
+    b_pmass_out[o] = isfinite(v) ? (v / gsum) : v;
+  }
+#else
+  (void)bias_log2; (void)b_lse_out; (void)b_mean_out; (void)b_pmass_out;
+  (void)N; (void)stride; (void)NQ_BLK; (void)NK_BLK;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Fast Kernel 3: 4-QB-Tiled Warp-Binary-Search Fixed-K Top-K Selector
+//   - Loads FP16 K_blk ONCE per 4 query blocks (4x HBM reuse, coalesced uint4 loads).
+//   - Scalar dot0..dot3 + #pragma unroll 1 over d=0..7 -> 0 B stack frame, 0 B spills.
+//   - 3-tier uint32 priority: non-finite/k_bad (0xFFFFFFFF) > pinned diag/tail/anchor
+//     ([0xFF800000, 0xFFBFFFFF]) > finite score ([0x00800000, 0xFF7FFFFF]).
+//   - Emits exact NK_KEEP_T unique strictly ascending indices in [0, NK_BLK).
+// ---------------------------------------------------------------------------
+template <int NK_KEEP_T>
+__global__ void __launch_bounds__(128, 4)
+d64_fast_topk_k(
+    const half* __restrict__ Q_blk,      // [G*H, NQ_BLK, 64]
+    const float* __restrict__ q_rad,     // [G*H, NQ_BLK]
+    const half* __restrict__ K_blk,      // [G*H, 8, NK_BLK, 8]
+    const float* __restrict__ k_rad,     // [G*H, NK_BLK]
+    const uint8_t* __restrict__ k_bad,   // [G*H, NK_BLK]
+    const float* __restrict__ b_lse,     // [H, NQ_BLK, NK_BLK]
+    const float* __restrict__ b_mean,    // [H, NQ_BLK, NK_BLK]
+    const float* __restrict__ b_pmass,   // [H, NQ_BLK, NK_BLK]
+    int32_t* __restrict__ BlkIdx,        // [G*H, NQ_BLK, NK_KEEP_T]
+    int heads, int NQ_BLK, int NK_BLK, float scale) {
+#if SG80_D64_DEV
+  static_assert((NK_KEEP_T % 4) == 0 && NK_KEEP_T >= 8 && NK_KEEP_T <= 32,
+                "NK_KEEP_T must be a multiple of 4 in [8, 32]");
+  const int qb0 = (int)blockIdx.x * 4;
+  const int gh = (int)blockIdx.y;
+  const int h = gh % heads;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ uint4 s_q[4][8];                    //   512 B
+  __shared__ float s_qr[4];                      //    16 B
+  __shared__ uint32_t s_ord[4][D64_MAX_NK_BLK];  // 8,192 B
+
+  if (tid < 32) {
+    const int qbi = tid >> 3;
+    const int d8 = tid & 7;
+    const int qb = qb0 + qbi;
+    s_q[qbi][d8] = (qb < NQ_BLK)
+        ? __ldg(reinterpret_cast<const uint4*>(Q_blk + ((size_t)gh * NQ_BLK + qb) * D64_D) + d8)
+        : make_uint4(0u, 0u, 0u, 0u);
+  }
+  if (tid < 4) {
+    const int qb = qb0 + tid;
+    s_qr[tid] = (qb < NQ_BLK) ? __ldg(q_rad + (size_t)gh * NQ_BLK + qb) : 0.0f;
+  }
+  __syncthreads();
+
+  const uint4* k_base = reinterpret_cast<const uint4*>(K_blk + (size_t)gh * NK_BLK * D64_D);
+  const float* kr_base = k_rad + (size_t)gh * NK_BLK;
+  const uint8_t* kb_bad_base = k_bad + (size_t)gh * NK_BLK;
+  const float qr0 = s_qr[0], qr1 = s_qr[1], qr2 = s_qr[2], qr3 = s_qr[3];
+
+  auto storeOrd = [&](int qbi, float dot, float qr, float kr, uint8_t kbBad, int kb) {
+    const int qb = qb0 + qbi;
+    if (qb < NQ_BLK) {
+      const size_t b_off = ((size_t)h * NQ_BLK + qb) * NK_BLK + kb;
+      const float bl = __ldg(b_lse + b_off);
+      const float bm = __ldg(b_mean + b_off);
+      const float bp = __ldg(b_pmass + b_off);
+      const float sc = (dot + D64_FAST_C_ENV * qr * kr) * scale
+                     + D64_FAST_W_LSE * bl
+                     + D64_FAST_W_PM * bp
+                     + D64_FAST_W_BM * (bm > 0.0f ? bm : 0.0f);
+      uint32_t ord;
+      if (kbBad != 0u || !isfinite(sc)) {
+        ord = 0xFFFFFFFFu;
+      } else {
+        const uint32_t baseOrd = d64F32ToOrd(sc);
+        bool pin = false;
+#if LF_SPARSE_GRID80_D64_FAST_PIN_DIAG
+        if (kb >= 4 * qb && kb < 4 * qb + 4) pin = true;
+#endif
+#if LF_SPARSE_GRID80_D64_FAST_PIN_TAIL
+        if (kb == NK_BLK - 1) pin = true;
+#endif
+#if LF_SPARSE_GRID80_D64_FAST_PIN_ANCHOR
+        if (kb == 0) pin = true;
+#endif
+        ord = pin ? (0xFF800000u + (baseOrd >> 10)) : baseOrd;
+      }
+      s_ord[qbi][kb] = ord;
+    }
+  };
+
+  for (int kb = tid; kb < NK_BLK; kb += 128) {
+    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+    const uint4* kp = k_base + kb;
+#pragma unroll 1
+    for (int d = 0; d < 8; ++d) {
+      const uint4 kv = __ldg(kp + (size_t)d * NK_BLK);
+      const half2* kh = reinterpret_cast<const half2*>(&kv);
+      float2 kf[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) kf[j] = __half22float2(kh[j]);
+      dot0 += d64DotU4(s_q[0][d], kf);
+      dot1 += d64DotU4(s_q[1][d], kf);
+      dot2 += d64DotU4(s_q[2][d], kf);
+      dot3 += d64DotU4(s_q[3][d], kf);
+    }
+    const float kr = __ldg(kr_base + kb);
+    const uint8_t kbBad = __ldg(kb_bad_base + kb);
+    storeOrd(0, dot0, qr0, kr, kbBad, kb);
+    storeOrd(1, dot1, qr1, kr, kbBad, kb);
+    storeOrd(2, dot2, qr2, kr, kbBad, kb);
+    storeOrd(3, dot3, qr3, kr, kbBad, kb);
+  }
+  __syncthreads();
+
+  const int qb = qb0 + warp;
+  if (qb >= NQ_BLK) return;
+  const uint32_t* ordPtr = s_ord[warp];
+  int32_t* out_idx = BlkIdx + ((size_t)gh * NQ_BLK + qb) * NK_KEEP_T;
+
+  uint32_t hiKey = 0u, loKey = 0xFFFFFFFFu;
+  for (int idx = lane; idx < NK_BLK; idx += 32) {
+    const uint32_t k = ordPtr[idx];
+    hiKey = max(hiKey, k);
+    loKey = min(loKey, k);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    hiKey = max(hiKey, __shfl_xor_sync(0xffffffffu, hiKey, off));
+    loKey = min(loKey, __shfl_xor_sync(0xffffffffu, loKey, off));
+  }
+
+  uint32_t lo = loKey, hi = hiKey, thr = lo;
+  int gtCnt = -1;
+  for (int it = 0; it < 32; ++it) {
+    const uint32_t mid = lo + ((hi - lo) >> 1);
+    int cnt = 0;
+    for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+      const int idx = baseIdx + lane;
+      cnt += __popc(__ballot_sync(0xffffffffu, (idx < NK_BLK) && (ordPtr[idx] > mid)));
+    }
+    if (cnt == NK_KEEP_T) {
+      thr = mid;
+      gtCnt = cnt;
+      break;
+    }
+    if (cnt > NK_KEEP_T) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+    if (lo >= hi) {
+      thr = lo;
+      break;
+    }
+  }
+
+  const unsigned bit = 1u << lane;
+  if (gtCnt == NK_KEEP_T) {
+    int pos = 0;
+    for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+      const int idx = baseIdx + lane;
+      const unsigned m = __ballot_sync(0xffffffffu, (idx < NK_BLK) && (ordPtr[idx] > thr));
+      if (m & bit) {
+        const int dst = pos + __popc(m & (bit - 1u));
+        if (dst < NK_KEEP_T) out_idx[dst] = idx;
+      }
+      pos += __popc(m);
+    }
+  } else {
+    int gtTot = 0;
+    for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+      const int idx = baseIdx + lane;
+      gtTot += __popc(__ballot_sync(0xffffffffu, (idx < NK_BLK) && (ordPtr[idx] > thr)));
+    }
+    const int eqNeed = NK_KEEP_T - gtTot;
+    int pos = 0, eqTaken = 0;
+    for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+      const int idx = baseIdx + lane;
+      const bool ok = idx < NK_BLK;
+      const uint32_t k = ok ? ordPtr[idx] : 0u;
+      const bool isGt = ok && (k > thr);
+      const bool isEq = ok && (k == thr);
+      const unsigned mEq = __ballot_sync(0xffffffffu, isEq);
+      const int eqBefore = eqTaken + __popc(mEq & (bit - 1u));
+      const unsigned mTake = __ballot_sync(0xffffffffu, isGt || (isEq && eqBefore < eqNeed));
+      if (mTake & bit) {
+        const int dst = pos + __popc(mTake & (bit - 1u));
+        if (dst < NK_KEEP_T) out_idx[dst] = idx;
+      }
+      pos += __popc(mTake);
+      eqTaken += __popc(mEq);
+    }
+  }
+#else
+  (void)Q_blk; (void)q_rad; (void)K_blk; (void)k_rad; (void)k_bad;
+  (void)b_lse; (void)b_mean; (void)b_pmass; (void)BlkIdx;
+  (void)heads; (void)NQ_BLK; (void)NK_BLK; (void)scale;
+#endif
+}
+#endif  // LF_SPARSE_GRID80_D64_FAST
+
+// ---------------------------------------------------------------------------
+// Kernel 4: 0-B-Static-SMEM 4-CTA/SM D=64 Sparse Flash Attention Consumer
+//   - FIXED_NK_KEEP == 0 : 5-tier adaptive consumer reading BlkCnt in {8, 16, 24, 32, 0=DENSE}.
+//   - FIXED_NK_KEEP > 0  : Compile-time fixed-K consumer (8/16/24/32 blocks, 2/4/6/8 slabs)
+//                          with ZERO BlkCnt read, ZERO isDense branch, ZERO CTA wave divergence!
 //   - ZERO static SMEM (#1388 rule): BlkIdx[0..nBlk-1] lives in 1 register `myBlk` per lane
 //     and is read via full-warp __shfl_sync(0xffffffffu, myBlk, idx).
 //   - 36,864 B dynamic SMEM + 0 B static SMEM + 1,024 B reserve = 37,888 B ->
 //     4 CTAs/SM (16 warps/SM) on 164 KiB sm_80 A100/A30 and 2 CTAs/SM on 100 KiB sm_86!
 //   - Zero-padding XOR-swizzled 64-half K/V and 32-half Bias tiles (0 bank conflicts).
 // ---------------------------------------------------------------------------
-template <class OT, int HYB_EXP>
+template <class OT, int HYB_EXP, int FIXED_NK_KEEP = 0>
 __global__ void __launch_bounds__(128, SG80_D64_MIN_BLOCKS)
 sparseFlash80D64K(
     const half* __restrict__ qkvg,
@@ -1313,6 +1895,8 @@ sparseFlash80D64K(
     size_t outRowStride, size_t outPosStride,
     unsigned* __restrict__ pvOvf) {
 #if SG80_D64_DEV
+  static_assert(FIXED_NK_KEEP == 0 || ((FIXED_NK_KEEP % 4) == 0 && FIXED_NK_KEEP >= 8 && FIXED_NK_KEEP <= 32),
+                "FIXED_NK_KEEP must be 0 (adaptive) or a multiple of 4 in [8, 32]");
   constexpr int D = D64_D, RR = 2, BQ = D64_QB, BK_SLAB = D64_BK_SLAB;
   constexpr size_t KV_BYTES = (size_t)RR * 2 * BK_SLAB * D * 2;  // 16,384 B
   constexpr size_t B_BYTES  = (size_t)BQ * BK_SLAB * 2;          //  2,048 B
@@ -1342,13 +1926,24 @@ sparseFlash80D64K(
   const int g = (int)(bRow / D64_RB);
   const int nqBlk = (int)gridDim.x;
   const size_t ghq = ((size_t)g * heads + h) * nqBlk + qb;
-  const int nBlk = (int)BlkCnt[ghq];
-  const bool isDense = (nBlk == 0);
-  const int nkBlk = (n + 7) >> 3;
-  const int nSlabs = isDense ? ((nkBlk + 3) >> 2) : (nBlk >> 2);
+  int nBlk;
+  bool isDense;
+  int nSlabs;
+  if constexpr (FIXED_NK_KEEP > 0) {
+    (void)BlkCnt;
+    nBlk = FIXED_NK_KEEP;
+    isDense = false;
+    nSlabs = FIXED_NK_KEEP / 4;
+  } else {
+    nBlk = (int)BlkCnt[ghq];
+    isDense = (nBlk == 0);
+    const int nkBlk = (n + 7) >> 3;
+    nSlabs = isDense ? ((nkBlk + 3) >> 2) : (nBlk >> 2);
+  }
+  constexpr int IDX_STRIDE = (FIXED_NK_KEEP > 0) ? FIXED_NK_KEEP : D64_MAX_NK_KEEP;
 
   // Register-only block table: 0 B static SMEM! Every lane in every warp holds BlkIdx[lane].
-  const int myBlk = (!isDense && lane < nBlk) ? __ldg(BlkIdx + ghq * D64_MAX_NK_KEEP + lane) : 0;
+  const int myBlk = (!isDense && lane < nBlk) ? __ldg(BlkIdx + ghq * IDX_STRIDE + lane) : 0;
 
   uint32_t rl = bRow + (uint32_t)rg;
   if ((size_t)rl >= rowsTotal) rl = (uint32_t)(rowsTotal - 1);
@@ -1377,7 +1972,7 @@ sparseFlash80D64K(
       const int row = kvRow0 + k * 8;
       const int idx = slab * 4 + k;
       const int kbShfl = __shfl_sync(0xffffffffu, myBlk, idx);
-      const int kb = isDense ? idx : kbShfl;
+      const int kb = (FIXED_NK_KEEP > 0) ? kbShfl : (isDense ? idx : kbShfl);
       const int phys = kb * 8 + kvRow0;
       const bool ok = (phys < n);
       const half* p = base + (size_t)(ok ? phys : 0) * posStride + Wd + kvCol0;
@@ -1387,7 +1982,7 @@ sparseFlash80D64K(
     }
     const int bIdx = slab * 4 + bKb;
     const int kbBShfl = __shfl_sync(0xffffffffu, myBlk, bIdx);
-    const int kbB = isDense ? bIdx : kbBShfl;
+    const int kbB = (FIXED_NK_KEEP > 0) ? kbBShfl : (isDense ? bIdx : kbBShfl);
     const int physK0 = kbB * 8;
     const bool kbOk = (physK0 < n);
     const uint32_t bSm = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)(d64Swizzle32(bQi, bKb * 8) * 2);
@@ -1471,12 +2066,16 @@ sparseFlash80D64K(
     // Apply padding mask (-Inf = 0xFC00) AFTER QK MMA + live-lane non-finite promotion so
     // padded keys remain masked out and never falsely set pvOvf.
     // CTA-uniform guard -> full-warp __shfl_sync(0xffffffffu, myBlk, idx).
-    if (((n & 7) != 0) || (isDense && (slab == nSlabs - 1) && ((n & 31) != 0))) {
+    bool needTailMask = ((n & 7) != 0);
+    if constexpr (FIXED_NK_KEEP == 0) {
+      needTailMask = needTailMask || (isDense && (slab == nSlabs - 1) && ((n & 31) != 0));
+    }
+    if (needTailMask) {
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
         const int idx = slab * 4 + nt;
         const int kbShfl = __shfl_sync(0xffffffffu, myBlk, idx);
-        const int kb = isDense ? idx : kbShfl;
+        const int kb = (FIXED_NK_KEEP > 0) ? kbShfl : (isDense ? idx : kbShfl);
         const int phys0 = kb * 8 + tig * 2;
         if (phys0 >= n) {
           sh[nt][0] = 0xFC00FC00u; sh[nt][1] = 0xFC00FC00u;
@@ -1641,6 +2240,7 @@ sparseFlash80D64K(
 #endif
 }
 
+#if LF_SPARSE_GRID80_D64
 template <class OT>
 inline bool launchImpl(const half* qkvg, const half* bias, int stride, OT* out,
                        int n, int heads, size_t rows, float scale, bool trOut,
@@ -1707,25 +2307,199 @@ inline bool launchImpl(const half* qkvg, const half* bias, int stride, OT* out,
     const size_t gOffIdx = gOffCnt * D64_MAX_NK_KEEP;
     const dim3 grid((unsigned)nqBlk, (unsigned)(heads * ((r + 1) / 2)));
     if constexpr (std::is_same_v<OT, half>) {
-      sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_HYB_EXP><<<grid, 128, D64_SMEM_BYTES, stream>>>(
+      sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_HYB_EXP, 0><<<grid, 128, D64_SMEM_BYTES, stream>>>(
           qkvg + at * rowStride, bias, stride, BlkIdx + gOffIdx, BlkCnt + gOffCnt, out + at * outRowStride,
           n, heads, scale, r, rowStride, posStride, outRowStride, outPosStride, pvOvf);
     } else {
-      sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_HYB_EXP><<<grid, 128, D64_SMEM_BYTES, stream>>>(
+      sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_HYB_EXP, 0><<<grid, 128, D64_SMEM_BYTES, stream>>>(
           qkvg + at * rowStride, bias, stride, BlkIdx + gOffIdx, BlkCnt + gOffCnt, out + at * outRowStride,
           n, heads, scale, r, rowStride, posStride, outRowStride, outPosStride, pvOvf);
     }
   }
   return true;
 }
+#endif  // LF_SPARSE_GRID80_D64
 
-inline bool validKernelImage(const cudaFuncAttributes& a) {
-  const int sm = a.binaryVersion > 0 ? a.binaryVersion : a.ptxVersion;
-  return a.ptxVersion >= 80 && a.ptxVersion < 89 && a.numRegs > 4 && sm >= 80 && sm < 89;
+#if LF_SPARSE_GRID80_D64_FAST
+// Per-device fast readiness and optional managed workspace (multi-device + capture safe).
+std::atomic<int> g_fastDevState[MAX_DEVS];
+std::atomic<void*> g_fastWs[MAX_DEVS];
+std::atomic<size_t> g_fastWsBytes[MAX_DEVS];
+std::mutex g_fastMutex;
+std::once_flag g_fastInitFlag;
+
+inline void ensureFastArraysInit() {
+  std::call_once(g_fastInitFlag, [] {
+    for (int i = 0; i < MAX_DEVS; ++i) {
+      g_fastDevState[i].store(-1, std::memory_order_relaxed);
+      g_fastWs[i].store(nullptr, std::memory_order_relaxed);
+      g_fastWsBytes[i].store(0u, std::memory_order_relaxed);
+    }
+  });
 }
+
+template <int NK_KEEP_T>
+inline bool checkFastTierAttrs() {
+  cudaFuncAttributes aT{}, aH{}, aB{};
+  if (cudaFuncGetAttributes(&aT, d64_fast_topk_k<NK_KEEP_T>) != cudaSuccess ||
+      cudaFuncGetAttributes(&aH, sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_FAST_HYB_EXP, NK_KEEP_T>) != cudaSuccess ||
+      cudaFuncGetAttributes(&aB, sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_FAST_HYB_EXP, NK_KEEP_T>) != cudaSuccess ||
+      !validKernelImage(aT) || !validKernelImage(aH) || !validKernelImage(aB)) {
+    return false;
+  }
+  return cudaFuncSetAttribute(sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_FAST_HYB_EXP, NK_KEEP_T>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)D64_SMEM_BYTES) == cudaSuccess &&
+         cudaFuncSetAttribute(sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_FAST_HYB_EXP, NK_KEEP_T>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)D64_SMEM_BYTES) == cudaSuccess;
+}
+
+template <class OT, int NK_KEEP_T>
+inline cudaError_t launchFastTier(
+    const half* qkvg, const half* bias, int stride, OT* out,
+    int B, int n, int heads, int nqBlk, int nkBlk, int G,
+    float scale, size_t rows, size_t rowStride, size_t posStride,
+    size_t outRowStride, size_t outPosStride,
+    half* Q_blk, float* q_rad, uint8_t* q_bad,
+    half* K_blk, float* k_rad, uint8_t* k_bad,
+    float* b_lse, float* b_mean, float* b_pm,
+    int32_t* BlkIdx, unsigned* pvOvf, cudaStream_t stream) {
+  d64_fast_pool_qkv_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
+      qkvg, Q_blk, q_rad, q_bad, K_blk, k_rad, k_bad, B, n, heads, nqBlk, nkBlk);
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+
+  d64_fast_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
+      bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
+  err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+
+  d64_fast_topk_k<NK_KEEP_T><<<dim3((unsigned)((nqBlk + 3) / 4), (unsigned)(G * heads)), 128, 0, stream>>>(
+      Q_blk, q_rad, K_blk, k_rad, k_bad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, scale);
+  err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+
+  size_t per = (size_t)(65535 / heads) * 2;
+  per &= ~(size_t)(D64_RB - 1);
+  if (per == 0) per = D64_RB;
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = (rows - at < per) ? (rows - at) : per;
+    const size_t gOffIdx = (at / D64_RB) * (size_t)heads * (size_t)nqBlk * (size_t)NK_KEEP_T;
+    const dim3 grid((unsigned)nqBlk, (unsigned)(heads * ((r + 1) / 2)));
+    sparseFlash80D64K<OT, LF_SPARSE_GRID80_D64_FAST_HYB_EXP, NK_KEEP_T>
+        <<<grid, 128, D64_SMEM_BYTES, stream>>>(
+            qkvg + at * rowStride, bias, stride, BlkIdx + gOffIdx, nullptr, out + at * outRowStride,
+            n, heads, scale, r, rowStride, posStride, outRowStride, outPosStride, pvOvf);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+  }
+  return cudaSuccess;
+}
+
+template <class OT>
+inline bool launchFastImpl(const half* qkvg, const half* bias, int stride, OT* out,
+                           int n, int heads, size_t rows, float scale, bool trOut,
+                           void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                           cudaError_t* outErr) {
+  if (outErr) *outErr = cudaSuccess;
+  if (!qkvg || !bias || !out || n <= 0 || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) {
+    return false;
+  }
+  if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
+  const int nqBlk = (n + D64_QB - 1) / D64_QB;
+  const int nkBlk = (n + D64_BK - 1) / D64_BK;
+  const int nkKeep = fastNkKeep(n);
+  if (stride < nkBlk * D64_BK || nkBlk > D64_MAX_NK_BLK) return false;
+  if (nkKeep != 8 && nkKeep != 16 && nkKeep != 24 && nkKeep != 32) return false;
+  if (nkKeep >= nkBlk) return false;
+
+  const size_t Wd = (size_t)heads * D64_D;
+  const size_t posStride = 4 * Wd;
+  const size_t rowStride = (size_t)n * posStride;
+  const size_t outRowStride = trOut ? Wd : (size_t)n * Wd;
+  const size_t outPosStride = trOut ? rows * Wd : Wd;
+  if ((rowStride & 7) != 0 || (posStride & 7) != 0 || (outRowStride & 7) != 0 || (outPosStride & 7) != 0) {
+    return false;
+  }
+
+  ensureFastArraysInit();
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= MAX_DEVS) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (g_fastDevState[dev].load(std::memory_order_acquire) != 1) {
+    if (!fastReady(stream)) return false;
+  }
+
+  const D64FastLayout m = fastLayoutFor(n, rows, heads, nkKeep);
+  void* ws = metaBuf;
+  if (!ws) {
+    void* devWs = g_fastWs[dev].load(std::memory_order_acquire);
+    const size_t devBytes = g_fastWsBytes[dev].load(std::memory_order_acquire);
+    if (!devWs || devBytes < m.totalBytes) {
+      if (!prepareFastWorkspace(m.totalBytes, stream)) return false;
+      devWs = g_fastWs[dev].load(std::memory_order_acquire);
+      if (!devWs || g_fastWsBytes[dev].load(std::memory_order_acquire) < m.totalBytes) return false;
+    }
+    ws = devWs;
+  }
+  if (((uintptr_t)ws & 15) != 0) return false;
+
+  const int B = (int)rows;
+  const int G = (B + D64_RB - 1) / D64_RB;
+  char* base = static_cast<char*>(ws);
+  half* Q_blk     = reinterpret_cast<half*>(base + m.offQblk);
+  float* q_rad    = reinterpret_cast<float*>(base + m.offQrad);
+  uint8_t* q_bad  = reinterpret_cast<uint8_t*>(base + m.offQbad);
+  half* K_blk     = reinterpret_cast<half*>(base + m.offKblk);
+  float* k_rad    = reinterpret_cast<float*>(base + m.offKrad);
+  uint8_t* k_bad  = reinterpret_cast<uint8_t*>(base + m.offKbad);
+  float* b_lse    = reinterpret_cast<float*>(base + m.offBlse);
+  float* b_mean   = reinterpret_cast<float*>(base + m.offBmean);
+  float* b_pm     = reinterpret_cast<float*>(base + m.offBpm);
+  int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBlkIdx);
+
+  cudaError_t err = cudaErrorInvalidValue;
+  switch (nkKeep) {
+    case 8:
+      err = launchFastTier<OT, 8>(qkvg, bias, stride, out, B, n, heads, nqBlk, nkBlk, G, scale, rows,
+                                  rowStride, posStride, outRowStride, outPosStride,
+                                  Q_blk, q_rad, q_bad, K_blk, k_rad, k_bad, b_lse, b_mean, b_pm,
+                                  BlkIdx, pvOvf, stream);
+      break;
+    case 16:
+      err = launchFastTier<OT, 16>(qkvg, bias, stride, out, B, n, heads, nqBlk, nkBlk, G, scale, rows,
+                                   rowStride, posStride, outRowStride, outPosStride,
+                                   Q_blk, q_rad, q_bad, K_blk, k_rad, k_bad, b_lse, b_mean, b_pm,
+                                   BlkIdx, pvOvf, stream);
+      break;
+    case 24:
+      err = launchFastTier<OT, 24>(qkvg, bias, stride, out, B, n, heads, nqBlk, nkBlk, G, scale, rows,
+                                   rowStride, posStride, outRowStride, outPosStride,
+                                   Q_blk, q_rad, q_bad, K_blk, k_rad, k_bad, b_lse, b_mean, b_pm,
+                                   BlkIdx, pvOvf, stream);
+      break;
+    case 32:
+      err = launchFastTier<OT, 32>(qkvg, bias, stride, out, B, n, heads, nqBlk, nkBlk, G, scale, rows,
+                                   rowStride, posStride, outRowStride, outPosStride,
+                                   Q_blk, q_rad, q_bad, K_blk, k_rad, k_bad, b_lse, b_mean, b_pm,
+                                   BlkIdx, pvOvf, stream);
+      break;
+    default:
+      return false;
+  }
+  if (err != cudaSuccess) {
+    if (outErr) *outErr = err;
+    return false;
+  }
+  ++FAST_CALLS;
+  return true;
+}
+#endif  // LF_SPARSE_GRID80_D64_FAST
 
 }  // namespace
 
+#if LF_SPARSE_GRID80_D64
 bool prepareCfg(cudaStream_t stream) {
   ensureCfgArraysInit();
   int dev = -1;
@@ -1860,8 +2634,8 @@ bool ready() {
   }
   cudaFuncAttributes aH{}, aB{}, aP{}, aA{}, aS{};
   const bool ok =
-      cudaFuncGetAttributes(&aH, sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_HYB_EXP>) == cudaSuccess &&
-      cudaFuncGetAttributes(&aB, sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_HYB_EXP>) == cudaSuccess &&
+      cudaFuncGetAttributes(&aH, sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_HYB_EXP, 0>) == cudaSuccess &&
+      cudaFuncGetAttributes(&aB, sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_HYB_EXP, 0>) == cudaSuccess &&
       cudaFuncGetAttributes(&aP, tsm64_pool_qkv_k) == cudaSuccess &&
       cudaFuncGetAttributes(&aA, tsm64_agg_bias_k) == cudaSuccess &&
       cudaFuncGetAttributes(&aS, tsm64_select_k) == cudaSuccess &&
@@ -1876,9 +2650,9 @@ bool ready() {
     return false;
   }
   const bool setOk =
-      cudaFuncSetAttribute(sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_HYB_EXP>,
+      cudaFuncSetAttribute(sparseFlash80D64K<half, LF_SPARSE_GRID80_D64_HYB_EXP, 0>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)D64_SMEM_BYTES) == cudaSuccess &&
-      cudaFuncSetAttribute(sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_HYB_EXP>,
+      cudaFuncSetAttribute(sparseFlash80D64K<__nv_bfloat16, LF_SPARSE_GRID80_D64_HYB_EXP, 0>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)D64_SMEM_BYTES) == cudaSuccess &&
       cudaFuncSetAttribute(tsm64_select_k,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(D64_MAX_NK_BLK * 96)) == cudaSuccess;
@@ -1905,6 +2679,139 @@ bool launchBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* o
                 void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
   return launchImpl<__nv_bfloat16>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
 }
+#endif  // LF_SPARSE_GRID80_D64
+
+#if LF_SPARSE_GRID80_D64_FAST
+bool fastReady(cudaStream_t stream) {
+  ensureFastArraysInit();
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= MAX_DEVS) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int cached = g_fastDevState[dev].load(std::memory_order_acquire);
+  if (cached >= 0) return cached != 0;
+
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+    (void)cudaGetLastError();
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(g_fastMutex);
+  const int recheck = g_fastDevState[dev].load(std::memory_order_acquire);
+  if (recheck >= 0) return recheck != 0;
+
+  int major = -1, minor = -1, maxSmemOptIn = 0, perSm = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maxSmemOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    g_fastDevState[dev].store(0, std::memory_order_release);
+    return false;
+  }
+  const int cc = major * 10 + minor;
+  if (!fastDeviceOk(cc) || (size_t)maxSmemOptIn < D64_SMEM_BYTES || (size_t)perSm < 2 * D64_SMEM_BYTES) {
+    g_fastDevState[dev].store(0, std::memory_order_release);
+    return false;
+  }
+
+  cudaFuncAttributes aP{}, aA{};
+  const bool ok =
+      cudaFuncGetAttributes(&aP, d64_fast_pool_qkv_k) == cudaSuccess &&
+      cudaFuncGetAttributes(&aA, d64_fast_agg_bias_k) == cudaSuccess &&
+      validKernelImage(aP) &&
+      validKernelImage(aA) &&
+      checkFastTierAttrs<8>() &&
+      checkFastTierAttrs<16>() &&
+      checkFastTierAttrs<24>() &&
+      checkFastTierAttrs<32>();
+  if (!ok) {
+    (void)cudaGetLastError();
+    g_fastDevState[dev].store(0, std::memory_order_release);
+    return false;
+  }
+  g_fastDevState[dev].store(1, std::memory_order_release);
+  return true;
+}
+
+bool prepareFastWorkspace(size_t bytes, cudaStream_t stream) {
+  ensureFastArraysInit();
+  if (bytes == 0) return true;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= MAX_DEVS) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (g_fastWs[dev].load(std::memory_order_acquire) != nullptr &&
+      g_fastWsBytes[dev].load(std::memory_order_acquire) >= bytes) {
+    return true;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_fastMutex);
+  if (g_fastWs[dev].load(std::memory_order_acquire) != nullptr &&
+      g_fastWsBytes[dev].load(std::memory_order_acquire) >= bytes) {
+    return true;
+  }
+  void* fresh = nullptr;
+  if (cudaMalloc(&fresh, bytes) != cudaSuccess || !fresh) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  void* old = g_fastWs[dev].exchange(fresh, std::memory_order_acq_rel);
+  g_fastWsBytes[dev].store(bytes, std::memory_order_release);
+  if (old) {
+    (void)cudaStreamSynchronize(stream);
+    (void)cudaFree(old);
+    (void)cudaGetLastError();
+  }
+  return true;
+}
+
+void releaseFast() {
+  ensureFastArraysInit();
+  std::lock_guard<std::mutex> lock(g_fastMutex);
+  int origDev = -1;
+  (void)cudaGetDevice(&origDev);
+  for (int i = 0; i < MAX_DEVS; ++i) {
+    void* p = g_fastWs[i].exchange(nullptr, std::memory_order_acq_rel);
+    g_fastWsBytes[i].store(0u, std::memory_order_release);
+    if (p) {
+      if (cudaSetDevice(i) == cudaSuccess) {
+        (void)cudaFree(p);
+      }
+      (void)cudaGetLastError();
+    }
+  }
+  if (origDev >= 0) {
+    (void)cudaSetDevice(origDev);
+    (void)cudaGetLastError();
+  }
+  FAST_PASS_DENSE = false;
+  FAST_CALLS = 0;
+}
+
+bool launchFastF16(const half* qkvg, const half* bias, int stride, half* out,
+                   int n, int heads, size_t rows, float scale, bool trOut,
+                   void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                   cudaError_t* outErr) {
+  return launchFastImpl<half>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                              metaBuf, pvOvf, stream, outErr);
+}
+
+bool launchFastBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
+                    int n, int heads, size_t rows, float scale, bool trOut,
+                    void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                    cudaError_t* outErr) {
+  return launchFastImpl<__nv_bfloat16>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                       metaBuf, pvOvf, stream, outErr);
+}
+#endif  // LF_SPARSE_GRID80_D64_FAST
 
 }  // namespace sparsegrid80_d64
-#endif  // LF_SPARSE_GRID80_D64
+#endif  // LF_SPARSE_GRID80_D64 || LF_SPARSE_GRID80_D64_FAST

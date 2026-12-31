@@ -6798,8 +6798,25 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     spWideFixed = sparsegrid80::fixedBytesWide(n, heads);
   }
 #endif
+#if LF_SPARSE_GRID80_D64_FAST && defined(LF_AF3_MAIN_TU)
+  const bool spD64Fast = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && !outBias &&
+                         (!PAIR16 || !tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT) &&
+                         MASK_ALL_ONES && !GRID_JOIN.want && !mg::splitting(pair) &&
+                         !FLASH_QHI && !flashRegStaged() &&
+                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                         sparsegrid80_d64::fastEligible(ccOf(), n, heads, D, n, pre.c_str());
+  if (spD64Fast) {
+    spWidePerRow = sparsegrid80_d64::fastBytesPerRow(n, heads);
+    perRow += spWidePerRow;
+    spWideFixed = sparsegrid80_d64::fastFixedBytes(n, heads);
+  }
+#endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
-  const bool spD64 = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
+  const bool spD64 =
+#if LF_SPARSE_GRID80_D64_FAST
+                     !spD64Fast &&
+#endif
+                     std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
                      (!tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT) &&
                      MASK_ALL_ONES && !GRID_JOIN.want && !mg::splitting(pair) &&
                      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -6892,6 +6909,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
     if (spWide && R < (size_t)n && R > (size_t)sparsegrid80::WIDE_RB) R -= R % sparsegrid80::WIDE_RB;
+#endif
+#if LF_SPARSE_GRID80_D64_FAST && defined(LF_AF3_MAIN_TU)
+    if (spD64Fast && R < (size_t)n && R > (size_t)sparsegrid80_d64::D64_RB) R -= R % sparsegrid80_d64::D64_RB;
 #endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
     if (spD64 && R < (size_t)n && R > (size_t)sparsegrid80_d64::D64_RB) R -= R % sparsegrid80_d64::D64_RB;
@@ -7792,6 +7812,26 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #endif
+#if LF_SPARSE_GRID80_D64_FAST && defined(LF_AF3_MAIN_TU)
+        if (!directDone && spD64Fast && !m && (R >= (size_t)n || R % sparsegrid80_d64::D64_RB == 0) &&
+            (r0 % sparsegrid80_d64::D64_RB == 0) && (rows % sparsegrid80_d64::D64_RB == 0 || r0 + rows == (size_t)ghi) &&
+            sparsegrid80_d64::fastEligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+          unsigned* ovf = fl90::pvOvfSlot();
+          if (!ovf && !capturingNow()) ovf = fl90::pvOvfDev();
+          if (ovf) {
+            char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80_d64::fastMetaBytes(n, rows, heads));
+            cudaError_t fastErr = cudaSuccess;
+            if (sparsegrid80_d64::launchFast<P16>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut,
+                                                  spMeta, ovf, STREAM, &fastErr)) {
+              fl90::PV_HACC_USED = true;
+              CK(cudaGetLastError());
+              directDone = true;
+            } else if (fastErr != cudaSuccess) {
+              CK(fastErr);
+            }
+          }
+        }
+#endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
         if (!directDone && spD64 && !m && (R >= (size_t)n || R % sparsegrid80_d64::D64_RB == 0) &&
             (r0 % sparsegrid80_d64::D64_RB == 0) && (rows % sparsegrid80_d64::D64_RB == 0 || r0 + rows == (size_t)ghi) &&
@@ -7965,7 +8005,31 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       if (!PAIR16 && !outBias && trOut) {
         half* gh = scratch<half>("grid.gathered", prs * Wd);
-        if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true)) {
+        bool directDoneH = false;
+#if LF_SPARSE_GRID80_D64_FAST && defined(LF_AF3_MAIN_TU)
+        if (spD64Fast && !m && (R >= (size_t)n || R % sparsegrid80_d64::D64_RB == 0) &&
+            (r0 % sparsegrid80_d64::D64_RB == 0) && (rows % sparsegrid80_d64::D64_RB == 0 || r0 + rows == (size_t)ghi) &&
+            sparsegrid80_d64::fastEligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+          unsigned* ovf = fl90::pvOvfSlot();
+          if (!ovf && !capturingNow()) ovf = fl90::pvOvfDev();
+          if (ovf) {
+            char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80_d64::fastMetaBytes(n, rows, heads));
+            cudaError_t fastErr = cudaSuccess;
+            if (sparsegrid80_d64::launchFast<half>(qkvgOut, bias, stride, gh, n, heads, rows, scale, true,
+                                                   spMeta, ovf, STREAM, &fastErr)) {
+              fl90::PV_HACC_USED = true;
+              CK(cudaGetLastError());
+              directDoneH = true;
+            } else if (fastErr != cudaSuccess) {
+              CK(fastErr);
+            }
+          }
+        }
+#endif
+        if (!directDoneH) {
+          directDoneH = flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true);
+        }
+        if (directDoneH) {
           endG256K8();
           if (trOutChunk)
             linearStrided<half, float>(gh, Wd, rows * Wd, into(pair) + r0 * C, C, (size_t)n * C, (int)rows, n, Wd, C,
@@ -7978,11 +8042,34 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
     bool wideDone = false;
-    if constexpr (std::is_same_v<T, half>) if (wide8) {
-      uint8_t* kv8 = scratch<uint8_t>("grid.kv8", prs * 2 * Wd);
-      packKv8K<<<blocks(prs * Wd / 8), 256, 0, STREAM>>>(qkvgOut, kv8, kv8 + prs * Wd, prs, Wd);
-      flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
-      wideDone = true;
+    if constexpr (std::is_same_v<T, half>) {
+#if LF_SPARSE_GRID80_D64_FAST && defined(LF_AF3_MAIN_TU)
+      if (!wide8 && spD64Fast && (MASK_ALL_ONES || !mask) &&
+          (R >= (size_t)n || R % sparsegrid80_d64::D64_RB == 0) &&
+          (r0 % sparsegrid80_d64::D64_RB == 0) && (rows % sparsegrid80_d64::D64_RB == 0 || r0 + rows == (size_t)ghi) &&
+          sparsegrid80_d64::fastEligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+        unsigned* ovf = fl90::pvOvfSlot();
+        if (!ovf && !capturingNow()) ovf = fl90::pvOvfDev();
+        if (ovf) {
+          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80_d64::fastMetaBytes(n, rows, heads));
+          cudaError_t fastErr = cudaSuccess;
+          if (sparsegrid80_d64::launchFast<half>(qkvgOut, bias, stride, gathered, n, heads, rows, scale, false,
+                                                 spMeta, ovf, STREAM, &fastErr)) {
+            fl90::PV_HACC_USED = true;
+            CK(cudaGetLastError());
+            wideDone = true;
+          } else if (fastErr != cudaSuccess) {
+            CK(fastErr);
+          }
+        }
+      }
+#endif
+      if (!wideDone && wide8) {
+        uint8_t* kv8 = scratch<uint8_t>("grid.kv8", prs * 2 * Wd);
+        packKv8K<<<blocks(prs * Wd / 8), 256, 0, STREAM>>>(qkvgOut, kv8, kv8 + prs * Wd, prs, Wd);
+        flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
+        wideDone = true;
+      }
     }
     if (!wideDone)
       flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
@@ -8052,8 +8139,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (g90StreamRelease) releaseScratchStream({ "grid.gathered8" });
 #endif
 #endif
-#if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
-    if (LF_SPARSE_GRID80_WIDE_SM80 || spD64) releaseScratchStream({ "grid.sp.meta" });
+#if (LF_SPARSE_GRID80_D64 || LF_SPARSE_GRID80_D64_FAST) && defined(LF_AF3_MAIN_TU)
+    bool relSpMeta = LF_SPARSE_GRID80_WIDE_SM80;
+#if LF_SPARSE_GRID80_D64
+    relSpMeta = relSpMeta || spD64;
+#endif
+#if LF_SPARSE_GRID80_D64_FAST
+    relSpMeta = relSpMeta || spD64Fast;
+#endif
+    if (relSpMeta) releaseScratchStream({ "grid.sp.meta" });
 #else
     if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
 #endif
