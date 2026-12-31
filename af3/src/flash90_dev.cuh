@@ -47,6 +47,17 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 constexpr size_t SP_SMP_HALVES = (size_t)4 * 32 * 4 * 2048;     // [head][query tile][sample][key]
+#ifndef LF_FL_SP_FUSE_REPACK
+#define LF_FL_SP_FUSE_REPACK 0
+#endif
+#ifndef LF_FL_SP_FUSE_REPACK_ENV
+#define LF_FL_SP_FUSE_REPACK_ENV 0
+#endif
+#if LF_FL_SP_FUSE_REPACK
+constexpr size_t SP_FUSE_BIAS_BYTES  = (size_t)4u * 32u * 4u * 128u * 16u;       // 1 MiB: [4][32][4][128] uint4 WGMMA d[0..15]
+constexpr size_t SP_FUSE_MASK_BYTES  = (size_t)4u * 32u * 128u * 4u;             // 64 KiB: [4][32][128] u32 (lo16=m0, hi16=m1)
+constexpr size_t SP_FUSE_PHASE_BYTES = SP_FUSE_BIAS_BYTES + SP_FUSE_MASK_BYTES;  // 1 MiB + 64 KiB per stagger phase
+#endif
 // (#1244 host-only zero-launch selector reuse, mode 2 only: AF3_FL_SP_SEL = bitmask of sparse passes that run the selector
 //  (bit 0 always forced on). On reuse passes launchSpSel skips BOTH selector kernels completely and the attention consumes
 //  the slot written by the last select pass via a separate reuse CUDA graph -> zero selector launches, zero PDL bubbles.)
@@ -831,8 +842,14 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   uint32_t* buf = reinterpret_cast<uint32_t*>(p.out);
   uint32_t* qtMaskG = buf + 16;
   const int spMode = p.tailE, spK = p.tailHA, spDiag = p.tailHB;
+#if LF_FL_SP_FUSE_REPACK
+  const bool fuseRepack = (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && (lmAlphaPct == -5 || lmAlphaPct == -6));
+  const bool softOnly = fuseRepack || (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && (lmAlphaPct == -2 || lmAlphaPct == -3));
+  const int smpStep = (lmBiasOut == nullptr && (lmAlphaPct == -3 || lmAlphaPct == -4 || lmAlphaPct == -6)) ? 1 : 2;     // (#1269: -3 / -4 / -6 = positions 24 and 56 too)
+#else
   const bool softOnly = (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && (lmAlphaPct == -2 || lmAlphaPct == -3));
   const int smpStep = (lmBiasOut == nullptr && lmAlphaPct <= -3) ? 1 : 2;     // (#1269: -3 / -4 = positions 24 and 56 too)
+#endif
   const float spTau = p.pv8Th, rowTileFrac = p.scale;
   auto warpMax = [](float v) {
 #pragma unroll
@@ -874,6 +891,82 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
       const int kt = kt0 + warp;
       const int kcnt = (kt * 64 + 64 <= n) ? 64 : (n - kt * 64);
       const uint8_t* tPtr = smem + warp * 8192;
+#if LF_FL_SP_FUSE_REPACK
+      if (fuseRepack) {
+        // Direct race-free scatter into WGMMA d[0..15] biasWg + split-halfword negInfMask (lo16=m0, hi16=m1), zero atomics/memset.
+        uint8_t* fuseBase = reinterpret_cast<uint8_t*>(const_cast<float*>(p.qBias));
+        const int n8 = lane >> 2;
+        const int tid4 = lane & 3;
+        const int c = n8 >> 1;
+        const int halfC = n8 & 1;
+        const int kLoc0 = lane * 2;
+        const int kLoc1 = kLoc0 + 1;
+        const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
+        const int wDst = qt >> 3;
+        const int isHi8 = (qt >> 2) & 1;
+        const int xyzw = halfC * 2 + isHi8;
+        const int nPh = (smpStep == 1) ? 2 : 1;
+        for (int phIdx = 0; phIdx < nPh; ++phIdx) {
+          uint8_t* phBase = fuseBase + (size_t)phIdx * SP_FUSE_PHASE_BYTES;
+          uint32_t* biasWgU32 = reinterpret_cast<uint32_t*>(phBase);
+          uint32_t* negInfMask32 = reinterpret_cast<uint32_t*>(phBase + SP_FUSE_BIAS_BYTES);
+          uint16_t* negInfMask16 = reinterpret_cast<uint16_t*>(negInfMask32);
+          for (int r = 0; r < 2; ++r) {
+            const int q = r * 2 + phIdx;
+            const int ql = (q * 16 + 8 < qcnt) ? (q * 16 + 8) : (qcnt - 1);
+            uint16_t u0 = 0u, u1 = 0u;
+            uint32_t mask0 = 0u, mask1 = 0u;
+            if (kLoc0 < kcnt) {
+              uint16_t raw;
+              if constexpr (BT) {
+                raw = *reinterpret_cast<const uint16_t*>(tPtr + kLoc0 * 128 + ((((ql >> 3) ^ (kLoc0 & 7)) << 4) + ((ql & 7) << 1)));
+              } else {
+                raw = *reinterpret_cast<const uint16_t*>(tPtr + ql * 128 + ((((kLoc0 >> 3) ^ (ql & 7)) << 4) + ((kLoc0 & 7) << 1)));
+              }
+              if (raw == 0xfc00u) mask0 = 1u;
+              else if (!(((raw & 0x7fffu) > 0x7c00u) || (raw == 0x7c00u))) u0 = raw;
+            } else {
+              mask0 = 1u;
+            }
+            if (kLoc1 < kcnt) {
+              uint16_t raw;
+              if constexpr (BT) {
+                raw = *reinterpret_cast<const uint16_t*>(tPtr + kLoc1 * 128 + ((((ql >> 3) ^ (kLoc1 & 7)) << 4) + ((ql & 7) << 1)));
+              } else {
+                raw = *reinterpret_cast<const uint16_t*>(tPtr + ql * 128 + ((((kLoc1 >> 3) ^ (ql & 7)) << 4) + ((kLoc1 & 7) << 1)));
+              }
+              if (raw == 0xfc00u) mask1 = 1u;
+              else if (!(((raw & 0x7fffu) > 0x7c00u) || (raw == 0x7c00u))) u1 = raw;
+            } else {
+              mask1 = 1u;
+            }
+            const uint32_t u32 = (uint32_t)u0 | ((uint32_t)u1 << 16);
+            const int gDst = ((qt & 3) << 1) | r;
+            const int tidW = wDst * 32 + gDst * 4 + tid4;
+            biasWgU32[((blkB * 4u + (size_t)c) * 128u + (size_t)tidW) * 4u + (size_t)xyzw] = u32;
+            uint32_t m16 = (mask0 << (2 * n8)) | (mask1 << (2 * n8 + 1));
+            m16 |= __shfl_xor_sync(~0u, m16, 4);
+            m16 |= __shfl_xor_sync(~0u, m16, 8);
+            m16 |= __shfl_xor_sync(~0u, m16, 16);
+            if (n8 == 0) {
+              if (isHi8 == 0 && qt + 4 >= tiles) {
+                negInfMask32[blkB * 128u + (size_t)tidW] = m16;
+              } else {
+                negInfMask16[(blkB * 128u + (size_t)tidW) * 2u + (size_t)isHi8] = (uint16_t)m16;
+              }
+            }
+          }
+          if (qt == 0) {
+            for (int w = 0; w < 4; ++w) {
+              const int qtLoW = (w << 3) | (lane >> 3);
+              if (qtLoW >= tiles) {
+                negInfMask32[blkB * 128u + (size_t)(w * 32 + lane)] = 0u;
+              }
+            }
+          }
+        }
+      } else
+#endif
       if (p.qBias != nullptr) {     // (#1247)
         half* smp = reinterpret_cast<half*>(const_cast<float*>(p.qBias));
         for (int q = 0; q < 4; q += smpStep) {
@@ -1321,6 +1414,11 @@ extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
     int n, int heads, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll, int poolPct, int thrPct,
     float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag);
+#if LF_FL_SP_FUSE_REPACK
+extern "C" __attribute__((weak)) void* spSoftWgmmaFuseBuf(
+    const void* qPtr, const void* kPtr, int qLayout,
+    uint32_t* spBuf, int n, int heads, float qkScale, bool is8, cudaStream_t stream);
+#endif
 
 __device__ __forceinline__ int tkV8tOff(int r, int d, int k) {
   const int kChunk = k >> 4;

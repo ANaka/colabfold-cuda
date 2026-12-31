@@ -92,6 +92,9 @@ namespace spsw {
 #else
 #define SPSW_SM90 0
 #endif
+#ifndef LF_FL_SP_FUSE_REPACK
+#define LF_FL_SP_FUSE_REPACK 0
+#endif
 
 #if SPSW_SM90
 __device__ __forceinline__ void wgFence()  { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
@@ -176,6 +179,19 @@ __device__ __forceinline__ uint32_t isBadH2(uint32_t u, uint32_t m2) {
   return ((lo & 0x7fffu) > 0x7c00u) | (lo == 0x7c00u) | ((lo == 0xfc00u) & ((m2 & 1u) == 0u)) |
          ((hi & 0x7fffu) > 0x7c00u) | (hi == 0x7c00u) | ((hi == 0xfc00u) & ((m2 & 2u) == 0u));
 }
+#if LF_FL_SP_FUSE_REPACK
+__device__ __forceinline__ uint32_t unpackNegInfMask(uint32_t w) {
+  uint32_t lo = w & 0xffffu;
+  lo = (lo | (lo << 8)) & 0x00ff00ffu;
+  lo = (lo | (lo << 4)) & 0x0f0f0f0fu;
+  lo = (lo | (lo << 2)) & 0x33333333u;
+  uint32_t hi = w >> 16;
+  hi = (hi | (hi << 8)) & 0x00ff00ffu;
+  hi = (hi | (hi << 4)) & 0x0f0f0f0fu;
+  hi = (hi | (hi << 2)) & 0x33333333u;
+  return lo | (hi << 2);
+}
+#endif
 #endif  // SPSW_SM90
 
 // Kernel 1: Repack Stage-1 sampled bias rows (spSmpDev, 2 rows/tile) into WGMMA d[0..15] layout + reduce biasBadG -> badHead[h],
@@ -261,7 +277,11 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
 }
 
 // Kernel 2: 2-WG Fused WGMMA-V2 true-softmax selector (256 threads = 2 independent WGs for hf=0 & hf=1 + fused Pool + Mask).
+#if LF_FL_SP_FUSE_REPACK
+template <bool IS8, bool KSPEC, bool OPT = false, bool FUSED = false>
+#else
 template <bool IS8, bool KSPEC, bool OPT = false>
+#endif
 __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     const uint8_t* __restrict__ qU8,
     const void* __restrict__ kPtr,
@@ -303,7 +323,21 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
   __shared__ float sAcc[2][32][32];     // (#1269 TEST: tile masses of the sampled rows of each half, summed)
   __shared__ uint32_t sBad;
 
+#if LF_FL_SP_FUSE_REPACK
+  if constexpr (FUSED) {
+    (void)badHead;
+    if (warp == 0) {
+      const uint32_t* biasBadG = spBuf + 65568u + 4096u;
+      const uint32_t bb = (lane < tiles) ? __ldg(&biasBadG[h * 32 + lane]) : 0u;
+      const uint32_t anyBad = __any_sync(~0u, bb != 0u) ? 1u : 0u;
+      if (lane == 0) sBad = anyBad;
+    }
+  } else {
+    if (tid == 0) sBad = badHead[h];
+  }
+#else
   if (tid == 0) sBad = badHead[h];
+#endif
   __syncthreads();
 
   auto wgSync = [&]() {
@@ -461,6 +495,11 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
           live0 = true;
           live1 = true;
         } else {
+#if LF_FL_SP_FUSE_REPACK
+          if constexpr (FUSED) {
+            if (mInf != 0u) mInf = unpackNegInfMask(mInf);
+          }
+#endif
           if (mInf != 0u) {
             constexpr uint32_t kNegInfH = 0xfc00u;
 #pragma unroll
@@ -497,6 +536,11 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
           live1 = wmax4(((~mInf) & 0xccccccccu) ? 1.f : 0.f) > 0.f;
         }
       } else {
+#if LF_FL_SP_FUSE_REPACK
+        if constexpr (FUSED) {
+          if (mInf != 0u) mInf = unpackNegInfMask(mInf);
+        }
+#endif
         if (mInf != 0u) {
           constexpr uint32_t kNegInfH = 0xfc00u;
 #pragma unroll
@@ -715,6 +759,12 @@ struct SoftWgState {
   uint4* dBiasWg2 = nullptr;
   uint32_t* dNegInfMask2 = nullptr;
   uint32_t* dBadHead = nullptr;
+#if LF_FL_SP_FUSE_REPACK
+  static constexpr size_t kBiasBytes  = 4u * 32u * 4u * 128u * 16u;        // 1 MiB
+  static constexpr size_t kMaskBytes  = 4u * 32u * 128u * sizeof(uint32_t); // 64 KiB
+  static constexpr size_t kPhaseBytes = kBiasBytes + kMaskBytes;            // 1 MiB + 64 KiB
+  uint8_t* dFuseBase = nullptr;
+#endif
 
   bool ensureAlloc(cudaStream_t stream) {
     if (inited) return true;
@@ -723,6 +773,25 @@ struct SoftWgState {
       (void)cudaGetLastError();
       return false;
     }
+#if LF_FL_SP_FUSE_REPACK
+    const size_t totalBytes = 2u * kPhaseBytes;
+    auto fail = [&]() {
+      if (dFuseBase) { (void)cudaFree(dFuseBase); dFuseBase = nullptr; }
+      dBiasWg = nullptr; dNegInfMask = nullptr; dBiasWg2 = nullptr; dNegInfMask2 = nullptr;
+      if (dBadHead) { (void)cudaFree(dBadHead); dBadHead = nullptr; }
+      (void)cudaGetLastError();
+      return false;
+    };
+    if (cudaMalloc(&dFuseBase, totalBytes) != cudaSuccess) return fail();
+    if (cudaMemsetAsync(dFuseBase, 0, totalBytes, stream) != cudaSuccess) return fail();
+    if (cudaMalloc(&dBadHead, 4 * sizeof(uint32_t)) != cudaSuccess) return fail();
+    dBiasWg      = reinterpret_cast<uint4*>(dFuseBase);
+    dNegInfMask  = reinterpret_cast<uint32_t*>(dFuseBase + kBiasBytes);
+    dBiasWg2     = reinterpret_cast<uint4*>(dFuseBase + kPhaseBytes);
+    dNegInfMask2 = reinterpret_cast<uint32_t*>(dFuseBase + kPhaseBytes + kBiasBytes);
+    inited = true;
+    return true;
+#else
     const size_t biasBytes = 4u * 32u * 4u * 128u * 16u;  // 1 MiB
     const size_t maskBytes = 4u * 32u * 128u * sizeof(uint32_t);  // 64 KiB
     auto fail = [&]() {
@@ -745,10 +814,63 @@ struct SoftWgState {
     if (cudaMemsetAsync(dNegInfMask2, 0, maskBytes, stream) != cudaSuccess) return fail();
     inited = true;
     return true;
+#endif
   }
 };
 
+#if LF_FL_SP_FUSE_REPACK
+static SoftWgState* prepareSoftWgmma(
+    const void* qPtr, const void* kPtr, int qLayout, uint32_t* spBuf,
+    int n, int heads, float qkScale, bool is8, cudaStream_t stream) {
+  static const int mode = getenv("AF3_FL_SP_SOFT_WGMMA") ? atoi(getenv("AF3_FL_SP_SOFT_WGMMA")) : 1;
+  if (mode <= 0) return nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  static std::atomic<int> devOk[16];
+  int okState = devOk[dev].load(std::memory_order_relaxed);
+  if (okState == 0) {
+    int maj = 0, min = 0;
+    cudaFuncAttributes attr{};
+    const bool ok =
+        (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
+        (cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) &&
+        (maj == 9 && min == 0) &&
+        (cudaFuncGetAttributes(&attr, spsw::spSoftWgmma2WgFusedK<true, true>) == cudaSuccess) &&
+        (attr.binaryVersion == 90) &&
+        (attr.sharedSizeBytes >= 16384);
+    if (!ok) (void)cudaGetLastError();
+    okState = ok ? 1 : -1;
+    devOk[dev].store(okState, std::memory_order_relaxed);
+  }
+  if (okState <= 0) return nullptr;
+
+  const int tiles = (n + 63) / 64;
+  const bool kSpec = (qLayout & 8) != 0;
+  const bool layoutOk = is8 ? kSpec : (((qLayout & 4) != 0) && ((qLayout & 16) != 0));
+  const bool eligible = (qPtr && kPtr && spBuf &&
+                         heads == 4 && tiles >= 4 && tiles <= 32 && n <= 2048 &&
+                         fabsf(qkScale - 1.0f) < 1e-6f && layoutOk);
+  if (!eligible) return nullptr;
+
+  static thread_local spsw::SoftWgState st[16];
+  if (!st[dev].ensureAlloc(stream)) return nullptr;
+  return &st[dev];
+}
+#endif
+
 }  // namespace spsw
+
+#if LF_FL_SP_FUSE_REPACK
+extern "C" void* spSoftWgmmaFuseBuf(
+    const void* qPtr, const void* kPtr, int qLayout,
+    uint32_t* spBuf, int n, int heads, float qkScale, bool is8, cudaStream_t stream) {
+  spsw::SoftWgState* st = spsw::prepareSoftWgmma(qPtr, kPtr, qLayout, spBuf, n, heads, qkScale, is8, stream);
+  return st ? static_cast<void*>(st->dFuseBase) : nullptr;
+}
+#endif
 
 extern "C" bool spSoftWgmmaSelect(
     const void* smpPtr,
@@ -759,6 +881,64 @@ extern "C" bool spSoftWgmmaSelect(
     uint32_t shKey, uint32_t shAll,
     int poolPct, int thrPct, float massFloor, float qkScale,
     bool is8, cudaStream_t stream, int nr, int stag) {
+#if LF_FL_SP_FUSE_REPACK
+  if (!smpPtr) return false;
+  spsw::SoftWgState* stPtr = spsw::prepareSoftWgmma(qPtr, kPtr, qLayout, spBuf, n, heads, qkScale, is8, stream);
+  if (!stPtr) return false;
+  spsw::SoftWgState& stRef = *stPtr;
+  const int tiles = (n + 63) / 64;
+  const bool kSpec = (qLayout & 8) != 0;
+  const int g8Cnt = (n + 7) / 8;
+  const int kT = kInfo >> 4;
+  const int itemKind = kInfo & 15;
+  const uint32_t* biasBadG = spBuf + 65568u + 4096u;
+  const int effMinKeep = (minKeep > 3) ? minKeep : 3;
+
+  const bool two = nr == 2, stg = two && stag != 0;     // (fable #1269 TEST)
+  const bool fused = (smpPtr == static_cast<const void*>(stRef.dFuseBase));
+  if (!fused) {
+    spsw::repackSmpToBiasWgK<<<dim3((unsigned)tiles, (unsigned)heads, stg ? 2u : 1u), 128, 0, stream>>>(
+        static_cast<const half*>(smpPtr), biasBadG,
+        reinterpret_cast<uint32_t*>(stRef.dBiasWg), stRef.dNegInfMask, stRef.dBadHead, n, tiles,
+        reinterpret_cast<uint32_t*>(stRef.dBiasWg2), stRef.dNegInfMask2);
+  }
+  const uint4* b2 = stg ? stRef.dBiasWg2 : nullptr; const uint32_t* m2 = stg ? stRef.dNegInfMask2 : nullptr; const int nrK = two ? 2 : 1;
+
+  static const bool spswOpt = !(getenv("AF3_SPSW_OPT") && !atoi(getenv("AF3_SPSW_OPT")));
+  const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
+  auto launchWg = [&](auto fTag) {
+    constexpr bool FU = decltype(fTag)::value;
+    const uint32_t* badArg = FU ? nullptr : stRef.dBadHead;
+    if (is8) {
+      if (spswOpt) {
+        spsw::spSoftWgmma2WgFusedK<true, true, true, FU><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+            qU8, kPtr, stRef.dBiasWg, stRef.dNegInfMask, badArg, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+            itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+      } else {
+        spsw::spSoftWgmma2WgFusedK<true, true, false, FU><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+            qU8, kPtr, stRef.dBiasWg, stRef.dNegInfMask, badArg, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+            itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+      }
+    } else if (kSpec) {
+      if (spswOpt) {
+        spsw::spSoftWgmma2WgFusedK<false, true, true, FU><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+            qU8, kPtr, stRef.dBiasWg, stRef.dNegInfMask, badArg, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+            itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+      } else {
+        spsw::spSoftWgmma2WgFusedK<false, true, false, FU><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+            qU8, kPtr, stRef.dBiasWg, stRef.dNegInfMask, badArg, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+            itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+      }
+    } else {
+      spsw::spSoftWgmma2WgFusedK<false, false, false, FU><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qU8, kPtr, stRef.dBiasWg, stRef.dNegInfMask, badArg, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    }
+  };
+  if (fused) launchWg(std::true_type{});
+  else       launchWg(std::false_type{});
+  return true;
+#else
   static const int mode = getenv("AF3_FL_SP_SOFT_WGMMA") ? atoi(getenv("AF3_FL_SP_SOFT_WGMMA")) : 1;
   if (mode <= 0) return false;
   int dev = 0;
@@ -836,6 +1016,7 @@ extern "C" bool spSoftWgmmaSelect(
         itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
   }
   return true;
+#endif
 }
 // === END SP_SOFT_WGMMA_C354 ===
 #include "toma2_anchor.cuh"

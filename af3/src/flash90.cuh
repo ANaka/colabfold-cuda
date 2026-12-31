@@ -65,6 +65,16 @@ inline int spRStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_RS
 //  a tile stays while mass x tiles >= AF3_FL_SP_THR pct; the two groups of 4 rows a block loads share their samples)
 inline int spSoftEnv() { static const int v = getenv("AF3_FL_SP_SOFT") ? atoi(getenv("AF3_FL_SP_SOFT")) : 1; return v; }
 inline int spS1FastEnv() { static const int v = getenv("AF3_FL_SP_S1_FAST") ? atoi(getenv("AF3_FL_SP_S1_FAST")) : 1; return v; }
+#if LF_FL_SP_FUSE_REPACK
+inline bool spFuseRepackOn() {
+#if LF_FL_SP_FUSE_REPACK_ENV
+  static const bool v = !(std::getenv("AF3_FL_SP_FUSE_REPACK") && !std::atoi(std::getenv("AF3_FL_SP_FUSE_REPACK")));
+  return v;
+#else
+  return true;
+#endif
+}
+#endif
 // (#1262, fable/claude: soft selector already picks diagonal tiles by mass, so default DIAG=0 in mode 2 soft; confidence slots 96..103 keep 3 unless AF3_FL_SP_DIAG is set)
 inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnvRaw() == 2 && spSoftEnv()) ? 0 : (spModeEnvRaw() == 2 ? 3 : 7)); return v; }
@@ -2955,6 +2965,19 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     if (psSel.tailHA < 3) psSel.tailHA = 3;
   }
   if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d flr %d k %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse, spFloorUse, psSel.tailHA);
+#if LF_FL_SP_FUSE_REPACK
+  bool spFuseRepack = false;
+  if (spFuseRepackOn() && spLm64Env() <= 0 && psSel.tailE == 2 && spSoftEnv() && spS1FastEnv() > 0 &&
+      (!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaFuseBuf && spSoftWgmmaSelect) {
+    const float qkScPre = (float)spQkScalePctEnv() * 0.01f;
+    void* fuseBuf = spSoftWgmmaFuseBuf(qPtr, kPtr, qLayout, reinterpret_cast<uint32_t*>(psSel.out),
+                                       pIn.n, pIn.heads, qkScPre, is8, STREAM);
+    if (fuseBuf != nullptr) {
+      psSel.qBias = reinterpret_cast<const float*>(fuseBuf);
+      spFuseRepack = true;
+    }
+  }
+#endif
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
     auto kernel = streamRows_spSelK<BTV>;
@@ -2962,7 +2985,13 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     if (!sReady) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SEL_SMEM)); sReady = true; }
     // trunkPdlLaunchMask forwards (psSel, qPtr, kPtr, qLayout, kStrideInfo) identically to BOTH PDL and non-PDL launches.
     const bool s1Fast = (spLm64Env() <= 0 && psSel.tailE == 2 && psSel.qBias != nullptr && spS1FastEnv() > 0);
+#if LF_FL_SP_FUSE_REPACK
+    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo
+                       : (spFuseRepack ? (spLastStag ? -6 : -5)
+                                       : (s1Fast ? (spLastStag ? -3 : -2) : (spLastStag ? -4 : -1)));
+#else
     const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : (s1Fast ? (spLastStag ? -3 : -2) : (spLastStag ? -4 : -1));
+#endif
     const unsigned selThr = s1Fast ? 256u : 640u;
     trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(selThr), SEL_SMEM,
                           psSel, qPtr, kPtr, qLayout, selKInfo);
