@@ -27,6 +27,9 @@ namespace fl90 {
 #ifndef LF_FL_SP_DYN_16
 #define LF_FL_SP_DYN_16 0
 #endif
+#if LF_FL_SP_DYN_16 && !LF_FL_SP_DYN
+#error "LF_FL_SP_DYN_16=1 requires LF_FL_SP_DYN=1"
+#endif
 constexpr int BQ = 64, BK = 64;
 constexpr int BIAS_B = BQ * BK * 2;                           // a bias tile 8 KB
 // D: the head's width - 32 (the trunk's), or 16 (the template stack's): a K or V tile is 64 keys of D halves, 4 KB or 2

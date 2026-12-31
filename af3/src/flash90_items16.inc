@@ -9,16 +9,63 @@
       isPair = (d >> 16) == (P8 ? 2u : 3u);
       return true;
     }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+    if constexpr (DYN_T) {
+      (void)k; (void)G;
+      if constexpr (P8) {
+        const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
+        if ((unsigned)dynItem >= (unsigned)p.items) return false;
+        const uint32_t grp = __umulhi((uint32_t)dynItem + 1u, p.invQ);
+        const int qi = dynItem - (int)grp * p8PerG8;
+        int g8;
+        if constexpr (ROW_HEADS) {
+          if (heads == 4) { g8 = (int)(grp >> 2); h = (int)(grp & 3u); }
+          else { g8 = (int)__umulhi(grp + 1u, p.invH); h = (int)grp - g8 * heads; }
+        } else {
+          h = (int)__umulhi(grp + 1u, p.invRg); g8 = (int)grp - h * p8Rg8;
+        }
+        if (qi < p8FullQ) { isPair = false; row0 = g8 * 8; q0 = qi * 4 * BQ; }
+        else if (qi < 2 * p8FullQ) { isPair = false; row0 = g8 * 8 + 4; q0 = (qi - p8FullQ) * 4 * BQ; }
+        else { isPair = true; row0 = g8 * 8; q0 = p8FullQ * 4 * BQ; }
+        return true;
+      }
+      if constexpr (SPLIT) {
+        if constexpr (QUAD_Q6) {
+          if ((unsigned)dynItem >= (unsigned)p.items) return false;
+          const uint32_t grp = (uint32_t)(dynItem >> 2);
+          const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, p.invH);
+          h = (int)grp - rg * heads; row0 = rg * 4; q0 = ((dynItem - rg) & 3) * (4 * BQ); isPair = false;
+          return true;
+        }
+        return split16ItemDyn(p, dynItem, heads, q0, row0, h, isPair);
+      }
+      if ((unsigned)dynItem >= (unsigned)p.items) return false;
+      const uint32_t grp = __umulhi((uint32_t)dynItem + 1u, p.invQ);
+      const int qi = dynItem - (int)grp * qtp;
+      if constexpr (ROW_HEADS) {
+        int rg;
+        if (heads == 4) { rg = (int)(grp >> 2); h = (int)(grp & 3u); }
+        else { rg = (int)__umulhi(grp + 1u, p.invH); h = (int)grp - rg * heads; }
+        row0 = rg * 4;
+        if constexpr (HPAIR) {
+          if (heads == 4) {
+            const int x = 2 * rg + (h >> 1), u = (x >= rg4) ? 1 : 0;
+            row0 = 4 * (x - u * rg4); h = 2 * u + (h & 1);
+          }
+        }
+      } else {
+        h = (int)__umulhi(grp + 1u, p.invRg);
+        row0 = ((int)grp - h * rg4) * 4;
+      }
+      isPair = (qi >= nTrip);
+      q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
+      return true;
+    } else {
+#endif
     const int c = (int)blockIdx.x;
     if constexpr (P8) {
       const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
       int item;
-#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-      if (DYN_T && dynOn) {
-        item = dynItem;
-        if ((unsigned)item >= (unsigned)p.items) return false;
-      } else
-#endif
       if (k < p.fullWaves) {
         const int rm = (int)p.rotMode;
         const uint32_t t = (uint32_t)(c + k * rm);
@@ -44,13 +91,8 @@
     }
     if constexpr (SPLIT) {
       if constexpr (QUAD_Q6) {
-#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-        const int item = (DYN_T && dynOn) ? dynItem : (c + k * G);
-        if ((unsigned)item >= (unsigned)p.items) return false;
-#else
         const int item = c + k * G;
         if (item >= p.items) return false;
-#endif
         const uint32_t grp = (uint32_t)(item >> 2);
         const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, p.invH);
         // (#1256, ChatGPT's deal + fable's test: G is a multiple of 4 here, so item & 3 gave every CTA ONE query quarter for the whole
@@ -59,20 +101,10 @@
         h = (int)grp - rg * heads; row0 = rg * 4; q0 = ((SPARSE ? (item - rg) : item) & 3) * (4 * BQ); isPair = false;
         return true;
       }
-#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-      if constexpr (DYN_T) { if (dynOn) return split16ItemDyn(p, dynItem, heads, q0, row0, h, isPair); }
-#endif
       return split16Item(p, k, c, G, heads, q0, row0, h, isPair);
     }
     uint32_t grp;
     int qi;
-#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-    if (DYN_T && dynOn) {
-      if ((unsigned)dynItem >= (unsigned)p.items) return false;
-      grp = __umulhi((uint32_t)dynItem + 1u, p.invQ);
-      qi = dynItem - (int)grp * qtp;
-    } else
-#endif
     if (k < p.tailP) {
       const int rm = (int)p.rotMode;
       const uint32_t t = (uint32_t)(c + k * rm);
@@ -115,6 +147,9 @@
     isPair = (qi >= nTrip);
     q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
     return true;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+    }
+#endif
   };
   auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
     if constexpr (!SPARSE) { return 0xffffffffu; }

@@ -1045,6 +1045,9 @@ static int foldMain(int argc, char** argv) {
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
 #if LF_FL_SP_DYN
     fl90::SP_DYN_LAUNCHES = 0; fl90::SP_LIST_HITS = 0;
+#if LF_FL_SP_DYN_16
+    fl90::SP_DYN16_LAUNCHES = 0;
+#endif
 #endif
     fl90::SPARSE_TRUNK_PASSES = 0; fl90::SPARSE_TRUNK_TOTAL = lastPass + 1; fl90::SPARSE_TRUNK_REASON = "none";
     // (--spatt is the one permission. --toma alone stays dense as before; --spatt --toma allows both on eligible shapes - what an
@@ -1700,6 +1703,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_DYN
       fprintf(stderr, "[FL_SP_DYN_TRACE] dyn_launches=%u list_hits=%u\n",
               fl90::SP_DYN_LAUNCHES, fl90::SP_LIST_HITS);
+#if LF_FL_SP_DYN_16
+      fprintf(stderr, "[FL_SP_DYN16_TRACE] dyn16_launches=%u list_hits=%u\n",
+              fl90::SP_DYN16_LAUNCHES, fl90::SP_LIST_HITS);
+#endif
 #endif
       const uint32_t* spTraceBuf = fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev();
       if (spTr >= 2 && fl90::SPARSE_CALLS && spTraceBuf) {
@@ -2577,6 +2584,9 @@ static int foldMain(int argc, char** argv) {
       const unsigned confSpCalls0 = fl90::SPARSE_CALLS;
 #if LF_FL_SP_DYN
       const unsigned confSpDyn0 = fl90::SP_DYN_LAUNCHES, confSpList0 = fl90::SP_LIST_HITS;
+#if LF_FL_SP_DYN_16
+      const unsigned confSpDyn16_0 = fl90::SP_DYN16_LAUNCHES;
+#endif
 #endif
       if (wantConfSp) {
         (void)fl90::spBufDev();
@@ -2655,6 +2665,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_DYN
           fprintf(stderr, "[FL_SP_DYN_CONF_TRACE] dyn_launches=%u list_hits=%u\n",
                   fl90::SP_DYN_LAUNCHES - confSpDyn0, fl90::SP_LIST_HITS - confSpList0);
+#if LF_FL_SP_DYN_16
+          fprintf(stderr, "[FL_SP_DYN16_CONF_TRACE] dyn16_launches=%u list_hits=%u\n",
+                  fl90::SP_DYN16_LAUNCHES - confSpDyn16_0, fl90::SP_LIST_HITS - confSpList0);
+#endif
 #endif
         }
       }

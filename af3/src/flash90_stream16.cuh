@@ -665,8 +665,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 // NST=3, QSLOTS=1, 223,296 B SMEM; decomposes qt1 = 3*nTrip + 2*nPair (zero dummy tiles, -20%..-30% KV passes across 600..1400).
 template <int LAST, bool ROW_HEADS, int EXPF>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+  // (8xxx = 2xxx taking items by atomic ticket; isolated instance so 2xxx and 4xxx keep stock text)
+  constexpr bool DYN_T = (EXPF >= 8000);
+  constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195 || DYN_T;
+#else
   constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
   constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195;
+#endif
   constexpr int EXPF_B = EXPF % 2000;
   constexpr bool QPK = (EXPF_B >= 400);
   constexpr bool BT  = (((EXPF_B % 400) / 200) != 0);
@@ -721,22 +728,20 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   PDL_TRIGGER();
   const int G = (int)gridDim.x;
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  constexpr bool DYN_T = SPARSE;
-  int dynItem = 0;
-  bool dynOn = false;
-  if constexpr (DYN_T) dynOn = (p.spDynTicket != nullptr);
-  (void)dynItem; (void)dynOn;
+  if constexpr (DYN_T) { if (!p.spDynTicket) return; }
+  int dynItem = 0; (void)dynItem;
 #endif
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
     uint32_t grp;
     int qi;
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-    if (DYN_T && dynOn) {
+    if constexpr (DYN_T) {
+      (void)k; (void)c; (void)G;
       if ((unsigned)dynItem >= (unsigned)p.items) return false;
       grp = __umulhi((uint32_t)dynItem + 1u, p.invQ);
       qi = dynItem - (int)grp * qtp;
-    } else
+    } else {
 #endif
     if (k < p.tailP) {
       const int rm = (int)p.rotMode;
@@ -762,6 +767,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         qi = nTrip + rr - (int)loc * nPair;
       }
     }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+    }
+#endif
     if constexpr (ROW_HEADS) {
       const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, p.invH);
       h = (int)grp - rg * heads; row0 = rg * 4;
@@ -773,6 +781,30 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
     return true;
   };
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+  // (8xxx ticket form loop heads; in every other instance each is itemAt alone.)
+  auto itemAtDraw = [&](int k, int& q0, int& row0, int& h, bool& isPair) __attribute__((always_inline)) -> bool {
+    if constexpr (DYN_T) {
+      dynItem = (int)atomicAdd(p.spDynTicket, 1u);
+      const bool ok = itemAt(k, q0, row0, h, isPair);
+      if (!ok) {
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        wrSpMeta(2, 0x7fffffffu);
+        barExpect(qFull, 0u);
+      }
+      return ok;
+    } else {
+      return itemAt(k, q0, row0, h, isPair);
+    }
+  };
+  auto itemAtCons = [&](int k, int& q0, int& row0, int& h, bool& isPair) __attribute__((always_inline)) -> bool {
+    if constexpr (DYN_T) {
+      barWait(qFull, (uint32_t)(k & 1));
+      dynItem = (int)__shfl_sync(~0u, rdSpMeta(2), 0);
+    }
+    return itemAt(k, q0, row0, h, isPair);
+  };
+#endif
   auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
     if constexpr (!SPARSE) { return 0xffffffffu; }
     if (row0 >= p.rows) {
@@ -818,22 +850,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-      for (int k = 0; ; ++k) {
-        if constexpr (DYN_T) {
-          if (dynOn) {
-            dynItem = (int)atomicAdd(p.spDynTicket, 1u);
-            if (!itemAt(k, q0, row0, h, isPair)) {
-              if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-              wrSpMeta(2, 0x7fffffffu);
-              barExpect(qFull, 0u);
-              break;
-            }
-          } else {
-            if (!itemAt(k, q0, row0, h, isPair)) break;
-          }
-        } else {
-          if (!itemAt(k, q0, row0, h, isPair)) break;
-        }
+      for (int k = 0; itemAtDraw(k, q0, row0, h, isPair); ++k) {
 #else
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
 #endif
@@ -843,7 +860,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         if constexpr (SPARSE) {
           wrSpMeta(0, ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u));
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-          if constexpr (DYN_T) if (dynOn) wrSpMeta(2, (uint32_t)dynItem);
+          if constexpr (DYN_T) { wrSpMeta(2, (uint32_t)dynItem); }
 #endif
         }
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
@@ -920,20 +937,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   uint32_t u = 0;
   int q0, row0, h; bool isPair;
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  for (int k = 0; ; ++k) {
-    if constexpr (DYN_T) {
-      if (dynOn) {
-        barWait(qFull, (uint32_t)(k & 1));
-        dynItem = (int)__shfl_sync(~0u, rdSpMeta(2), 0);
-        if (!itemAt(k, q0, row0, h, isPair)) break;
-      } else {
-        if (!itemAt(k, q0, row0, h, isPair)) break;
-        barWait(qFull, (uint32_t)(k & 1));
-      }
-    } else {
-      if (!itemAt(k, q0, row0, h, isPair)) break;
-      barWait(qFull, (uint32_t)(k & 1));
-    }
+  for (int k = 0; itemAtCons(k, q0, row0, h, isPair); ++k) {
+    if constexpr (!DYN_T) { barWait(qFull, (uint32_t)(k & 1)); }
 #else
   for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
     barWait(qFull, (uint32_t)(k & 1));
@@ -1600,9 +1605,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 // (row group, head, query tile) items, other order; a wave then holds two heads' bias and K / V instead of four. Host: headPairOn)
 template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool BT, bool HPAIR, bool QPK>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+  // (8xxx = 2xxx taking items by atomic ticket; isolated instance so 2xxx, 4xxx and 6xxx keep stock text)
+  constexpr bool DYN_T = (EXPF >= 8000);
+  constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
+  constexpr bool LIST = (EXPF >= 6000 && EXPF < 7000);     // (6xxx = 2xxx reading its items and masks from the planner's balanced list, as 3xx in streamRows8_4x4K)
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195 || LIST || DYN_T;
+#else
   constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
   constexpr bool LIST = (EXPF >= 6000);     // (6xxx = 2xxx reading its items and masks from the planner's balanced list, as 3xx in streamRows8_4x4K)
   constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195 || LIST;
+#endif
   constexpr int EXPF_B = EXPF % 2000;
   constexpr bool Q6_OPT = (EXPF_B >= 200);
   constexpr int EF_RAW = EXPF_B % 200;
@@ -1637,7 +1650,6 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   constexpr int NQB = Q6 ? 3 : QSLOTS;                                 // (Q6: lo bank 0, lo bank 1, hi)
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * NQB) * 8; // 231472 (P8), 231504 (Q6) or 198704 <= 232448
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  constexpr bool DYN_T = SPARSE && !LIST;
   static_assert(((TOTAL_B + 15) & ~15) + (SPARSE ? 64 : 0) + (LIST ? 512 : (DYN_T ? 32 : 0)) <= 232448, "streamRows16_4x4K smem");
 #else
   static_assert(TOTAL_B + (SPARSE ? 64 : 0) + (LIST ? 512 : 0) <= 232448, "streamRows16_4x4K smem");
@@ -1676,7 +1688,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     if constexpr (Q6) { for (int b = 0; b < 3; ++b) { barInit(qFull + b, 1); barInit(qEmpty + b, 16); } }
     else { barInit(qFull, 1); barInit(qEmpty, 16); }
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-    if constexpr (DYN_T && MULTI_PROD) { if (multiProd) { for (int s = 0; s < 4; ++s) barInit(dynFull + s, 1); } }
+    if constexpr (DYN_T && MULTI_PROD) { if (multiProd) { for (int s = 0; s < 4; ++s) { barInit(dynFull + s, 1); } } }
 #endif
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -1694,12 +1706,41 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     jobs = j;
   }
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  int dynItem = 0;
-  bool dynOn = false;
-  if constexpr (DYN_T) dynOn = (p.spDynTicket != nullptr);
-  (void)dynItem; (void)dynOn;
+  if constexpr (DYN_T) { if (!p.spDynTicket) return; }
+  int dynItem = 0; (void)dynItem;
 #endif
 #include "flash90_items16.inc"
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+  // (8xxx ticket form loop heads; in every other instance each is itemAt alone.)
+  auto itemAtFeed = [&](int k, int& q0, int& row0, int& h, bool& isPair) __attribute__((always_inline)) -> bool {
+    if constexpr (DYN_T) {
+      const int dr = k & 3;
+      barWait(dynFull + dr, (uint32_t)((k >> 2) & 1));
+      dynItem = (int)rdSpMeta(12 + dr);
+    }
+    return itemAt(k, q0, row0, h, isPair);
+  };
+  auto itemAtDraw = [&](int k, int& q0, int& row0, int& h, bool& isPair, bool PUB) __attribute__((always_inline)) -> bool {
+    if constexpr (DYN_T) {
+      dynItem = (int)atomicAdd(p.spDynTicket, 1u);
+      const bool ok = itemAt(k, q0, row0, h, isPair);
+      if (PUB) {
+        const int dr = k & 3;
+        wrSpMeta(12 + dr, ok ? (uint32_t)dynItem : 0x7fffffffu);
+        barArrive(dynFull + dr);
+      }
+      if (!ok) {
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        wrSpMeta(8, 0x7fffffffu);
+        barExpect(qFull, 0u);
+      }
+      return ok;
+    } else {
+      return itemAt(k, q0, row0, h, isPair);
+    }
+  };
+  (void)itemAtFeed; (void)itemAtDraw;
+#endif
   auto itemMask = [&](int k, int q0, int row0, int h, bool isPair) __attribute__((always_inline)) -> uint32_t {
     if constexpr (LIST) return jobs[64 + k]; else return getItemMask(q0, row0, h, isPair);
   };
@@ -1725,15 +1766,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           uint32_t u = 0; int kvPre = 0;
           int q0, row0, h; bool isPair;
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-          for (int k = 0; ; ++k) {
-            if constexpr (DYN_T) {
-              if (dynOn) {
-                const int dr = k & 3;
-                barWait(dynFull + dr, (uint32_t)((k >> 2) & 1));
-                dynItem = (int)rdSpMeta(12 + dr);
-              }
-            }
-            if (!itemAt(k, q0, row0, h, isPair)) break;
+          for (int k = 0; itemAtFeed(k, q0, row0, h, isPair); ++k) {
 #else
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
 #endif
@@ -1794,15 +1827,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           int q0, row0, h; bool isPair;
           constexpr uint32_t kvBytes4 = (uint32_t)(4 * KV_ROW);
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-          for (int k = 0; ; ++k) {
-            if constexpr (DYN_T) {
-              if (dynOn) {
-                const int dr = k & 3;
-                barWait(dynFull + dr, (uint32_t)((k >> 2) & 1));
-                dynItem = (int)rdSpMeta(12 + dr);
-              }
-            }
-            if (!itemAt(k, q0, row0, h, isPair)) break;
+          for (int k = 0; itemAtFeed(k, q0, row0, h, isPair); ++k) {
 #else
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
 #endif
@@ -1855,6 +1880,28 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
           if constexpr (Q6) {
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            auto itemAtDrawQ6 = [&](int kk) __attribute__((always_inline)) -> bool {
+              if constexpr (DYN_T) {
+                dynItem = (int)atomicAdd(p.spDynTicket, 1u);
+                const bool ok = itemAt(kk, q0, row0, h, isPair);
+                const int dr = kk & 3;
+                wrSpMeta(12 + dr, ok ? (uint32_t)dynItem : 0x7fffffffu);
+                barArrive(dynFull + dr);
+                if (!ok) {
+                  const int b = kk & 1;
+                  if (kk > 1) barWait(qEmpty + b, (uint32_t)(((kk >> 1) - 1) & 1));
+                  wrSpMeta(8 + b, 0x7fffffffu);
+                  barExpect(qFull + b, 0u);
+                  if (kk > 0) barWait(qEmpty + 2, (uint32_t)((kk - 1) & 1));
+                  wrSpMeta(10, 0x7fffffffu);
+                  barExpect(qFull + 2, 0u);
+                }
+                return ok;
+              } else {
+                return itemAt(kk, q0, row0, h, isPair);
+              }
+            };
+#endif
             auto loLoad = [&](int k, int q0, int row0, int h, bool isPair) {   // (tiles 0 / 1 of item k into bank k & 1)
               const int b = k & 1;
               // (fable #1255: the mask comes from global memory, by now usually out of L2. Ask for it BEFORE the wait for the query slot: the
@@ -1865,7 +1912,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 const bool useLm = spLmCfg && (mTmp != spFullM);
                 wrSpMeta(b, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
                 wrSpMeta(4 + b, useLm ? mTmp : 0u);
-                if constexpr (DYN_T) if (dynOn) wrSpMeta(8 + b, (uint32_t)dynItem);
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+                if constexpr (DYN_T) { wrSpMeta(8 + b, (uint32_t)dynItem); }
+#endif
               }
               const uint32_t d = qDst + (uint32_t)(b * 4 * Q_TILE);
               barExpect(qFull + b, 2u * qB);
@@ -1873,97 +1922,34 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               tma3(d + qOff,          &p.mq8, qFull + b, qC0, q0,      qR0);
               tma3(d + Q_TILE + qOff, &p.mq8, qFull + b, qC0, q0 + BQ, qR0);
             };
-            auto claimQ6 = [&](int kk) -> bool {
-              if constexpr (DYN_T) {
-                if (dynOn) {
-                  dynItem = (int)atomicAdd(p.spDynTicket, 1u);
-                  const bool ok = itemAt(kk, q0, row0, h, isPair);
-                  const int dr = kk & 3;
-                  wrSpMeta(12 + dr, ok ? (uint32_t)dynItem : 0x7fffffffu);
-                  barArrive(dynFull + dr);
-                  if (!ok) {
-                    const int b = kk & 1;
-                    if (kk > 1) barWait(qEmpty + b, (uint32_t)(((kk >> 1) - 1) & 1));
-                    wrSpMeta(8 + b, 0x7fffffffu);
-                    barExpect(qFull + b, 0u);
-                    if (kk > 0) barWait(qEmpty + 2, (uint32_t)((kk - 1) & 1));
-                    wrSpMeta(10, 0x7fffffffu);
-                    barExpect(qFull + 2, 0u);
-                    return false;
-                  }
-                  return true;
-                }
-              }
-              return itemAt(kk, q0, row0, h, isPair);
-            };
-            if (!claimQ6(0)) return;
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+            if (!itemAtDrawQ6(0)) return;
+#else
+            if (!itemAt(0, q0, row0, h, isPair)) return;
+#endif
             loLoad(0, q0, row0, h, isPair);
             for (int k = 0;; ++k) {
               if (k > 0) barWait(qEmpty + 2, (uint32_t)((k - 1) & 1));
               if constexpr (SPARSE) {
                 wrSpMeta(2, rdSpMeta(k & 1)); wrSpMeta(6, rdSpMeta(4 + (k & 1)));
-                if constexpr (DYN_T) if (dynOn) wrSpMeta(10, rdSpMeta(8 + (k & 1)));
-              }
-              const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-              barExpect(qFull + 2, isPair ? qB : (2u * qB));
-              tma3(qDst + 2 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 2 * BQ, qR0);
-              if (!isPair) tma3(qDst + 3 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 3 * BQ, qR0);
-              if (!claimQ6(k + 1)) return;
-              loLoad(k + 1, q0, row0, h, isPair);
-            }
-#else
-            auto loLoad = [&](int k, int q0, int row0, int h, bool isPair) {   // (tiles 0 / 1 of item k into bank k & 1)
-              const int b = k & 1;
-              // (fable #1255: the mask comes from global memory, by now usually out of L2. Ask for it BEFORE the wait for the query slot: the
-              //  read then runs under the wait in place of ~1 us at every item start. Same values, same order of everything else)
-              const uint32_t mTmp = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
-              if (k > 1) barWait(qEmpty + b, (uint32_t)(((k >> 1) - 1) & 1));
-              if constexpr (SPARSE) {
-                const bool useLm = spLmCfg && (mTmp != spFullM);
-                wrSpMeta(b, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
-                wrSpMeta(4 + b, useLm ? mTmp : 0u);
-              }
-              const uint32_t d = qDst + (uint32_t)(b * 4 * Q_TILE);
-              barExpect(qFull + b, 2u * qB);
-              const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-              tma3(d + qOff,          &p.mq8, qFull + b, qC0, q0,      qR0);
-              tma3(d + Q_TILE + qOff, &p.mq8, qFull + b, qC0, q0 + BQ, qR0);
-            };
-            if (!itemAt(0, q0, row0, h, isPair)) return;
-            loLoad(0, q0, row0, h, isPair);
-            for (int k = 0;; ++k) {
-              if (k > 0) barWait(qEmpty + 2, (uint32_t)((k - 1) & 1));
-              if constexpr (SPARSE) { wrSpMeta(2, rdSpMeta(k & 1)); wrSpMeta(6, rdSpMeta(4 + (k & 1))); }
-              const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-              barExpect(qFull + 2, isPair ? qB : (2u * qB));
-              tma3(qDst + 2 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 2 * BQ, qR0);
-              if (!isPair) tma3(qDst + 3 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 3 * BQ, qR0);
-              if (!itemAt(k + 1, q0, row0, h, isPair)) return;
-              loLoad(k + 1, q0, row0, h, isPair);
-            }
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+                if constexpr (DYN_T) { wrSpMeta(10, rdSpMeta(8 + (k & 1))); }
 #endif
+              }
+              const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
+              barExpect(qFull + 2, isPair ? qB : (2u * qB));
+              tma3(qDst + 2 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 2 * BQ, qR0);
+              if (!isPair) tma3(qDst + 3 * Q_TILE + qOff, &p.mq8, qFull + 2, qC0, q0 + 3 * BQ, qR0);
+#if LF_FL_SP_DYN && LF_FL_SP_DYN_16
+              if (!itemAtDrawQ6(k + 1)) return;
+#else
+              if (!itemAt(k + 1, q0, row0, h, isPair)) return;
+#endif
+              loLoad(k + 1, q0, row0, h, isPair);
+            }
           } else {
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-          for (int k = 0; ; ++k) {
-            if constexpr (DYN_T) {
-              if (dynOn) {
-                dynItem = (int)atomicAdd(p.spDynTicket, 1u);
-                const bool ok = itemAt(k, q0, row0, h, isPair);
-                const int dr = k & 3;
-                wrSpMeta(12 + dr, ok ? (uint32_t)dynItem : 0x7fffffffu);
-                barArrive(dynFull + dr);
-                if (!ok) {
-                  if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-                  wrSpMeta(8, 0x7fffffffu);
-                  barExpect(qFull, 0u);
-                  break;
-                }
-              } else {
-                if (!itemAt(k, q0, row0, h, isPair)) break;
-              }
-            } else {
-              if (!itemAt(k, q0, row0, h, isPair)) break;
-            }
+          for (int k = 0; itemAtDraw(k, q0, row0, h, isPair, true); ++k) {
 #else
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
 #endif
@@ -1974,7 +1960,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               wrSpMeta(0, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
               wrSpMeta(4, useLm ? mTmp : 0u);
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-              if constexpr (DYN_T) if (dynOn) wrSpMeta(8, (uint32_t)dynItem);
+              if constexpr (DYN_T) { wrSpMeta(8, (uint32_t)dynItem); }
 #endif
             }
             const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
@@ -2007,22 +1993,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t qOff = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : 0u;
       const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-      for (int k = 0; ; ++k) {
-        if constexpr (DYN_T) {
-          if (dynOn) {
-            dynItem = (int)atomicAdd(p.spDynTicket, 1u);
-            if (!itemAt(k, q0, row0, h, isPair)) {
-              if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-              wrSpMeta(8, 0x7fffffffu);
-              barExpect(qFull, 0u);
-              break;
-            }
-          } else {
-            if (!itemAt(k, q0, row0, h, isPair)) break;
-          }
-        } else {
-          if (!itemAt(k, q0, row0, h, isPair)) break;
-        }
+      for (int k = 0; itemAtDraw(k, q0, row0, h, isPair, false); ++k) {
 #else
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
 #endif
@@ -2034,7 +2005,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           wrSpMeta(0, (((uint32_t)__popc(spRemS) + (useLm ? 1u : 0u)) << 1) | ((spRemS >> (tiles - 1)) & 1u));
           wrSpMeta(4, useLm ? spRemS : 0u);
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-          if constexpr (DYN_T) if (dynOn) wrSpMeta(8, (uint32_t)dynItem);
+          if constexpr (DYN_T) { wrSpMeta(8, (uint32_t)dynItem); }
 #endif
         }
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
@@ -2148,41 +2119,32 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   int q0, row0, h; bool isPair;
   constexpr bool USE_4P = USE_BS16 && ((P8 && LAST == 64) || QUAD_Q6 || (!P8 && !SPLIT && ROW_HEADS && LAST == 48 && P6));
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  for (int k = 0; ; ++k) {
+  auto itemAtCons = [&](int k, int& q0, int& row0, int& h, bool& isPair) __attribute__((always_inline)) -> bool {
     if constexpr (DYN_T) {
-      if (dynOn) {
-        if constexpr (Q6) {
-          const int wgU0 = __shfl_sync(~0u, wg, 0);
-          const int qBank = (wgU0 < 2) ? (k & 1) : 2;
-          barWait(qFull + qBank, (wgU0 < 2) ? (uint32_t)((k >> 1) & 1) : (uint32_t)(k & 1));
-          dynItem = (int)__shfl_sync(~0u, rdSpMeta(8 + qBank), 0);
-          if (!itemAt(k, q0, row0, h, isPair)) break;
-          if constexpr (!(QUAD_Q6 || USE_4P)) {
-            if (isPair) {
-              if (wgU0 < 2) barWait(qFull + 2, (uint32_t)(k & 1));
-              else          barWait(qFull + (k & 1), (uint32_t)((k >> 1) & 1));
-            }
+      if constexpr (Q6) {
+        const int wgU0 = __shfl_sync(~0u, wg, 0);
+        const int qBank = (wgU0 < 2) ? (k & 1) : 2;
+        barWait(qFull + qBank, (wgU0 < 2) ? (uint32_t)((k >> 1) & 1) : (uint32_t)(k & 1));
+        dynItem = (int)__shfl_sync(~0u, rdSpMeta(8 + qBank), 0);
+        if (!itemAt(k, q0, row0, h, isPair)) return false;
+        if constexpr (!(QUAD_Q6 || USE_4P)) {
+          if (isPair) {
+            if (wgU0 < 2) barWait(qFull + 2, (uint32_t)(k & 1));
+            else          barWait(qFull + (k & 1), (uint32_t)((k >> 1) & 1));
           }
-        } else {
-          barWait(qFull, (uint32_t)(k & 1));
-          dynItem = (int)__shfl_sync(~0u, rdSpMeta(8), 0);
-          if (!itemAt(k, q0, row0, h, isPair)) break;
         }
+        return true;
       } else {
-        if (!itemAt(k, q0, row0, h, isPair)) break;
-        if constexpr (Q6) {
-          if constexpr (QUAD_Q6 || USE_4P) {
-            const int wgU0 = __shfl_sync(~0u, wg, 0);
-            barWait(qFull + (wgU0 < 2 ? (k & 1) : 2), wgU0 < 2 ? (uint32_t)((k >> 1) & 1) : (uint32_t)(k & 1));
-          } else {
-            if (isPair || wg < 2)  barWait(qFull + (k & 1), (uint32_t)((k >> 1) & 1));
-            if (isPair || wg >= 2) barWait(qFull + 2, (uint32_t)(k & 1));
-          }
-        }
-        else barWait(qFull, (uint32_t)(k & 1));
+        barWait(qFull, (uint32_t)(k & 1));
+        dynItem = (int)__shfl_sync(~0u, rdSpMeta(8), 0);
+        return itemAt(k, q0, row0, h, isPair);
       }
     } else {
-      if (!itemAt(k, q0, row0, h, isPair)) break;
+      return itemAt(k, q0, row0, h, isPair);
+    }
+  };
+  for (int k = 0; itemAtCons(k, q0, row0, h, isPair); ++k) {
+    if constexpr (!DYN_T) {
       if constexpr (Q6) {
         if constexpr (QUAD_Q6 || USE_4P) {
           const int wgU0 = __shfl_sync(~0u, wg, 0);
@@ -3510,8 +3472,8 @@ __global__ void __launch_bounds__(64) itemTable16K(const __grid_constant__ Param
 #if LF_FL90
   LF_ITEM16_NAMES
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  constexpr bool DYN_T = false, dynOn = false; constexpr int dynItem = 0;
-  (void)DYN_T; (void)dynOn; (void)dynItem;
+  constexpr bool DYN_T = false; constexpr int dynItem = 0;
+  (void)DYN_T; (void)dynItem;
 #endif
   const int G = (int)gridDim.x;
 #include "flash90_items16.inc"
@@ -3535,8 +3497,8 @@ __global__ void __launch_bounds__(640) itemPlan16K(const __grid_constant__ Param
   Params p = pIn; p.qBias = reinterpret_cast<const float*>(slot);
   LF_ITEM16_NAMES
 #if LF_FL_SP_DYN && LF_FL_SP_DYN_16
-  constexpr bool DYN_T = false, dynOn = false; constexpr int dynItem = 0;
-  (void)DYN_T; (void)dynOn; (void)dynItem;
+  constexpr bool DYN_T = false; constexpr int dynItem = 0;
+  (void)DYN_T; (void)dynItem;
 #endif
 #include "flash90_items16.inc"
   (void)itemAt;
