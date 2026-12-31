@@ -671,6 +671,25 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   const std::string ap = L + "atom_block/transformer_layer/", tp = L + "token_block/";
   half* qhLast = GEMM_HALF ? scratch<half>("be2.dn.qhL", RN * Ca) : nullptr;
   half* ahLast = GEMM_HALF ? scratch<half>("be2.dn.ahL", RT * Dt) : nullptr;
+#if LF_BE2_TOKEN_SP
+  uint8_t* tokspStep = nullptr;
+  size_t tokspStepBytes = 0;
+  if (GEMM_HALF && d.tbias != nullptr && d.toksp.ready && d.toksp.biasSrc == d.tbias) {
+    const size_t need = be2_toksp::stepScratchBytes(samples, T);
+    if (need > 0) {
+      if (capturingNow()) {
+        auto it = SCRATCH.find("be2.toksp.step");
+        if (it != SCRATCH.end() && it->second.second >= need) {
+          tokspStep = static_cast<uint8_t*>(it->second.first);
+          tokspStepBytes = need;
+        }
+      } else {
+        tokspStep = scratch<uint8_t>("be2.toksp.step", need, false);
+        if (tokspStep) tokspStepBytes = need;
+      }
+    }
+  }
+#endif
   for (int l = 0; l < d.layers; ++l) {
     const size_t lb = (size_t)l * preCond->stepBatch + preCond->stepIdx;
     const size_t lbPrev = l > 0 ? ((size_t)(l - 1) * preCond->stepBatch + preCond->stepIdx) : 0;
@@ -687,9 +706,18 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
     const float* bias = d.tbias ? d.tbias + tbn * l : tbias;
     if (!d.tbias) tokenBias(d.z, PL(tp + tb + "norm_z/weight", l), PL(tp + tb + "proj_z/weight", l), tbias, T, 256, 16);
     const CondLayer tokL{tp, tb, l, false, 16};
+#if LF_BE2_TOKEN_SP
+    const be2_toksp::LayerCtx tokspCtx{
+        (d.tbias && d.toksp.ready && d.toksp.biasSrc == d.tbias && tokspStep) ? &d.toksp : nullptr,
+        l, tokspStep, tokspStepBytes};
+    condLayer(tokL, a, (int)RT, Dt, condT, maps.tok, bias, T, tTok,
+              l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr,
+              stepP, condTStride, l > 0 ? cscStride : 0, &tokspCtx);
+#else
     condLayer(tokL, a, (int)RT, Dt, condT, maps.tok, bias, T, tTok,
               l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr,
               stepP, condTStride, l > 0 ? cscStride : 0);
+#endif
     if (GEMM_HALF) {
       // s_to_q = [a broadcast | q]; q_to_s = [q centre | a], fused with post-transition gatedAdd directly into adaLN
       const size_t Rtok = RT + 2 * ((size_t)T + 1);

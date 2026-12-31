@@ -5,6 +5,7 @@
 #include "layers.cuh"
 #include "../../af3/src/flash.cuh"
 #include "attn80.cuh"
+#include "toksp.h"
 
 namespace be2 {
 // ---------------------------------------------------------------- attentions
@@ -1159,7 +1160,11 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                           int perSample, float* tOut = nullptr,
                           const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
                           half* preAdaLn = nullptr,
-                          const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
+                          const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0
+#if LF_BE2_TOKEN_SP
+                          , const be2_toksp::LayerCtx* tokspCtx = nullptr
+#endif
+                          ) {
   const std::string a = L.att;
   half* hh = preAdaLn ? preAdaLn : scratch<half>("be2.cl.hh", (size_t)R * D);
   if (!preAdaLn) {
@@ -1186,6 +1191,15 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                                                                     Idev("atom_pad_mask"), hh, perSample, L.heads);
     }
   }
+#if LF_BE2_TOKEN_SP
+  else if (tokspCtx && tokspCtx->cache && tokspCtx->cache->ready && tokspCtx->stepScratch &&
+           D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
+           be2_toksp::launchToken48(*tokspCtx->cache, tokspCtx->layer, qkvg, lw(L, a + "proj_q_bias"),
+                                    bias, Idev("token_pad_mask"), hh, tokspCtx->stepScratch,
+                                    tokspCtx->stepScratchBytes, perSample, L.heads, R / perSample,
+                                    ccOf(), STREAM)) {
+  }
+#endif
 #if LF_BE2_ATTN_SM80
   else if (ccOf() >= 80 && ccOf() < 89 && D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
            be2_attn80::launchToken48(qkvg, lw(L, a + "proj_q_bias"), bias, Idev("token_pad_mask"), hh,
@@ -1228,8 +1242,19 @@ inline void condLayer(const CondLayer& L, float* x, int R, int D, const float* c
                       int perSample, float* tOut = nullptr,
                       const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
                       half* preAdaLn = nullptr,
-                      const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
-  if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride); return; }
+                      const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0
+#if LF_BE2_TOKEN_SP
+                      , const be2_toksp::LayerCtx* tokspCtx = nullptr
+#endif
+                      ) {
+  if (GEMM_HALF) {
+    condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride
+#if LF_BE2_TOKEN_SP
+                  , tokspCtx
+#endif
+                  );
+    return;
+  }
   float* h = scratch<float>("be2.cl.h", (size_t)R * D);
   if (preH) adaLnGatedAdd<float>(x, preH, preGate, h, R, D, cond, cond + D, 6 * D, map, preLdg);
   else adaLn(x, h, R, D, cond, cond + D, 6 * D, 0, 1.f, map);

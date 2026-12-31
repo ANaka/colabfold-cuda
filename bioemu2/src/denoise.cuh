@@ -13,6 +13,7 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
+#include "toksp.h"
 
 namespace be2 {
 
@@ -32,6 +33,9 @@ struct Denoiser {
   bool dyn = false;
   bool ownZ = false;
   const float* coordsCond = nullptr;
+#if LF_BE2_TOKEN_SP
+  be2_toksp::FoldCache toksp{};
+#endif
 };
 inline void freeDenoiser(Denoiser& d);
 
@@ -347,13 +351,26 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
 #else
   (void)s2qI;
 #endif
+#if LF_BE2_TOKEN_SP
+  if (GEMM_HALF && d.tbias != nullptr && d.layers > 0 && Ht == 16) {
+    (void)be2_toksp::prepareFoldCache(d.toksp, d.tbias, Idev("token_pad_mask"), T, d.layers, Ht, ccOf(), STREAM);
+  }
+#endif
   ctxGuard.commit = true;
   return d;
 }
 inline void freeDenoiser(Denoiser& d) {
-  const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.sc0 || d.a0;
+#if LF_BE2_TOKEN_SP
+  const bool hasToksp = (d.toksp.devBuf != nullptr);
+#else
+  constexpr bool hasToksp = false;
+#endif
+  const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.sc0 || d.a0 || hasToksp;
   if (!hasAlloc) { d = Denoiser{}; return; }
   (void)cudaStreamSynchronize(STREAM);
+#if LF_BE2_TOKEN_SP
+  be2_toksp::freeFoldCache(d.toksp);
+#endif
   if (d.buf) { (void)cudaFree(d.buf); if (d.ownZ && d.z) (void)cudaFree(d.z); }
   else for (float* p : {d.z, d.q0, d.p, d.wbias, d.tbias, d.sc0, d.a0}) if (p) (void)cudaFree(p);
   d = Denoiser{};
