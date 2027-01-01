@@ -260,6 +260,7 @@ inline int spLate8Env();
 inline int spLate8MinNEnv();
 inline LF_TLS int SP_TWO_CHAINS = 0;
 inline LF_TLS bool SP_THIN_MSA = false;     // some chain has too few alignment rows of its own (af3.cu, once a fold)
+inline LF_TLS bool SP_ONE_PROTEIN = false;  // the job is one protein chain and nothing else (af3.cu, once a fold)
 inline int spCoverRowsEnv() { static const int v = getenv("AF3_FL_SP_COVER_ROWS") ? atoi(getenv("AF3_FL_SP_COVER_ROWS")) : 256; return v; }
 inline void spShortTiles(const int* asym, int n, bool is8 = false) {
   SP_TWO_CHAINS = 0;
@@ -3682,9 +3683,11 @@ struct Rule {
 inline void select(int slot, int& diag, int& k, int& threshold, int& floor) {
   static const Rule rule;
   if (rule.floor < 0 || currentPass != 1 || slot < 4 || slot >= SP_CONF_SLOT_BASE) return;
+  // (ONE protein chain only: on six assemblies of several chains the rule took DockQ from .260 to .216 over 12 seeds x 5 (ORBIT), one of
+  //  them lower on 12 of 12. Every complex keeps the stock masks, whatever the environment asks for)
   // (a job with a short partner - any asym id below AF3_FL_SP_SHORT tokens: ligand, peptide, short chain - or a chain with
   //  fewer than AF3_FL_SP_COVER_ROWS alignment rows keeps the stock masks. AF3_FL_SP_COVER=0|stock: off everywhere)
-  const bool active = SP_SHORT_TILES == 0u && !SP_THIN_MSA && SP_TWO_CHAINS > 0 && SP_TWO_CHAINS <= 2 &&
+  const bool active = SP_SHORT_TILES == 0u && !SP_THIN_MSA && SP_TWO_CHAINS == 1 && SP_ONE_PROTEIN &&
                       spSelEnv() == 3u && spPoolEnv() == 50 && diag == 2;
   if (rule.trace && slot == 4)
     fprintf(stderr,"[AF3_FL_SP_COVER] chains=%d short=%u thin=%d active=%d keep=2 floor=%d ratio=%d two=%d\n",
