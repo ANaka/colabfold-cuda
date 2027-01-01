@@ -30,7 +30,7 @@
 #endif
 #endif
 #if LF_AF2_MSA8_SP_ENV
-#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #endif
 
@@ -535,24 +535,89 @@ inline SpBufSummary summarizeSpBuf(const uint32_t* spBuf, size_t spBufBytes, int
 
 #if LF_AF2_MSA8_SP
 #if LF_AF2_MSA8_SP_ENV
-inline int parseEnvInt(const char* name, int defVal) {
-  const char* s = std::getenv(name);
-  if (!s || !*s) return defVal;
-  errno = 0;
-  char* end = nullptr;
-  const long v = std::strtol(s, &end, 10);
-  if (errno != 0 || end == s || *end != '\0' ||
-      v < static_cast<long>(std::numeric_limits<int>::min()) ||
-      v > static_cast<long>(std::numeric_limits<int>::max())) {
-    return defVal;
+inline bool asciiEqIgnoreCase(const char* s, size_t n, const char* lit) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    if (lit[i] == '\0') return false;
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+    if (c != static_cast<unsigned char>(lit[i])) return false;
   }
-  return static_cast<int>(v);
+  return lit[n] == '\0';
 }
-inline bool envEnabled() { return parseEnvInt("AF2_MSA8_SP", 1) != 0; }
-inline bool envTraceEnabled() { return parseEnvInt("AF2_MSA8_SP_TRACE", LF_AF2_MSA8_SP_TRACE) != 0; }
+
+// Parse an optional boolean env switch with fail-closed semantics:
+//   - raw == nullptr (unset): returns defVal (*invalidOut = false).
+//   - Trims leading & trailing ASCII whitespace.
+//   - Recognizes 0/1, true/false, on/off, yes/no, enable/disable (case-insensitive)
+//     and strict base-10 integers (0 -> false, non-zero -> true).
+//   - Present-but-empty or unrecognized values set *invalidOut = true and FAIL CLOSED
+//     (return false) so a malformed kill switch never silently leaves the kernel active.
+inline bool parseEnvBool(const char* raw, bool defVal, bool* invalidOut = nullptr) noexcept {
+  if (invalidOut) *invalidOut = false;
+  if (!raw) return defVal;
+  auto isSpace = [](unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+  };
+  const char* b = raw;
+  while (*b && isSpace(static_cast<unsigned char>(*b))) ++b;
+  const char* e = b + std::strlen(b);
+  while (e > b && isSpace(static_cast<unsigned char>(*(e - 1)))) --e;
+  const size_t len = static_cast<size_t>(e - b);
+  if (len == 0u) {
+    if (invalidOut) *invalidOut = true;
+    return false;
+  }
+  if (asciiEqIgnoreCase(b, len, "false") || asciiEqIgnoreCase(b, len, "off") ||
+      asciiEqIgnoreCase(b, len, "no") || asciiEqIgnoreCase(b, len, "disable") ||
+      asciiEqIgnoreCase(b, len, "disabled")) {
+    return false;
+  }
+  if (asciiEqIgnoreCase(b, len, "true") || asciiEqIgnoreCase(b, len, "on") ||
+      asciiEqIgnoreCase(b, len, "yes") || asciiEqIgnoreCase(b, len, "enable") ||
+      asciiEqIgnoreCase(b, len, "enabled")) {
+    return true;
+  }
+  size_t i = 0;
+  if (b[i] == '+' || b[i] == '-') ++i;
+  if (i == len) {
+    if (invalidOut) *invalidOut = true;
+    return false;
+  }
+  bool anyNonZero = false;
+  for (; i < len; ++i) {
+    if (b[i] < '0' || b[i] > '9') {
+      if (invalidOut) *invalidOut = true;
+      return false;
+    }
+    if (b[i] != '0') anyNonZero = true;
+  }
+  return anyNonZero;
+}
+
+inline bool readEnvBool(const char* name, bool defVal, FILE* warnOut = stderr) noexcept {
+  const char* raw = std::getenv(name);
+  bool invalid = false;
+  const bool val = parseEnvBool(raw, defVal, &invalid);
+  if (invalid && warnOut) {
+    std::fprintf(warnOut, "[AF2_MSA8_SP] warning: unrecognized %s=\"%s\"; failing closed (disabled)\n",
+                 name, raw);
+  }
+  return val;
+}
+
+// Latched once per process (C++11 thread-safe static init) so all resident-server
+// (--serve / --multi) worker threads observe one consistent value and never race getenv.
+inline bool envEnabled() noexcept {
+  static const bool v = readEnvBool("AF2_MSA8_SP", true);
+  return v;
+}
+inline bool envTraceEnabled() noexcept {
+  static const bool v = readEnvBool("AF2_MSA8_SP_TRACE", LF_AF2_MSA8_SP_TRACE != 0);
+  return v;
+}
 #else
-inline constexpr bool envEnabled() { return true; }
-inline constexpr bool envTraceEnabled() { return LF_AF2_MSA8_SP_TRACE != 0; }
+inline constexpr bool envEnabled() noexcept { return true; }
+inline constexpr bool envTraceEnabled() noexcept { return LF_AF2_MSA8_SP_TRACE != 0; }
 #endif
 
 struct State {
@@ -581,9 +646,10 @@ inline void foldReset() {
 }
 
 inline bool foldBegin(const FoldPolicy& policy, bool hasPreallocBuf, int dev,
-                      int maxRg4, int maxH, bool ownsBuf, bool ownsFloor) {
+                      int maxRg4, int maxH, bool ownsBuf, bool ownsFloor,
+                      bool runtimeEnabled = envEnabled()) {
   foldReset();
-  if (!envEnabled() || !foldPolicyAllowed(policy) || !hasPreallocBuf || dev < 0) return false;
+  if (!runtimeEnabled || !foldPolicyAllowed(policy) || !hasPreallocBuf || dev < 0) return false;
   const int needRg4 = rowGroupCount(policy.rows);
   if (needRg4 < 1 || maxRg4 < needRg4 || maxRg4 > MAX_RG4 || maxH < HEADS || maxH > MAX_HEADS) return false;
   auto& st = state();

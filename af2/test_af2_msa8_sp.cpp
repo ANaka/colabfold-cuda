@@ -2,9 +2,9 @@
 // Main MSA Row Attention block-sparse SeerAttention).
 //
 // Compile & run:
-//   g++-15 -std=c++17 -O2 -Wall -Wextra -Werror -DLF_AF2_MSA8_SP=1 -DLF_AF2_MSA8_SP_ENV=1 af2/test_af2_msa8_sp.cpp -o /tmp/test_af2_msa8_sp_on && /tmp/test_af2_msa8_sp_on
-//   g++-15 -std=c++17 -O2 -Wall -Wextra -Werror -DLF_AF2_MSA8_SP=1 -DLF_AF2_MSA8_SP_ENV=0 af2/test_af2_msa8_sp.cpp -o /tmp/test_af2_msa8_sp_env0 && /tmp/test_af2_msa8_sp_env0
-//   g++-15 -std=c++17 -O2 -Wall -Wextra -Werror -DLF_AF2_MSA8_SP=0 af2/test_af2_msa8_sp.cpp -o /tmp/test_af2_msa8_sp_off && /tmp/test_af2_msa8_sp_off
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_AF2_MSA8_SP=1 -DLF_AF2_MSA8_SP_ENV=1 af2/test_af2_msa8_sp.cpp -o /tmp/test_af2_msa8_sp_on && /tmp/test_af2_msa8_sp_on
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_AF2_MSA8_SP=1 -DLF_AF2_MSA8_SP_ENV=0 af2/test_af2_msa8_sp.cpp -o /tmp/test_af2_msa8_sp_env0 && /tmp/test_af2_msa8_sp_env0
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_AF2_MSA8_SP=0 af2/test_af2_msa8_sp.cpp -o /tmp/test_af2_msa8_sp_off && /tmp/test_af2_msa8_sp_off
 
 #include "src/af2_msa8_sp.h"
 
@@ -569,13 +569,14 @@ struct FakeCudaEnv {
 
 // Mirrors foldInput() PLUMB exception-safety contract (commit a813fa601) end-to-end.
 static void runSimulatedFold(FakeCudaEnv& env, int L, int rows, bool seerOwnsFloor,
-                             bool forceFoldBeginFail = false, int switchDevBeforeExit = -1) {
+                             bool forceFoldBeginFail = false, int switchDevBeforeExit = -1,
+                             bool runtimeEnabled = true) {
   af2msa8sp::foldReset();
   const auto pol = validPolicy(L, rows, 4);
   bool active = false;
   const int spEnd = af2msa8sp::sparsePassLimit(pol.passes, -1);
 
-  if (af2msa8sp::envEnabled() && spEnd > 0 && af2msa8sp::foldPolicyAllowed(pol)) {
+  if (runtimeEnabled && spEnd > 0 && af2msa8sp::foldPolicyAllowed(pol)) {
     const auto lay = af2msa8sp::wideBufLayout(rows, af2msa8sp::HEADS);
     const bool alreadyAlloc = (env.mw.bMax != nullptr || env.mw.sp != nullptr || env.mw.n != 0);
     if (af2msa8sp::allocPreconditionOk(false, env.curDev, alreadyAlloc, rows, af2msa8sp::HEADS, true)) {
@@ -599,7 +600,7 @@ static void runSimulatedFold(FakeCudaEnv& env, int L, int rows, bool seerOwnsFlo
           }
         } localGuard{env, b};
         const int devArg = forceFoldBeginFail ? -1 : env.curDev;
-        active = af2msa8sp::foldBegin(pol, true, devArg, lay.rg4, lay.heads, true, ownsFloor);
+        active = af2msa8sp::foldBegin(pol, true, devArg, lay.rg4, lay.heads, true, ownsFloor, runtimeEnabled);
         if (active) {
           env.mw = {};
           env.mw.bMax = b;
@@ -801,21 +802,103 @@ static void testExceptionSafetyAndLifecycle() {
   }
 
 #if LF_AF2_MSA8_SP_ENV
-  // 8. Runtime env opt-out AF2_MSA8_SP=0 and trace AF2_MSA8_SP_TRACE=1.
+  // 8. Fail-closed env parser, whitespace trimming, stderr diagnostic, and process-once latch.
   {
-    setenv("AF2_MSA8_SP", "0", 1);
-    assert(!af2msa8sp::envEnabled());
-    assert(!af2msa8sp::foldBegin(validPolicy(1200, 512, 4), true, 0, 128, 8, true, true));
-    setenv("AF2_MSA8_SP", "1", 1);
-    assert(af2msa8sp::envEnabled());
-    setenv("AF2_MSA8_SP", "not_a_number", 1);
-    assert(af2msa8sp::envEnabled());  // invalid value falls back to default 1
+    auto checkParse = [](const char* raw, bool defVal, bool expVal, bool expInvalid) {
+      bool inv = false;
+      const bool got = af2msa8sp::parseEnvBool(raw, defVal, &inv);
+      assert(got == expVal);
+      assert(inv == expInvalid);
+    };
+    // Unset uses default.
+    checkParse(nullptr, true, true, false);
+    checkParse(nullptr, false, false, false);
+    // Clean disable spellings (including leading/trailing whitespace and case-insensitive tokens).
+    checkParse("0", true, false, false);
+    checkParse("00", true, false, false);
+    checkParse(" 0", true, false, false);
+    checkParse("0 ", true, false, false);
+    checkParse(" \t0\r\n", true, false, false);
+    checkParse("-0", true, false, false);
+    checkParse("+0", true, false, false);
+    checkParse("false", true, false, false);
+    checkParse("FALSE", true, false, false);
+    checkParse(" off ", true, false, false);
+    checkParse("no", true, false, false);
+    checkParse("disable", true, false, false);
+    checkParse("DISABLED", true, false, false);
+    // Clean enable spellings.
+    checkParse("1", false, true, false);
+    checkParse(" 1 ", false, true, false);
+    checkParse("true", false, true, false);
+    checkParse("TRUE", false, true, false);
+    checkParse("on", false, true, false);
+    checkParse("yes", false, true, false);
+    checkParse("enable", false, true, false);
+    checkParse("enabled", false, true, false);
+    checkParse("+42", false, true, false);
+    checkParse("-1", false, true, false);
+    checkParse("99999999999999999999999999", false, true, false);
+    // Empty, whitespace-only, hex, or unrecognized values MUST fail closed and flag invalid.
+    checkParse("", true, false, true);
+    checkParse("   ", true, false, true);
+    checkParse("0x0", true, false, true);
+    checkParse("0x1", true, false, true);
+    checkParse("1foo", true, false, true);
+    checkParse("0foo", true, false, true);
+    checkParse("+", true, false, true);
+    checkParse("-", true, false, true);
+    checkParse("not_a_number", true, false, true);
+    checkParse("flase", true, false, true);
+
+    // readEnvBool honors env values and emits a stderr warning only on invalid values.
+    auto checkRead = [](const char* val, bool expVal, bool expWarn) {
+      if (val) setenv("AF2_MSA8_SP", val, 1);
+      else unsetenv("AF2_MSA8_SP");
+      FILE* tmp = std::tmpfile();
+      assert(tmp != nullptr);
+      const bool got = af2msa8sp::readEnvBool("AF2_MSA8_SP", true, tmp);
+      std::rewind(tmp);
+      char buf[256]{};
+      const size_t nRead = std::fread(buf, 1, sizeof(buf) - 1, tmp);
+      std::fclose(tmp);
+      assert(got == expVal);
+      if (expWarn) {
+        assert(nRead > 0);
+        assert(std::strstr(buf, "failing closed") != nullptr);
+      } else {
+        assert(nRead == 0);
+      }
+    };
+    checkRead(nullptr, true, false);
+    checkRead("0", false, false);
+    checkRead("0 ", false, false);
+    checkRead("false", false, false);
+    checkRead("off", false, false);
+    checkRead("no", false, false);
+    checkRead("disable", false, false);
+    checkRead("1", true, false);
+    checkRead("0x0", false, true);
+    checkRead("", false, true);
+    checkRead("not_a_number", false, true);
     unsetenv("AF2_MSA8_SP");
 
-    setenv("AF2_MSA8_SP_TRACE", "1", 1);
-    assert(af2msa8sp::envTraceEnabled());
-    setenv("AF2_MSA8_SP_TRACE", "0", 1);
-    assert(!af2msa8sp::envTraceEnabled());
+    // Disabled runtime flag blocks foldBegin cleanly.
+    assert(!af2msa8sp::foldBegin(validPolicy(1200, 512, 4), true, 0, 128, 8, true, true,
+                                 /*runtimeEnabled=*/false));
+
+    // Process-once latch: unset before first latch, then verify later setenv does not change it.
+    unsetenv("AF2_MSA8_SP");
+    unsetenv("AF2_MSA8_SP_TRACE");
+    const bool latchedEn = af2msa8sp::envEnabled();
+    const bool latchedTr = af2msa8sp::envTraceEnabled();
+    assert(latchedEn);
+    assert(latchedTr == (LF_AF2_MSA8_SP_TRACE != 0));
+    setenv("AF2_MSA8_SP", "0", 1);
+    setenv("AF2_MSA8_SP_TRACE", latchedTr ? "0" : "1", 1);
+    assert(af2msa8sp::envEnabled() == latchedEn);
+    assert(af2msa8sp::envTraceEnabled() == latchedTr);
+    unsetenv("AF2_MSA8_SP");
     unsetenv("AF2_MSA8_SP_TRACE");
   }
 #endif
