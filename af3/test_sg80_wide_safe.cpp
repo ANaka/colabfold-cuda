@@ -718,8 +718,14 @@ static void testTraceAccountingAndPlumbExceptionSafeRAII() {
     for (int i = 0; i < 8; ++i) recordDenseOther(STATE.capturing);
 
     CHECK(STATE.trace.totalSparse() == 9ull * 88ull);
+    CHECK(STATE.trace.eagerSparse == 88ull);
+    CHECK(STATE.trace.replayedSparse == 8ull * 88ull);
     CHECK(STATE.trace.totalDensePairformer() == 9ull * 8ull + 96ull);
+    CHECK(STATE.trace.eagerDensePf == 8ull + 96ull);
+    CHECK(STATE.trace.replayedDensePf == 8ull * 8ull);
     CHECK(STATE.trace.totalDenseOther() == 10ull * 8ull);
+    CHECK(STATE.trace.eagerDenseOther == 2ull * 8ull);
+    CHECK(STATE.trace.replayedDenseOther == 8ull * 8ull);
 
     FILE* tmp = std::tmpfile();
     CHECK(tmp != nullptr);
@@ -739,8 +745,89 @@ static void testTraceAccountingAndPlumbExceptionSafeRAII() {
     CHECK(line.find("chainFloors=2") != std::string::npos);
     CHECK(line.find("pinned=1") != std::string::npos);
     CHECK(line.find("sparse=792") != std::string::npos);
+    CHECK(line.find("eagerSparse=88") != std::string::npos);
+    CHECK(line.find("replayedSparse=704") != std::string::npos);
     CHECK(line.find("densePf=168") != std::string::npos);
+    CHECK(line.find("eagerDensePf=104") != std::string::npos);
+    CHECK(line.find("replayedDensePf=64") != std::string::npos);
     CHECK(line.find("denseOther=80") != std::string::npos);
+    CHECK(line.find("eagerDenseOther=16") != std::string::npos);
+    CHECK(line.find("replayedDenseOther=64") != std::string::npos);
+
+    scope.finish(nullptr);
+    CHECK(!STATE.active);
+    CHECK(!STATE.passActive);
+  }
+
+  // 1b) Permanent-eager fallback after graphRefused=true (mirrors af3.cu:2763-2797 on
+  //     cudaErrorMemoryAllocation during cudaGraphInstantiate): pass 0 eager, pass 1 capture
+  //     refused -> onGraphDestroy() + pass 1 rerun eagerly, passes 2..8 stay permanently eager,
+  //     pass 9 (lastPass) dense eager. Total sparse matches 792, but eager/replayed split is 792/0.
+  {
+    ChainFloorSpec cf = makeEmptyChainFloor();
+    cf.chainCount = 2;
+    cf.pinnedCount = 1;
+
+    JobScope scope(false);
+    beginJob(Model::Mol1, 1000, 10, 16, cf);
+
+    auto runEagerSparsePass = []() {
+      for (int i = 0; i < 88; ++i) recordSparse(STATE.capturing);
+      for (int i = 0; i < 8; ++i) recordDensePairformer(STATE.capturing);
+      for (int i = 0; i < 8; ++i) recordDenseOther(STATE.capturing);
+    };
+
+    // Pass 0 eager
+    setPassActive(true);
+    runEagerSparsePass();
+
+    // Pass 1 capture attempt -> cudaGraphInstantiate returns cudaErrorMemoryAllocation ->
+    // graphRefused=true, onGraphDestroy(), rerun pass 1 eagerly (and never capture again).
+    {
+      CaptureScope cap;
+      CHECK(STATE.capturing);
+      runEagerSparsePass();
+    }
+    CHECK(!STATE.capturing);
+    onGraphDestroy();
+    runEagerSparsePass();  // pass 1 eager fallback
+
+    // Passes 2..8 stay permanently eager (graphRefused=true, zero graph launches)
+    for (int p = 2; p <= 8; ++p) runEagerSparsePass();
+
+    // Pass 9 (lastPass) dense eager
+    setPassActive(false);
+    for (int i = 0; i < 96; ++i) recordDensePairformer(STATE.capturing);
+    for (int i = 0; i < 8; ++i) recordDenseOther(STATE.capturing);
+
+    CHECK(STATE.trace.totalSparse() == 792ull);
+    CHECK(STATE.trace.eagerSparse == 792ull);
+    CHECK(STATE.trace.replayedSparse == 0ull);
+    CHECK(STATE.trace.totalDensePairformer() == 168ull);
+    CHECK(STATE.trace.eagerDensePf == 168ull);
+    CHECK(STATE.trace.replayedDensePf == 0ull);
+    CHECK(STATE.trace.totalDenseOther() == 80ull);
+    CHECK(STATE.trace.eagerDenseOther == 80ull);
+    CHECK(STATE.trace.replayedDenseOther == 0ull);
+
+    FILE* tmp = std::tmpfile();
+    CHECK(tmp != nullptr);
+    emitTrace(tmp);
+    std::rewind(tmp);
+    char buf[512]{};
+    const size_t nRead = std::fread(buf, 1, sizeof(buf) - 1, tmp);
+    std::fclose(tmp);
+    CHECK(nRead > 0);
+    const std::string line(buf, nRead);
+    CHECK(line.find("sparse=792") != std::string::npos);
+    CHECK(line.find("eagerSparse=792") != std::string::npos);
+    CHECK(line.find("replayedSparse=0") != std::string::npos);
+    CHECK(line.find("densePf=168") != std::string::npos);
+    CHECK(line.find("eagerDensePf=168") != std::string::npos);
+    CHECK(line.find("replayedDensePf=0") != std::string::npos);
+    CHECK(line.find("denseOther=80") != std::string::npos);
+    CHECK(line.find("eagerDenseOther=80") != std::string::npos);
+    CHECK(line.find("replayedDenseOther=0") != std::string::npos);
 
     scope.finish(nullptr);
     CHECK(!STATE.active);

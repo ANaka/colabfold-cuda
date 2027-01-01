@@ -740,7 +740,10 @@ inline void emitTrace(FILE* out = stderr) noexcept {
   std::fprintf(
       out,
       "[SG80_WIDE_SAFE_TRACE] model=%s n=%d H=%d K=%d skipB=%d "
-      "chainFloors=%d pinned=%d sparse=%llu densePf=%llu denseOther=%llu\n",
+      "chainFloors=%d pinned=%d "
+      "sparse=%llu eagerSparse=%llu replayedSparse=%llu "
+      "densePf=%llu eagerDensePf=%llu replayedDensePf=%llu "
+      "denseOther=%llu eagerDenseOther=%llu replayedDenseOther=%llu\n",
       modelName(STATE.model),
       STATE.n,
       STATE.heads,
@@ -749,8 +752,14 @@ inline void emitTrace(FILE* out = stderr) noexcept {
       STATE.chainFloor.chainCount,
       STATE.chainFloor.pinnedCount,
       (unsigned long long)STATE.trace.totalSparse(),
+      (unsigned long long)STATE.trace.eagerSparse,
+      (unsigned long long)STATE.trace.replayedSparse,
       (unsigned long long)STATE.trace.totalDensePairformer(),
-      (unsigned long long)STATE.trace.totalDenseOther());
+      (unsigned long long)STATE.trace.eagerDensePf,
+      (unsigned long long)STATE.trace.replayedDensePf,
+      (unsigned long long)STATE.trace.totalDenseOther(),
+      (unsigned long long)STATE.trace.eagerDenseOther,
+      (unsigned long long)STATE.trace.replayedDenseOther);
 }
 
 struct CaptureScope {
