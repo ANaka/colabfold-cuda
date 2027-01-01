@@ -40,8 +40,9 @@ static constexpr size_t MIN_ROWS = 8192u;
 
 // Compile-time SMEM and thread layout for post-attention 4-op fused Hopper WGMMA kernel:
 //   hhIn [64, 128] -> proj_o(128->128) -> x += gate_a * h -> hhMid = adaLN(x)
-//   -> overlapped 3-slot weight ring (W0=W12_k0, W1=W12_k1, W2=W3) + 2-slot gSmem ping-pong (G0/G1):
-//        fc3(it-1) WGMMA overlaps concurrently with fc1|fc2(it) WGMMA and cp.async weight prefetching
+//   -> 3-slot weight ring (W0=W12_k0, W1=W12_k1, W2=W3) + 2-slot gSmem ping-pong (G0/G1):
+//        cp.async weight prefetching overlaps with fc1|fc2 and fc3 WGMMA (each iteration waits
+//        for fc3 before the loop backedge so zero GMMA accumulators cross the backedge)
 //   -> tOut = 64 * tAcc (or x += gate_m * (64 * tAcc) when tOut == nullptr).
 // Total dynamic SMEM = 80 KiB/CTA -> 2 CTAs/SM = 160 KiB/SM (+ 2 KiB static <= 164 KiB carveout).
 struct PostMegaLayout64 {
