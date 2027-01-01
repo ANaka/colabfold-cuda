@@ -2890,7 +2890,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
   uint64_t *wFull = pEmpty + 1, *wEmpty = wFull + L::NSLOT, *wRes = wEmpty + L::NSLOT;
   uint64_t *readyW2 = wRes + 1;
   // Layout 1 is the row-only fallback if the planner did not select the column.
-  static_assert(PK == 0 || ((PK == 1 || PK == 11) && I8 && KDA_OPT && !GENIE));
+  static_assert(PK == 0 || ((PK == 1 || PK == 11) && KDA_OPT && !GENIE));
   constexpr bool splitX = PK == 11;
   static_assert(L::F_O % 8 == 0 && L::NCWG * sizeof(uint64_t) <= 2 * C * sizeof(float));
   uint64_t* colReady = reinterpret_cast<uint64_t*>(smem + L::F_O);
@@ -4695,15 +4695,16 @@ RC8_LINK void launch_goutTrans3TinE8KBoth(const ParamsGT3TinB8& p, bool useI8, b
   const unsigned grid = (unsigned)(p.pairs < sms ? p.pairs : sms);
   constexpr size_t SM = (size_t)detail::LayGT3TinB8::SMEM;
   if (layout) {
-    if (!useI8 || mode != 2 || (layout != 1 && layout != 11)) std::abort();
-    auto packed = [&](auto tag, auto eTag) {
+    if (mode != 2 || (layout != 1 && layout != 11)) std::abort();
+    auto packed = [&](auto tag, auto eTag, auto iTag) {
       constexpr int K = decltype(tag)::value;
-      constexpr bool E = decltype(eTag)::value;
+      constexpr bool E = decltype(eTag)::value, I = decltype(iTag)::value;
       static LF_TLS uint64_t attrMask = 0;
-      detail::ensureSmemAttr(attrMask, detail::goutTrans3TinE8KBoth<true, E, false, true, K>, SM);
-      detail::launchPdl(detail::goutTrans3TinE8KBoth<true, E, false, true, K>, grid, 512u, SM, p, stream, pdl);
+      detail::ensureSmemAttr(attrMask, detail::goutTrans3TinE8KBoth<I, E, false, true, K>, SM);
+      detail::launchPdl(detail::goutTrans3TinE8KBoth<I, E, false, true, K>, grid, 512u, SM, p, stream, pdl);
     };
-    auto pick = [&](auto tag) { if (edge) packed(tag, std::true_type{}); else packed(tag, std::false_type{}); };
+    auto pickE = [&](auto tag, auto eTag) { if (useI8) packed(tag, eTag, std::true_type{}); else packed(tag, eTag, std::false_type{}); };
+    auto pick = [&](auto tag) { if (edge) pickE(tag, std::true_type{}); else pickE(tag, std::false_type{}); };
     if (layout == 11) return pick(std::integral_constant<int, 11>{});
     return pick(std::integral_constant<int, 1>{});
   }

@@ -123,6 +123,7 @@ struct Params {
   uint8_t mProd = 0;         // (#723: streamRows16_4x4K, tail 33..48: bias / KV / Q from three producer warps, see flMultiProd48; in the tail
                              //  padding: every older field keeps its offset)
   bool q8_16 = false;        // (#1122 BIO-RAT Q8E4: 16a2 pre-scaled Q stored in E4M3, decoded to FP16 in SMEM before every product)
+  bool hPlane = false;       // (#2148 in 16-bit: the e4m3 output is stored as head planes, [h][..][..][32]; streamRows16 family, fills a padding byte)
   int nk = 0;                // (#1223b: merged key tile count on TRUNK_COARSE passes; 0 = stock (n + BK - 1) / BK)
 };
 static_assert(sizeof(CUtensorMap) == 128 &&

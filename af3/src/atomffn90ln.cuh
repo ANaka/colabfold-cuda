@@ -939,11 +939,70 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
 #endif
 }
 
+// ORBIT #6: the final decoder warp already holds eulerMaskLnStepK's four consecutive
+// channels per lane. Keep its exact reduction order and load the coefficients once
+// for the eight rows handled by this warp. The mask is indexed within a sample.
+template<int STRIDE>
+struct OrbitProjection {
+  static_assert(STRIDE == 0 || STRIDE == 3 || STRIDE == 4, "bad decoder update stride");
+  float sc[4], of[4], wp0[4], wp1[4], wp2[4];
+
+  __device__ __forceinline__ void load(const LnParams& p, int lane) {
+    if constexpr (STRIDE != 0) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int ch = lane * 4 + j;
+        sc[j] = __ldg(p.orbitScale + ch);
+        of[j] = p.orbitOffset ? __ldg(p.orbitOffset + ch) : 0.f;
+        wp0[j] = __ldg(p.orbitWp + ch * 3);
+        wp1[j] = __ldg(p.orbitWp + ch * 3 + 1);
+        wp2[j] = __ldg(p.orbitWp + ch * 3 + 2);
+      }
+    }
+  }
+
+  __device__ __forceinline__ void write(const LnParams& p, int lane, int row, int qi, float4 xv) const {
+    const float qm = __ldg(p.orbitMask + qi);
+    xv.x *= qm; xv.y *= qm; xv.z *= qm; xv.w *= qm;
+    float s = (xv.x + xv.y) + (xv.z + xv.w);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float mean = s * (1.f / 128.f);
+    const float d0 = xv.x - mean, d1 = xv.y - mean, d2 = xv.z - mean, d3 = xv.w - mean;
+    float v = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const float inv = rsqrtf(v * (1.f / 128.f) + 1e-5f);
+    const float l0 = fmaf(d0 * inv, sc[0], of[0]);
+    const float l1 = fmaf(d1 * inv, sc[1], of[1]);
+    const float l2 = fmaf(d2 * inv, sc[2], of[2]);
+    const float l3 = fmaf(d3 * inv, sc[3], of[3]);
+    float u0 = fmaf(l0, wp0[0], fmaf(l1, wp0[1], fmaf(l2, wp0[2], l3 * wp0[3])));
+    float u1 = fmaf(l0, wp1[0], fmaf(l1, wp1[1], fmaf(l2, wp1[2], l3 * wp1[3])));
+    float u2 = fmaf(l0, wp2[0], fmaf(l1, wp2[1], fmaf(l2, wp2[2], l3 * wp2[3])));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      u0 += __shfl_xor_sync(0xffffffffu, u0, o);
+      u1 += __shfl_xor_sync(0xffffffffu, u1, o);
+      u2 += __shfl_xor_sync(0xffffffffu, u2, o);
+    }
+    if (lane == 0) {
+      if constexpr (STRIDE == 4) {
+        reinterpret_cast<float4*>(p.orbitUpd)[row] = make_float4(u0, u1, u2, 0.f);
+      } else {
+        float* u = p.orbitUpd + (size_t)row * 3;
+        u[0] = u0; u[1] = u1; u[2] = u2;
+      }
+    }
+  }
+};
+
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up;
 //  FAST64: Hopper PDL + pre-PDL act/cond preload + REG_ACT + interleaved 2-pass LN + S5 sample-fastest 2.67x cond reuse)
-template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false>
+template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false, int ORBIT_STRIDE = 0>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
+  static_assert(!ORBIT_STRIDE || (S5 && !ACT16_OUT), "ORBIT requires an S5 FP32 output");
   static_assert(!FAST64 || !UP, "atomFfn90LnK FAST64 requires !UP");
   static_assert(!S5 || FAST64, "atomFfn90LnK S5 requires FAST64");
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1442,6 +1501,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
   if constexpr (FAST64) {
     if (!p.out) {
+      OrbitProjection<ORBIT_STRIDE> orbit;
+      orbit.load(p, lane);
       float4 tg3[(S5 && !COND16) ? 3 : 1]; uint2 tg3_16[(S5 && COND16) ? 3 : 1]; float pm3[S5 ? 3 : 1];
       if constexpr (S5) {
 #pragma unroll
@@ -1484,12 +1545,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
             xv.z += (o0.z + o1.z) * tgv.z; xv.w += (o0.w + o1.w) * tgv.w;
           }
           if (p.postMask) { xv.x *= pmv; xv.y *= pmv; xv.z *= pmv; xv.w *= pmv; }
-          if constexpr (ACT16_OUT) {
+          if constexpr (ORBIT_STRIDE != 0) {
+            orbit.write(p, lane, row, posOf(r), xv);
+          } else if constexpr (ACT16_OUT) {
             reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
           } else if (p.act) {
             reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
           }
-          if (p.act16Out) {
+          if (!ORBIT_STRIDE && p.act16Out) {
             const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
             reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
                 make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
@@ -2375,9 +2438,10 @@ static_assert(64 * 132 * 4 <= Ln2Lay::O_BARS && 2 * (Ln2Lay::SMEM + 1024) <= 233
 // p.e8h, the weights packed once at a power of two (packAtomFfnE8K): 4 + 2 QGMMA a chunk where the f16 form has 8 + 4 HGMMA,
 // and 24 KiB of weights a chunk where it has 48. Transition2's product, the residual, the LayerNorm and the epilogue are the
 // f16 form's. The slots keep their places (a chunk's up tile in the slot's first 16 KiB, its down tile at WUP_B).
-template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false>
+template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false, int ORBIT_STRIDE = 0>
 __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ LnParams p) {
 #if LF_TRI90
+  static_assert(!ORBIT_STRIDE || !ACT16_OUT, "ORBIT requires an FP32 output");
   constexpr bool S5 = true, FAST64 = true;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
@@ -2829,6 +2893,8 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   }
   __syncthreads();
     if (!p.out) {
+      OrbitProjection<ORBIT_STRIDE> orbit;
+      orbit.load(p, lane);
       float4 tg3[(S5 && !COND16) ? 3 : 1]; uint2 tg3_16[(S5 && COND16) ? 3 : 1]; float pm3[S5 ? 3 : 1];
       if constexpr (S5) {
 #pragma unroll
@@ -2870,12 +2936,14 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
             xv.z += (o0.z) * tgv.z; xv.w += (o0.w) * tgv.w;
           }
           if (p.postMask) { xv.x *= pmv; xv.y *= pmv; xv.z *= pmv; xv.w *= pmv; }
-          if constexpr (ACT16_OUT) {
+          if constexpr (ORBIT_STRIDE != 0) {
+            orbit.write(p, lane, row, posOf(r), xv);
+          } else if constexpr (ACT16_OUT) {
             reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
           } else if (p.act) {
             reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
           }
-          if (p.act16Out) {
+          if (!ORBIT_STRIDE && p.act16Out) {
             const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
             reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
                 make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));

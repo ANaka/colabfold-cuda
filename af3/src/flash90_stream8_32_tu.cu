@@ -133,10 +133,12 @@ template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, fals
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, false, 1, true>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, false, 2, false>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, false, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, false, 2, true, 1>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, true, 1, false>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, true, 1, true>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, true, 2, false>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<32, true, 127, false, true, true, true, 2, true, 5>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 14, false, false, false, false, 1, false>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 16, false, false, false, false, 1, false>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 224, false, true, true, false, 2, true>(const __grid_constant__ Params p);
@@ -154,11 +156,13 @@ template __global__ void streamRows8_4x4K<32, true, 226, false, true, true, true
 template __global__ void streamRows8_4x4K<32, true, 326, false, true, true, true, 2, true>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 326, false, true, true, true, 2, true, 5>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 227, false, true, true, false, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<32, true, 227, false, true, true, false, 2, true, 1>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 327, false, true, true, false, 2, true>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 327, false, true, true, false, 2, true, 1>(const __grid_constant__ Params p);
 template __global__ void itemTable8K<32, 227, false>(const __grid_constant__ Params p, uint32_t* table);
 template __global__ void itemPlan8K<32, 227>(const __grid_constant__ Params pIn, const uint32_t* table, uint32_t* slots, const uint32_t* ids, int G);
 template __global__ void streamRows8_4x4K<32, true, 227, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<32, true, 227, false, true, true, true, 2, true, 5>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 327, false, true, true, true, 2, true>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 327, false, true, true, true, 2, true, 5>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<32, true, 24, false, false, false, false, 1, false>(const __grid_constant__ Params p);

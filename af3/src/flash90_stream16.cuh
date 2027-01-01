@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
             const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
             const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
             *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
-                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+                                      + (size_t)i * p.outPosStride + (p.hPlane ? (size_t)(unsigned)(h * n) * (unsigned)n * 32u : (size_t)(h * D)) + off8) = out8;
             if constexpr (PV_HACC) {
               if constexpr (EF == 24) {
                 noteOvf(r, side, inv, ovfBad);
@@ -1042,7 +1042,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
             const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
             *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)rowIdx * p.outRowStride
-                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+                                      + (size_t)i * p.outPosStride + (p.hPlane ? (size_t)(unsigned)(h * n) * (unsigned)n * 32u : (size_t)(h * D)) + off8) = out8;
             bad |= expCarry2(acc.sideSum(r, side)) | expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3]);
             if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
           }
@@ -2373,7 +2373,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
             const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
             *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)rowIdx * p.outRowStride
-                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+                                      + (size_t)i * p.outPosStride + (p.hPlane ? (size_t)(unsigned)(h * n) * (unsigned)n * 32u : (size_t)(h * D)) + off8) = out8;
             bad |= expCarry2(acc.sideSum(r, side)) | expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3]);
             if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
           }

@@ -3122,6 +3122,30 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   bool transDone = false;
   if (M.has(pre + ".pairAttention1.heads")) {
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+    // The 16-bit goutTrans + tin join: everything the site asks but the state the row attention leaves (FUSE_TRANS, ROWCOL)
+    auto gtTin16Site = [&]() -> bool {
+      const int np8 = trianglePlaneSize(n, C);
+      return !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
+             hopperKernels() && PAIR16 && bf16Tensor() && C == 128 &&
+             !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16"))) &&
+             !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3"))) &&
+             !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD"))) &&
+             !(getenv("AF3_TIN_N64PP") && !atoi(getenv("AF3_TIN_N64PP"))) &&
+             !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK"))) &&
+             (!getenv("AF3_TIN_HACC") || atoi(getenv("AF3_TIN_HACC")) >= 2) &&
+             !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+             !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&
+             lenW(nextOutPre + ".projection") == (size_t)2 * C * C &&
+             (np8 % 16) == 0 && (n + 63) / 64 == (np8 + 63) / 64 && !tc16::halfOk(np8, np8);
+    };
+    auto gtTin16Weight = [&]() -> const half* {
+      const int covWas = COV_BLOCK; if (covWas >= 0) COV_BLOCK = covWas + 1;
+      const half* win16 = tin90::packed4iFolded64<true>(
+          Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
+          W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset"));
+      COV_BLOCK = covWas;
+      return win16;
+    };
     fl90::Rc8Fork forkState;
     fl90::Rc8Fork* fork8 = nullptr;
     if constexpr (std::is_same_v<T, half>) {
@@ -3185,10 +3209,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if !defined(AF3_BS8) || AF3_BS8
           // The row is written before the stock fusion decision. Limit the alternate
           // view to warm, already admitted Tin sites with a real next block.
+          static const bool orbitDenseOn = !(getenv("AF3_ORBIT_DENSE") && !atoi(getenv("AF3_ORBIT_DENSE")));
           if (rc8CanK2 && fl90::orbitMode(n) && !nextOutPre.empty() &&
-              fl90::SPARSE_PASS && !fl90::SPARSE_SELECT_PASS && !fl90::SP_PROBE_PASS &&
-              lfmath::allowSpatt() && !lfmath::allowToma() && !TOMA_MULT_LOG2 && !TOMA_MULT_SQRT &&
-              tri90::smCount() == 132 &&
+              !fl90::SP_PROBE_PASS && !lfmath::allowToma() && !TOMA_MULT_LOG2 && !TOMA_MULT_SQRT &&
+              (orbitDenseOn || (fl90::SPARSE_PASS && !fl90::SPARSE_SELECT_PASS)) && tri90::smCount() == 132 &&
               gout90::gtTinAuto(n, tri90::smCount()) &&     // (the later fusion decision, asked before the first packed write)
               !releaseBetween && !TIGHT_STACK && !shortPair((size_t)n * n, C) &&
               n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && tin90::tinE8On() &&
@@ -3229,6 +3253,17 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             }
           }
 #endif
+          // (#2148 for 16-bit: the join that reads the head planes has to be certain before the row is written)
+          static const bool orbit16On = !(getenv("AF3_ORBIT_16") && !atoi(getenv("AF3_ORBIT_16")));
+          if (orbit16On && rcCanK2 && !rc8CanK2 && fl90::orbitMode(n) && tout90::FUSE_GIN_COL.done && !fl90::SP_PROBE_PASS && !lfmath::allowToma() &&
+              !fp8Tensor() && !TOMA_MULT_SQRT && !TOMA_MULT_LOG2 && !nextOutPre.empty() && gout90::gtTin16EnvOn(n) && gout90::canFuseTin16(n) && gtTin16Site()) {
+            const size_t np = (size_t)trianglePlaneSize(n, C);
+            const auto mem = LEVERS.find("gt.tin16");
+            if (mem != LEVERS.end() && mem->second.decided && mem->second.taken && mem->second.reserved >= 4 * np * np * C && gtTin16Weight()) {
+              fl90::orbitPair.n = n;
+              fl90::orbitPair.requested = 11;
+            }
+          }
           gout90::ROWCOL.want = true;
           gout90::FUSE_GIN.want = false;
           if (rc8CanK2 && rc8CanColOnly && !rc8K2Only && fl90::Rc8Fork::enabled() &&
@@ -3321,24 +3356,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       } else if (!fp8TriHopper() && !fp8Tensor() && !TOMA_MULT_SQRT && gout90::gtTin16EnvOn(n) &&
                  (gout90::FUSE_GIN.done || gout90::ROWCOL.have) && !nextOutPre.empty() &&
                  gout90::FUSE_TRANS.want && gout90::canFuseTin16(n) &&
-                 !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
-                 hopperKernels() && PAIR16 && bf16Tensor() && C == 128 &&
-                 !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16"))) &&
-                 !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3"))) &&
-                 !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD"))) &&
-                 !(getenv("AF3_TIN_N64PP") && !atoi(getenv("AF3_TIN_N64PP"))) &&
-                 !(getenv("AF3_TIN_PK") && !atoi(getenv("AF3_TIN_PK"))) &&
-                 (!getenv("AF3_TIN_HACC") || atoi(getenv("AF3_TIN_HACC")) >= 2) &&
-                 !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
-                 !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&
-                 lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
+                 gtTin16Site()) {
         const int np8 = trianglePlaneSize(n, C);
-        if ((np8 % 16) == 0 && (n + 63) / 64 == (np8 + 63) / 64 && !tc16::halfOk(np8, np8)) {
-          const int covWas = COV_BLOCK; if (covWas >= 0) COV_BLOCK = covWas + 1;
-          const half* win16 = tin90::packed4iFolded64<true>(
-              Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
-              W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset"));
-          COV_BLOCK = covWas;
+        {
+          const half* win16 = gtTin16Weight();
           const size_t cs8 = (size_t)np8 * np8;
           if (win16 && lever("gt.tin16", 2 * cs8 * C * 2, {"gt.a16", "gt.b16"})) {
             // Private planes, as the 8-bit form's gt.a8 / gt.b8: from 32 MiB on "tri." and "grid." buffers share slots (common.cuh,
@@ -3380,8 +3401,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (fl90::orbitPair.written) {
       const auto& ft = gout90::FUSE_TIN8;
       if (ft.want && !ft.done) {
-        if (!gout90::ROWCOL.have || ft.is16 || ft.L != n ||
-            !ft.win8 || !ft.a8 || !ft.b8 || !ft.i8A || !ft.i8B) {
+        if (!gout90::ROWCOL.have || ft.L != n ||
+            (ft.is16 ? (!ft.win16 || !ft.a16 || !ft.b16) : (!ft.win8 || !ft.a8 || !ft.b8))) {
           fprintf(stderr, "ORBIT layout: lost preflighted Tin join at %d\n", n);
           lfExit(1);
         }

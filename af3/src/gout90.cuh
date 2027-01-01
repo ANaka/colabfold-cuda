@@ -3907,11 +3907,12 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 //      Wg/Wout slabs + 24 W1/W2 slabs from p.m1 (getBothRing=28 or getF16Ring(2)=24) + 8 W_tin slabs from
 //      p.mwtin (tin90::packed4iFolded64<true>) = 36 (BOTH) or 32 (!BOTH) slabs/triple (both % NSLOT == 0)
 //      through the existing 4-slot 64 KiB WR_O ring.
-template <bool LNTR = false, bool GATH8 = false, bool BOTH = false>
+template <bool LNTR = false, bool GATH8 = false, bool BOTH = false, int PK = 0>   // (PK, #2148: 1 = row output in head planes, 11 = row and column)
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_constant__ ParamsTTin16 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
+  static_assert(PK == 0 || ((PK == 1 || PK == 11) && GATH8 && BOTH));
   constexpr int NHC = tr90::I / tr90::BH;         // 8 hidden chunks of 64
   constexpr int PRE = BOTH ? 4 : 0;               // 4 col Wg/Wout slabs when BOTH=true (C354 #1237 K2)
   constexpr int SLABS_M1 = PRE + NHC * 3;         // 28 (BOTH, getBothRing) or 24 (!BOTH, getF16Ring(2))
@@ -4081,8 +4082,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
       if (it > 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       if constexpr (GATH8) {
         barExpect(xFull + cw, BOTH ? 16384 : 8192);
-        tma3LoadHint(uXw, &p.mx, xFull + cw, 0, arL, b0L, xPol);
-        if constexpr (BOTH) tma3LoadHint(uXw + 8192u, &p.m2, xFull + cw, 0, b0L, p.a0 + arL, xPol);
+        if constexpr (PK == 11) tmaHeadPlanes(uXw, &p.mx, xFull + cw, b0L, arL, xPol);
+        else tma3LoadHint(uXw, &p.mx, xFull + cw, 0, arL, b0L, xPol);
+        if constexpr (PK != 0) tmaHeadPlanes(uXw + 8192u, &p.m2, xFull + cw, b0L, p.a0 + arL, xPol);
+        else if constexpr (BOTH) tma3LoadHint(uXw + 8192u, &p.m2, xFull + cw, 0, b0L, p.a0 + arL, xPol);
       } else {
         barExpect(xFull + cw, L::HTILE);
         tma3LoadHint(uXw,        &p.mx, xFull + cw, 0,  arL, b0L, xPol);
@@ -4177,6 +4180,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
         if constexpr (GATH8) {
           barWait(xFull + cw, it & 1);
           uint32_t e0[8], e1[8];
+          if constexpr (PK == 11) ldHeadPlanesE8Raw(e0, e1, uXw, wiw, ln); else
           ldTile128E8Raw(e0, e1, uXw, wiw, ln);
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
@@ -4191,6 +4195,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
             af2[nb >> 1][(nb & 1) * 2]     = lnTr16<LNTR>(*reinterpret_cast<const uint32_t*>(&g0));
             af2[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(*reinterpret_cast<const uint32_t*>(&g1));
           }
+          if constexpr (PK != 0) ldHeadPlanesE8Raw(e0, e1, uXw + 8192u, wiw, ln); else
           ldTile128E8Raw(e0, e1, uXw + 8192u, wiw, ln);
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
@@ -5261,7 +5266,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                 const bool useI8 = pt.i8A != nullptr && pt.i8B != nullptr;
                 const int layout = fl90::orbitJoin(n);
                 if (layout) {
-                  if (pt.a0 != 0 || !useI8 || pt.multSqrt || n % 4 || ew % 4 || er * ew != 64) std::abort();
+                  if (pt.a0 != 0 || pt.multSqrt || n % 4 || ew % 4 || er * ew != 64) std::abort();
                   auto wide = [&, N = (uint64_t)n](const void* ptr, uint32_t pos4, uint32_t rowsBox) {
                     return tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr, {128,N/4,N,4},
                                       {128,32*N,32*N*N}, {128,pos4,rowsBox,4}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -5573,7 +5578,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                 const bool useI8 = pt.i8A != nullptr && pt.i8B != nullptr;
                 const int layout = fl90::orbitJoin(n);
                 if (layout) {
-                  if (pt.a0 != 0 || !useI8 || pt.multSqrt) std::abort();
+                  if (pt.a0 != 0 || pt.multSqrt) std::abort();
                   auto wide = [N = (uint64_t)n](const void* ptr) {
                     return tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr, {128,N/4,N,4},
                                       {128,32*N,32*N*N}, {128,16,1,4}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -5764,7 +5769,23 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           pt.Lp = Lp;
           pt.ptrimBits = pTrim16Bits(n);
           const dim3 g16((unsigned)std::min(pt.pairs, sms));
-          if (isBoth) {
+          const int layout = isBoth ? fl90::orbitJoin(n) : 0;
+          if (layout) {
+            if (!x8On || pt.a0 != 0 || n % 4) { fprintf(stderr, "goutTrans3Tin16K: head planes cannot be read here (n=%d)\n", n); lfExit(1); }
+            auto wide = [N = (uint64_t)n](const void* ptr) {
+              return tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr, { 128, N / 4, N, 4 }, { 128, 32 * N, 32 * N * N }, { 128, 16, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+            };
+            pt.m2 = wide(ROWCOL.rowO);
+            if (layout == 11) pt.mx = wide(gathered);
+            auto packed = [&](auto lnTag, auto pkTag) {
+              constexpr bool LN = decltype(lnTag)::value; constexpr int K = decltype(pkTag)::value;
+              static LF_TLS bool attr = false;
+              if (!attr) { smemAttrNamed((goutTrans3Tin16K<LN, true, true, K>), (size_t)LayT3::SMEM, "gout90::goutTrans3Tin16K<O8,BOTH,PK>"); attr = true; }
+              trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3Tin16K<LN, true, true, K>), g16, dim3(LayT3::NTHR), (size_t)LayT3::SMEM, pt);
+            };
+            auto pick = [&](auto lnTag) { if (layout == 11) packed(lnTag, std::integral_constant<int, 11>{}); else packed(lnTag, std::integral_constant<int, 1>{}); };
+            if (lnTrim16On(n)) pick(std::true_type{}); else pick(std::false_type{});
+          } else if (isBoth) {
             if (lnTrim16On(n)) trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3Tin16K<true,  true, true>), g16, dim3(LayT3::NTHR), (size_t)LayT3::SMEM, pt);
             else               trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3Tin16K<false, true, true>), g16, dim3(LayT3::NTHR), (size_t)LayT3::SMEM, pt);
           } else if (lnTrim16On(n)) {

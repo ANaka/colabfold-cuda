@@ -484,6 +484,15 @@ inline bool canAtom64S5Chain(size_t A, size_t q1, const void* qg = nullptr, cons
 }
 
 
+// Armed only inside the final decoder block of a captured step.
+struct OrbitDecoderState {
+  float* dst = nullptr;
+  const float *mask = nullptr, *scale = nullptr, *offset = nullptr, *wp = nullptr;
+  int stride = 0;
+  bool launched = false;
+};
+inline LF_TLS OrbitDecoderState orbitDec{};
+
 inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
@@ -566,6 +575,26 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         p.act = nullptr;
         if (didSkipAct32) *didSkipAct32 = true;
       }
+      auto orbitSelect = [&](bool two, bool e8) {
+        const auto& d = orbitDec;
+        if (!useCond16 || !useAct16In || useAct16Out || !useG306b || act16Out || !act ||
+            up || out || !roundOut || !d.dst || !d.mask || !d.scale || !d.wp ||
+            d.stride != 4 || d.launched || FUSEQ.armed ||
+            ((uintptr_t)d.dst & 15u) != 0) noKernel("orbitDecoder inputs");
+        p.orbitUpd = d.dst;
+        p.orbitMask = d.mask;
+        p.orbitScale = d.scale;
+        p.orbitOffset = d.offset;
+        p.orbitWp = d.wp;
+        auto instance = orbitDecoderSel(d.stride, two, e8);
+        if (!instance.fn) noKernel("orbitDecoderSel");
+        CK(instance.err);
+        orbitDec.launched = true;
+        static const bool decTrace = getenv("AF3_ORBIT_DEC_TRACE") != nullptr;
+        if (decTrace)
+          fprintf(stderr, "[ORBIT_DEC] stride=%d rows=%d two=%d e8=%d\n", d.stride, A, (int)two, (int)e8);
+        return instance;
+      };
       auto k = useG306b ? (useCond16
                    ? (useAct16In ? (useAct16Out ? atomFfn90LnK_(false, true, true, true, true, true,  true,  true)
                                                 : atomFfn90LnK_(false, true, true, true, true, true,  true,  false))
@@ -627,6 +656,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           }
           auto k8 = useAct16In ? (useAct16Out ? atomFfn90Ln2K_(true, true, true,  true,  true) : atomFfn90Ln2K_(true, true, true,  false, true))
                                : (useAct16Out ? atomFfn90Ln2K_(true, true, false, true,  true) : atomFfn90Ln2K_(true, true, false, false, true));
+          if (orbitDec.stride) k8 = orbitSelect(true, true);
           if (pdl64 && !fresh8) pdlLaunch(k8.fn, dim3(grid), dim3(k8.threads), (size_t)k8.smem, p);
           else k8.fn<<<grid, k8.threads, k8.smem, STREAM>>>(p);
           return;
@@ -675,6 +705,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                               : (useAct16Out ? atomFfn90Ln2K_(true, true,  false, true)  : atomFfn90Ln2K_(true, true,  false, false)))
                 : (useAct16In ? (useAct16Out ? atomFfn90Ln2K_(true, false, true,  true)  : atomFfn90Ln2K_(true, false, true,  false))
                               : (useAct16Out ? atomFfn90Ln2K_(true, false, false, true)  : atomFfn90Ln2K_(true, false, false, false)));
+        if (orbitDec.stride) k2 = orbitSelect(true, false);
         if (pdl64 && !fresh) pdlLaunch(k2.fn, dim3(grid), dim3(k2.threads), (size_t)k2.smem, p);
         else k2.fn<<<grid, k2.threads, k2.smem, STREAM>>>(p);
         return;
@@ -700,6 +731,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 1; FUSEQ.f.eps = eps; FUSEQ.f.out8 = false; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
         return;
       }
+      if (orbitDec.stride) k = orbitSelect(false, false);
       if (pdl64 && !fresh) pdlLaunch(k.fn, dim3(grid), dim3(k.threads), (size_t)k.smem, p);
       else k.fn<<<grid, k.threads, k.smem, STREAM>>>(p);
       return;

@@ -2209,26 +2209,31 @@ inline Kern orbitMatchReader(Kern stock, size_t smem) {
   }
   return packed;
 }
-inline Kern orbitPackedReader(const Params& p, Kern stock, int grid, size_t smem, int layout, bool col) {
-  if (grid != 132 || !p.out || !p.out8 || !p.noGate || !p.qBias || p.nk || p.heads != 4 ||
-      p.rows != p.n || p.outRowStride != (size_t)p.n * 128 || p.outPosStride != 128 ||
-      p.biasT != col || SP_SLOT < 0 || SP_SLOT != GATE_OUT.spKey || (SP_SLOT & 1) != int(col)) return nullptr;
-  if (layout != 11) return nullptr;
-  Kern k = nullptr;
-  if (col) {
-    if (!k) k = orbitMatchReader<48, 324, true,  true, 5>(stock, smem);
-    if (!k) k = orbitMatchReader<48, 328, false, true, 5>(stock, smem);
-    if (!k) k = orbitMatchReader<64, 326, false, true, 5>(stock, smem);
-    if (!k) k = orbitMatchReader<32, 327, false, true, 5>(stock, smem);
-    if (!k) k = orbitMatchReader<32, 326, false, true, 5>(stock, smem);
-  } else {
-    if (!k) k = orbitMatchReader<48, 324, true,  false, 1>(stock, smem);
-    if (!k) k = orbitMatchReader<48, 328, false, false, 1>(stock, smem);
-    if (!k) k = orbitMatchReader<64, 326, false, false, 1>(stock, smem);
-    if (!k) k = orbitMatchReader<32, 327, false, false, 1>(stock, smem);
-    if (!k) k = orbitMatchReader<32, 326, false, false, 1>(stock, smem);
-  }
+template <int Exp100, bool Column, int Store> inline Kern orbitMatchForm(Kern stock, size_t smem) {
+  Kern k = orbitMatchReader<48, Exp100 + 24, true, Column, Store>(stock, smem);
+  if (!k) k = orbitMatchReader<48, Exp100 + 28, false, Column, Store>(stock, smem);
+  if (!k) k = orbitMatchReader<64, Exp100 + 26, false, Column, Store>(stock, smem);
+  if (!k) k = orbitMatchReader<32, Exp100 + 27, false, Column, Store>(stock, smem);
   return k;
+}
+// The packed twin of the reader the planner picked, or null. The dense (1xx), selecting (2xx) and list (3xx)
+// forms store the same way, so the grid and the item map do not matter here.
+inline Kern orbitPackedReader(const Params& p, Kern stock, size_t smem, int layout, bool col) {
+  if (layout != 11 || !p.out || !p.out8 || !p.noGate || p.nk || p.heads != 4 ||
+      p.rows != p.n || p.outRowStride != (size_t)p.n * 128 || p.outPosStride != 128 || p.biasT != col) return nullptr;
+  if (p.qBias && (SP_SLOT < 0 || SP_SLOT != GATE_OUT.spKey || (SP_SLOT & 1) != int(col))) return nullptr;
+  auto pick = [&](auto colTag) -> Kern {
+    constexpr bool C = decltype(colTag)::value; constexpr int S = C ? 5 : 1;
+    Kern k = nullptr;
+    if (!p.qBias) {   // (the <16, 124> form is the 400..600 reader of the plain HalfW2 join)
+      k = orbitMatchForm<100, C, S>(stock, smem);
+      return k ? k : orbitMatchReader<16, 124, false, C, S>(stock, smem);
+    }
+    k = orbitMatchForm<300, C, S>(stock, smem);
+    if (!k) k = orbitMatchReader<32, 326, false, C, S>(stock, smem);
+    return k ? k : orbitMatchForm<200, C, S>(stock, smem);
+  };
+  return col ? pick(std::true_type{}) : pick(std::false_type{});
 }
 struct Key {   // everything the item map reads
   TabFn tab; int n, rows, heads, items, grid, tailP, tailE, tailHA, tailHB, tailTotS, tailG0, fullWaves, rotMode, qOrd, nk; uint32_t invG, invQ, invF, invS, invH, invRg;
@@ -2509,6 +2514,15 @@ template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, bool hPair = false) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
+  // (#2148 for the 16-bit readers, storage only: head planes, and the column output transposed. Strides are run-time values,
+  //  so every form of this reader - dense, selecting, lists - takes it without a kernel of its own.)
+  if (const int layout = orbitLayout(ps.n); layout == 11 && ps.out && ps.out8 && ps.noGate && ps.heads == 4 && ps.rows == ps.n &&
+      ps.outRowStride == (size_t)ps.n * 128 && ps.outPosStride == 128) {
+    ps.hPlane = true;
+    ps.outRowStride = orbitIsColumn() ? 32 : (size_t)ps.n * 32;
+    ps.outPosStride = orbitIsColumn() ? (size_t)ps.n * 32 : 32;
+    orbitMark(layout);
+  }
   ps.mProd = flMultiProd48(ps.n) ? 1 : 0;   // (#723)
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
@@ -3212,7 +3226,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
           const int layout = fl90::orbitLayout(ps.n);
           const auto packed = layout && splist::orbit::ready(SP_SLOT, ps.n) &&
               splist::orbit::ready(SP_SLOT ^ 1, ps.n) ? splist::orbitPackedReader(
-              ps, lk, grid, smem1 + QS2_MORE + 512, layout, fl90::orbitIsColumn()) : nullptr;
+              ps, lk, smem1 + QS2_MORE + 512, layout, fl90::orbitIsColumn()) : nullptr;
           if (packed) {
             lk = packed;
           } else {
@@ -3243,22 +3257,17 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     }
     auto kernel = fz ? (two ? twoFz : oneFz) : (two ? twoSlots : oneSlot);
     const size_t smem = smem1 + (two ? QS2_MORE : 0);
-    bool orbitHit = false;
-    if (!sp && two && fz && fl90::orbitLayout(ps.n) == 11 && (ps.n % 4) == 0 &&
-        ps.out && ps.out8 && ps.noGate && !ps.qBias && !ps.nk && ps.heads == 4 &&
-        ps.rows == ps.n && ps.outRowStride == (size_t)ps.n * 128 && ps.outPosStride == 128 &&
-        ps.biasT == fl90::orbitIsColumn()) {
-      auto packed = fl90::orbitIsColumn()
-          ? splist::orbitMatchReader<16, 124, false, true, 5>(kernel, smem)
-          : splist::orbitMatchReader<16, 124, false, false, 1>(kernel, smem);
-      if (packed) { kernel = packed; orbitHit = true; }
+    // (#2148 for the dense and the selecting passes: the same packed store)
+    if (const int layout = two && fz ? fl90::orbitLayout(ps.n) : 0) {
+      if (splist::Kern packed = splist::orbitPackedReader(ps, kernel, smem, layout, fl90::orbitIsColumn())) {
+        trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), packed, dim3((unsigned)std::min(ps.items, sms)), dim3(640), smem, ps);
+        fl90::orbitMark(layout);
+        return;
+      }
     }
-    if (!orbitHit) {
-      static LF_TLS bool ready[4] = {false, false, false, false};
-      if (!ready[two + 2 * fz]) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); ready[two + 2 * fz] = true; }
-    }
+    static LF_TLS bool ready[4] = {false, false, false, false};
+    if (!ready[two + 2 * fz]) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); ready[two + 2 * fz] = true; }
     trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), smem, ps);
-    if (orbitHit) fl90::orbitMark(11);
   };
   auto goSplit = [&](auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, true, decltype(efTag)::value, true>;

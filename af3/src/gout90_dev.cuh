@@ -31,6 +31,11 @@ TR90_DEVI void tma3LoadHint(uint32_t dst, const CUtensorMap* m, uint64_t* bar, i
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
                :: "r"(dst), "l"(m), "r"(tr90::su(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
 }
+// (#2148: a head-plane tile - 4 positions of one head a 128-byte line, lines [head][position / 4])
+TR90_DEVI void tmaHeadPlanes(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int q, int row, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5, %3}], [%2], %6;\n"
+               :: "r"(dst), "l"(m), "r"(tr90::su(bar)), "r"(0), "r"(q >> 2), "r"(row), "l"(pol) : "memory");
+}
 TR90_DEVI void tma3StoreHint(const CUtensorMap* m, uint32_t src, int c0, int c1, int c2, uint64_t pol) {
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n"
                :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
@@ -403,6 +408,16 @@ TR90_DEVI void ldTile128E8Raw(uint32_t (&e0)[8], uint32_t (&e1)[8], uint32_t bas
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(e0[2 * k]), "=r"(e1[2 * k]), "=r"(e0[2 * k + 1]), "=r"(e1[2 * k + 1])
                  : "r"(rb + ((ch ^ rsw) << 4)) : "memory");
+  }
+}
+TR90_DEVI void ldHeadPlanesE8Raw(uint32_t (&e0)[8], uint32_t (&e1)[8], uint32_t base, int wiw, int lane) {
+  const uint32_t row = (uint32_t)(16 * wiw + (lane & 15)), group = row >> 2;
+  const uint32_t sub = (row & 3u) * 2u + (uint32_t)(lane >> 4), rb = base + group * 128u + ((sub ^ (group & 7u)) << 4);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(e0[2 * k]), "=r"(e1[2 * k]), "=r"(e0[2 * k + 1]), "=r"(e1[2 * k + 1])
+                 : "r"(rb + (uint32_t)k * 2048u) : "memory");
   }
 }
 TR90_DEVI uint32_t cvtE8Pair(uint32_t w, int hi) {

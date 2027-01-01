@@ -850,8 +850,9 @@ template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool PV8, bool V8T, bo
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
   static_assert(ORBIT_STORE == 0 ||
       (ROW_HEADS && PV8 && V8T && PV8_E5 && QSL == 2 && ORBIT_STORE == (BT ? 5 : 1) &&
-       ((LAST == 48 && EXPF == 324 && SPLIT) || (LAST == 48 && EXPF == 328 && !SPLIT) ||
-        (LAST == 64 && EXPF == 326 && !SPLIT) || (LAST == 32 && EXPF == 327 && !SPLIT) ||
+       EXPF >= 100 && EXPF < 400 &&
+       ((LAST == 48 && EXPF % 100 == 24 && SPLIT) || (LAST == 48 && EXPF % 100 == 28 && !SPLIT) ||
+        (LAST == 64 && EXPF % 100 == 26 && !SPLIT) || (LAST == 32 && EXPF % 100 == 27 && !SPLIT) ||
         (LAST == 16 && EXPF == 124 && !SPLIT) || (LAST == 32 && EXPF == 326 && !SPLIT))));
   constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL_SP_DYN

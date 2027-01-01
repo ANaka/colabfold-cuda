@@ -6819,7 +6819,21 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
 // augmentAndPreCopyStepK and fuse convertK + denoiseOutK into multi-CTA eulerConvertDenoiseStepK.
 inline LF_TLS float* DN_SCALED_GIVEN = nullptr;
 inline LF_TLS bool DEC_RAW_UPD = false;
+inline int orbitDecoderStride() {
+  static const int stride = [] {
+    const char* mode = getenv("AF3_ORBIT_DEC");
+    if (!mode || !*mode) return 4;
+    if (!strcmp(mode, "0")) return 0;
+    if (!strcmp(mode, "4")) return 4;
+    fprintf(stderr, "invalid ORBIT decoder mode\n");
+    lfExit(1); return 0;
+  }();
+  if (NS != 5 || !lfmath::allowApprox()) return 0;
+  return stride;
+}
 struct DecFuseLnInfo {
+  int orbitStride = 0;
+  bool orbitUsed = false;
   bool request = false;
   bool fused = false;
   const float* qMask = nullptr;
@@ -6840,6 +6854,8 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   else linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
   // broadcast to token atoms, gather to queries, add the skip and mask: one pass, nothing between
   float* act = scratch<float>("dec.act", qRows * C);
+  // Allocate on the uncaptured call too. Never overlap output rows with input.
+  float* orbitUpd = orbitDecoderStride() ? scratch<float>("orbit.dec.upd", qRows * 4) : nullptr;
   // (the diffusion's tokens split: this rank's subsets and their halo only - ATOM_S0/S1)
   const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
   const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, R = part ? (size_t)(ATOM_S1 - ATOM_S0) * sh.queries : qRows;
@@ -6926,6 +6942,16 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
       half* qgF = scratch<half>("ab.qgkv", 2 * qRows * 2 * 128);
       affn90::fuseArm(Wh(nb + ".qProjection"), d.blocks[b + 1].qScSh16, d.blocks[b + 1].kScSh16, qgF, qgF + qRows * 2 * 128, actState);
     }
+    const bool emitOrbit = last && DEC_FUSE_LN.orbitStride != 0;
+    if (emitOrbit) {
+      if (!DEC_RAW_UPD || !DEC_FUSE_LN.request || !ATOM_HALF || C != 128 || part ||
+          st.noResidual || NS != 5 || !prevAct16 || !orbitUpd ||
+          lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3)
+        affn90::noKernel("orbitDecoder final block");
+      affn90::orbitDec = {orbitUpd, enc.qMask, W(Dd + ".atomFeaturesLayerNormScale"),
+                         Wopt(Dd + ".atomFeaturesLayerNormOffset"), W(Dd + ".atomFeaturesToPositionUpdate"),
+                         DEC_FUSE_LN.orbitStride, false};
+    }
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
@@ -6938,6 +6964,13 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     if (b == 0) affn90::startAfterBlock();
     prevFolded = folded;
     prevAct16 = wroteAct16;
+    if (emitOrbit) {
+      if (!folded || !affn90::orbitDec.launched) affn90::noKernel("orbitDecoder fell back");
+      affn90::orbitDec = {};
+      DEC_FUSE_LN.orbitUsed = true;
+      DEC_FUSE_LN.fused = true;
+      return orbitUpd;
+    }
   }
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   if (DEC_RAW_UPD && DEC_FUSE_LN.request && ATOM_HALF && C == 128 && !part && !st.noResidual && prevFolded) {
