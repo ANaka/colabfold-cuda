@@ -1,5 +1,7 @@
-// Host-side C++17 unit tests for bioemu2/src/s2q90_policy.h.
-// Compile: g++-15 -std=c++17 -O2 -Wall -Wextra -Werror -I. bioemu2/test_s2q90.cpp -o test_s2q90 && ./test_s2q90
+// Host-side C++17 unit tests for bioemu2/src/s2q90_policy.h (both switch states).
+// Compile & run:
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. -DLF_BE2_S2Q_SM90=0 bioemu2/test_s2q90.cpp -o /tmp/test_s2q90_off && /tmp/test_s2q90_off
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. -DLF_BE2_S2Q_SM90=1 bioemu2/test_s2q90.cpp -o /tmp/test_s2q90_on && /tmp/test_s2q90_on
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -159,12 +161,13 @@ static void testEpilogueReferenceAndNonFinitePropagation() {
 }
 
 int main() {
+  static_assert(LF_BE2_S2Q_SM90 == 0 || LF_BE2_S2Q_SM90 == 1, "LF_BE2_S2Q_SM90 must be 0 or 1");
   testSmemAndAlignment();
   testSwizzleBijectionAndZeroBankConflicts();
   testWrPermBijectionAndWgmmaEpilogueMapping();
   testDispatchBoundsAndGrid();
   testEpilogueReferenceAndNonFinitePropagation();
-  std::printf("PASS: test_s2q90 (SMEM/alignment, SW128B bijection & 0 bank conflicts, "
-              "WGMMA wrPerm mapping, grid/dispatch guards, epilogue NaN propagation)\n");
+  std::printf("PASS: test_s2q90 (LF_BE2_S2Q_SM90=%d, mode=%s)\n",
+              LF_BE2_S2Q_SM90, LF_BE2_S2Q_SM90 ? "opt-in-ON" : "default-OFF");
   return 0;
 }

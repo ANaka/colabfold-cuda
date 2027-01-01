@@ -4,6 +4,13 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifndef LF_BE2_S2Q_SM90
+#define LF_BE2_S2Q_SM90 0
+#endif
+#if LF_BE2_S2Q_SM90 != 0 && LF_BE2_S2Q_SM90 != 1
+#error "LF_BE2_S2Q_SM90 must be 0 or 1"
+#endif
+
 namespace be2_s2q90 {
 
 constexpr int S2Q90_THREADS = 256;       // 2 Hopper warpgroups (128 threads/WG)

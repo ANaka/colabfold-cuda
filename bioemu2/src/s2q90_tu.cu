@@ -11,9 +11,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <mutex>
 
 namespace be2_s2q90 {
@@ -333,24 +330,11 @@ s2q90PipeK(const half* __restrict__ xa, const half* __restrict__ w12Atom,
 }
 
 // ============================================================================
-// Host readiness probe, capture safety, runtime toggles, and trace summary
+// Host readiness probe and CUDA graph capture
 // ============================================================================
 constexpr int MAX_DEVS = 32;
 std::mutex gInitMu;
 std::atomic<uint8_t> gDevState[MAX_DEVS];  // 0=uninit, 1=unavailable, 2=ready
-
-bool envFlagDefaultOn(const char* name) {
-  const char* v = std::getenv(name);
-  if (!v || v[0] == '\0') return true;
-  if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) return false;
-  return true;
-}
-
-bool envFlagDefaultOff(const char* name) {
-  const char* v = std::getenv(name);
-  if (!v || v[0] == '\0') return false;
-  return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0;
-}
 
 bool streamIsCapturing(cudaStream_t stream) {
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
@@ -418,49 +402,9 @@ bool initDeviceReady(bool capturing) {
   return ok;
 }
 
-bool traceEnabled() {
-  static const bool on = envFlagDefaultOff("BE2_S2Q_SM90_TRACE");
-  return on;
-}
-
-std::mutex gTraceMu;
-TraceStats gTrace{};
-
-struct TraceExitPrinter {
-  ~TraceExitPrinter() {
-    if (!traceEnabled()) return;
-    std::lock_guard<std::mutex> lock(gTraceMu);
-    if (gTrace.dispatches == 0) return;
-    std::fprintf(stderr,
-                 "[be2_s2q90] summary dispatches=%llu last_r=%d N=%d I=%d\n",
-                 (unsigned long long)gTrace.dispatches,
-                 gTrace.lastRCount, gTrace.lastN, gTrace.lastI);
-  }
-};
-
-void ensureTracePrinterRegistered() {
-  static TraceExitPrinter printer;
-  (void)printer;
-}
-
-void recordDispatch(int rCount, int N, int I) {
-  ensureTracePrinterRegistered();
-  std::lock_guard<std::mutex> lock(gTraceMu);
-  ++gTrace.dispatches;
-  gTrace.lastRCount = rCount;
-  gTrace.lastN = N;
-  gTrace.lastI = I;
-}
-
 }  // namespace
 
-bool enabled() {
-  static const bool on = envFlagDefaultOn("BE2_S2Q_SM90");
-  return on;
-}
-
 bool ready(bool capturing) {
-  if (!enabled()) return false;
   return initDeviceReady(capturing);
 }
 
@@ -478,7 +422,6 @@ bool launch(const half* xa, const half* w12Atom, const half* h12U, const half* h
             const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
             size_t rBase, int rCount, int sBase, int N, int T, int I,
             bool capturing, cudaStream_t stream) {
-  if (!enabled()) return false;
   if (!xa || !w12Atom || !h12U || !h12Vb || !atomScale || !atomTok || !atomPad || !g) return false;
   if (rCount <= 0 || !s2q90CanLaunch((size_t)rCount, N, T, I)) return false;
   if ((((uintptr_t)xa | (uintptr_t)w12Atom | (uintptr_t)h12U | (uintptr_t)h12Vb) & 15u) != 0u) return false;
@@ -491,18 +434,7 @@ bool launch(const half* xa, const half* w12Atom, const half* h12U, const half* h
   const unsigned gy = (unsigned)s2q90GridY((size_t)rCount);
   s2q90PipeK<<<dim3(gx, gy), S2Q90_THREADS, S2Q90_SMEM_BYTES, stream>>>(
       xa, w12Atom, h12U, h12Vb, atomScale, atomTok, atomPad, g, rBase, rCount, sBase, N, T, I);
-  recordDispatch(rCount, N, I);
   return true;
-}
-
-TraceStats traceStats() {
-  std::lock_guard<std::mutex> lock(gTraceMu);
-  return gTrace;
-}
-
-void resetTraceStats() {
-  std::lock_guard<std::mutex> lock(gTraceMu);
-  gTrace = TraceStats{};
 }
 
 }  // namespace be2_s2q90

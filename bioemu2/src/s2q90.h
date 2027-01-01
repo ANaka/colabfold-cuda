@@ -1,33 +1,17 @@
 // s2q90.h - Hopper (sm_90a) WGMMA packed-weight s2qAtomSwiglu accelerator for BioEmu-2.
-// Default-OFF; enable with --define=LF_BE2_S2Q_SM90=1.
-// Runtime opt-out: BE2_S2Q_SM90=0. Dispatch trace: BE2_S2Q_SM90_TRACE=1.
+// Default-OFF compile-time opt-in: --define=LF_BE2_S2Q_SM90=1 (0 std::getenv() calls).
 #pragma once
 
-#ifndef LF_BE2_S2Q_SM90
-#define LF_BE2_S2Q_SM90 0
-#endif
-
-#if LF_BE2_S2Q_SM90 != 0 && LF_BE2_S2Q_SM90 != 1
-#error "LF_BE2_S2Q_SM90 must be 0 or 1"
-#endif
+#include "s2q90_policy.h"
 
 #if LF_BE2_S2Q_SM90
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
-#include "s2q90_policy.h"
 
 namespace be2_s2q90 {
 
-struct TraceStats {
-  uint64_t dispatches = 0;
-  int lastRCount = 0;
-  int lastN = 0;
-  int lastI = 0;
-};
-
-bool enabled();
 bool ready(bool capturing = false);
 size_t packedBytes(int I);
 void packFromF32(const float* w1, const float* w2, half* out, int I, cudaStream_t stream);
@@ -35,9 +19,6 @@ bool launch(const half* xa, const half* w12Atom, const half* h12U, const half* h
             const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
             size_t rBase, int rCount, int sBase, int N, int T, int I,
             bool capturing, cudaStream_t stream);
-
-TraceStats traceStats();
-void resetTraceStats();
 
 }  // namespace be2_s2q90
 #endif

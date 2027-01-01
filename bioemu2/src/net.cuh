@@ -2063,7 +2063,7 @@ inline bool prepareS2Q90Slab(const std::string& p, int layers, int I) {
   auto& cache = S2Q90_SLAB;
   cache.ensureHook();
   if (cache.declined) return false;
-  if (!hopperKernels() || !be2_s2q90::enabled()) { cache.decline(); return false; }
+  if (!hopperKernels()) { cache.decline(); return false; }
   if (layers <= 0 || I <= 0 || (I & 7) != 0 || (2 * I) % 128 != 0 || (2 * I) / 128 > 65535) return false;
 
   struct LayerSpec { const float* w1; const float* w2; const half** slot; };
