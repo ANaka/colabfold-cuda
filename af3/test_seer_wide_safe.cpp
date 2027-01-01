@@ -1,7 +1,7 @@
 // Standalone C++17 host unit tests for af3/src/seer_wide_safe.h (LF_FL_SEER_WIDE_SAFE).
-// Build & run:
-//   /opt/homebrew/bin/g++-15 -std=c++17 -O2 -Wall -Wextra -Werror af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe && /tmp/test_seer_wide_safe
-//   /opt/homebrew/bin/g++-15 -std=c++17 -O2 -Wall -Wextra -Werror -DLF_FL_SEER_WIDE_SAFE=1 af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe_on && /tmp/test_seer_wide_safe_on
+// Build & run (both switch states):
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_FL_SEER_WIDE_SAFE=0 af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe_off && /tmp/test_seer_wide_safe_off
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_FL_SEER_WIDE_SAFE=1 af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe_on && /tmp/test_seer_wide_safe_on
 
 #include "src/seer_wide_safe.h"
 
@@ -46,34 +46,79 @@ static void testCompileDefaultsAndEnv() {
   CHECK(MIN_N16 == 961);
   CHECK(MAX_N == 4096);
 
-  // parseEnvFlag edge cases
-  CHECK(parseEnvFlag(nullptr, true));
-  CHECK(!parseEnvFlag(nullptr, false));
-  CHECK(!parseEnvFlag("0", true));
-  CHECK(!parseEnvFlag(" 000", true));
-  CHECK(!parseEnvFlag("-0", true));
-  CHECK(!parseEnvFlag("+0", true));
-  CHECK(parseEnvFlag("1", false));
-  CHECK(parseEnvFlag("  +42", false));
-  CHECK(parseEnvFlag("-1", false));
-  CHECK(parseEnvFlag("99999999999999999999999999", false));
-  CHECK(!parseEnvFlag("", true));
-  CHECK(!parseEnvFlag("abc", true));
+  // parseEnvFlag edge cases (fail-closed, whitespace-trimming, case-insensitive tokens)
+  auto checkParse = [](const char* raw, bool defVal, bool expVal, bool expInv) {
+    bool inv = false;
+    CHECK(parseEnvFlag(raw, defVal, &inv) == expVal);
+    CHECK(inv == expInv);
+  };
+  checkParse(nullptr, true, true, false);
+  checkParse(nullptr, false, false, false);
+  checkParse("0", true, false, false);
+  checkParse("00", true, false, false);
+  checkParse(" 000", true, false, false);
+  checkParse("0 ", true, false, false);
+  checkParse("-0", true, false, false);
+  checkParse("+0", true, false, false);
+  checkParse("false", true, false, false);
+  checkParse("FALSE", true, false, false);
+  checkParse(" off ", true, false, false);
+  checkParse("no", true, false, false);
+  checkParse("disable", true, false, false);
+  checkParse("1", false, true, false);
+  checkParse(" 1 ", false, true, false);
+  checkParse("true", false, true, false);
+  checkParse("on", false, true, false);
+  checkParse("yes", false, true, false);
+  checkParse("  +42", false, true, false);
+  checkParse("-1", false, true, false);
+  checkParse("99999999999999999999999999", false, true, false);
+  // Empty / whitespace / hex / trailing junk MUST fail closed with invalid=true.
+  checkParse("", true, false, true);
+  checkParse("   ", true, false, true);
+  checkParse("0x0", true, false, true);
+  checkParse("1foo", true, false, true);
+  checkParse("abc", true, false, true);
 
 #if LF_FL_SEER_WIDE_SAFE != 0
-  // Live runtime opt-out (AF3_SEER_WIDE_SAFE) and trace (AF3_SEER_WIDE_SAFE_TRACE) checks
+  // Live readEnvFlag + stderr diagnostic check on unrecognized values
+  auto checkRead = [](const char* val, bool expVal, bool expWarn) {
+    if (val) setenv("AF3_SEER_WIDE_SAFE", val, 1);
+    else unsetenv("AF3_SEER_WIDE_SAFE");
+    FILE* tmp = std::tmpfile();
+    CHECK(tmp != nullptr);
+    const bool got = readEnvFlag("AF3_SEER_WIDE_SAFE", true, tmp);
+    std::rewind(tmp);
+    char buf[256]{};
+    const size_t nRead = std::fread(buf, 1, sizeof(buf) - 1, tmp);
+    std::fclose(tmp);
+    CHECK(got == expVal);
+    if (expWarn) {
+      CHECK(nRead > 0 && std::strstr(buf, "failing closed") != nullptr);
+    } else {
+      CHECK(nRead == 0);
+    }
+  };
+  checkRead(nullptr, true, false);
+  checkRead("0", false, false);
+  checkRead("0 ", false, false);
+  checkRead("false", false, false);
+  checkRead("1", true, false);
+  checkRead("0x0", false, true);
+  checkRead("1foo", false, true);
+  unsetenv("AF3_SEER_WIDE_SAFE");
+
+  // Process-once latch: unset before first latch, then verify later setenv does not change it.
   unsetenv("AF3_SEER_WIDE_SAFE");
   unsetenv("AF3_SEER_WIDE_SAFE_TRACE");
-  CHECK(enabled());
-  CHECK(!traceEnabled());
+  const bool latchedEn = enabled();
+  const bool latchedTr = traceEnabled();
+  CHECK(latchedEn);
+  CHECK(!latchedTr);
   setenv("AF3_SEER_WIDE_SAFE", "0", 1);
-  CHECK(!enabled());
-  setenv("AF3_SEER_WIDE_SAFE", "1", 1);
-  CHECK(enabled());
   setenv("AF3_SEER_WIDE_SAFE_TRACE", "1", 1);
-  CHECK(traceEnabled());
-  setenv("AF3_SEER_WIDE_SAFE_TRACE", "0", 1);
-  CHECK(!traceEnabled());
+  CHECK(enabled() == latchedEn);
+  CHECK(traceEnabled() == latchedTr);
   unsetenv("AF3_SEER_WIDE_SAFE");
   unsetenv("AF3_SEER_WIDE_SAFE_TRACE");
 #endif
@@ -596,6 +641,7 @@ int main() {
   testChainFloorSpecInvarianceAndOverflow();
   testWidePeakAndChainRescueSelectorRef();
   testTraceAccountingAndExceptionSafeRAII();
-  std::printf("PASS: test_seer_wide_safe (LF_FL_SEER_WIDE_SAFE=%d)\n", LF_FL_SEER_WIDE_SAFE);
+  std::printf("PASS: test_seer_wide_safe (LF_FL_SEER_WIDE_SAFE=%d, mode=%s)\n",
+              LF_FL_SEER_WIDE_SAFE, LF_FL_SEER_WIDE_SAFE ? "opt-in-ON" : "default-OFF");
   return 0;
 }

@@ -150,34 +150,96 @@ inline constexpr bool compileEnabled() noexcept {
   return LF_FL_SEER_WIDE_SAFE != 0;
 }
 
-// Parse an optional env flag string with overflow-free non-zero semantics.
-// Unset (nullptr) returns defaultVal. Leading whitespace and optional +/- sign are allowed.
-inline bool parseEnvFlag(const char* e, bool defaultVal) noexcept {
+inline bool asciiEqIgnoreCase(const char* s, size_t n, const char* lit) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    if (lit[i] == '\0') return false;
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+    if (c != static_cast<unsigned char>(lit[i])) return false;
+  }
+  return lit[n] == '\0';
+}
+
+// Parse an optional boolean env switch with fail-closed semantics:
+//   - e == nullptr (unset): returns defaultVal (*invalidOut = false).
+//   - Trims leading & trailing ASCII whitespace.
+//   - Accepts 0/1, true/false, on/off, yes/no, enable/disable (case-insensitive)
+//     and strict base-10 integers (0 -> false, non-zero -> true).
+//   - Present-but-empty or unrecognized values set *invalidOut = true and FAIL CLOSED
+//     (return false) so a malformed kill switch never silently leaves the kernel active.
+inline bool parseEnvFlag(const char* e, bool defaultVal, bool* invalidOut = nullptr) noexcept {
+  if (invalidOut) *invalidOut = false;
   if (!e) return defaultVal;
-  while (*e == ' ' || *e == '\t') ++e;
-  if (*e == '+' || *e == '-') ++e;
-  if (*e < '0' || *e > '9') return false;
-  while (*e == '0') ++e;
-  return (*e >= '1' && *e <= '9');
+  auto isSpace = [](unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+  };
+  const char* b = e;
+  while (*b && isSpace(static_cast<unsigned char>(*b))) ++b;
+  const char* end = b + std::strlen(b);
+  while (end > b && isSpace(static_cast<unsigned char>(*(end - 1)))) --end;
+  const size_t len = static_cast<size_t>(end - b);
+  if (len == 0u) {
+    if (invalidOut) *invalidOut = true;
+    return false;
+  }
+  if (asciiEqIgnoreCase(b, len, "false") || asciiEqIgnoreCase(b, len, "off") ||
+      asciiEqIgnoreCase(b, len, "no") || asciiEqIgnoreCase(b, len, "disable") ||
+      asciiEqIgnoreCase(b, len, "disabled")) {
+    return false;
+  }
+  if (asciiEqIgnoreCase(b, len, "true") || asciiEqIgnoreCase(b, len, "on") ||
+      asciiEqIgnoreCase(b, len, "yes") || asciiEqIgnoreCase(b, len, "enable") ||
+      asciiEqIgnoreCase(b, len, "enabled")) {
+    return true;
+  }
+  size_t i = 0;
+  if (b[i] == '+' || b[i] == '-') ++i;
+  if (i == len) {
+    if (invalidOut) *invalidOut = true;
+    return false;
+  }
+  bool anyNonZero = false;
+  for (; i < len; ++i) {
+    if (b[i] < '0' || b[i] > '9') {
+      if (invalidOut) *invalidOut = true;
+      return false;
+    }
+    if (b[i] != '0') anyNonZero = true;
+  }
+  return anyNonZero;
+}
+
+inline bool readEnvFlag(const char* name, bool defaultVal, FILE* warnOut = stderr) noexcept {
+  const char* raw = std::getenv(name);
+  bool invalid = false;
+  const bool val = parseEnvFlag(raw, defaultVal, &invalid);
+  if (invalid && warnOut) {
+    std::fprintf(warnOut, "[FL_SEER_WIDE_SAFE] warning: unrecognized %s=\"%s\"; failing closed (disabled)\n",
+                 name, raw);
+  }
+  return val;
 }
 
 // Runtime opt-out: AF3_SEER_WIDE_SAFE=0 restores exact dense baseline behavior.
+// Latched once per process (C++11 thread-safe static init) for resident-server consistency.
 // Zero std::getenv() calls when LF_FL_SEER_WIDE_SAFE == 0.
 inline bool enabled() noexcept {
 #if LF_FL_SEER_WIDE_SAFE == 0
   return false;
 #else
-  return parseEnvFlag(std::getenv("AF3_SEER_WIDE_SAFE"), true);
+  static const bool v = readEnvFlag("AF3_SEER_WIDE_SAFE", true);
+  return v;
 #endif
 }
 
 // Runtime diagnostic trace: AF3_SEER_WIDE_SAFE_TRACE=1 emits exact sparse/dense launch counts
-// and policy metadata at trunk completion. Zero std::getenv() calls when LF_FL_SEER_WIDE_SAFE == 0.
+// and policy metadata at trunk completion. Latched once per process; 0 getenv when OFF.
 inline bool traceEnabled() noexcept {
 #if LF_FL_SEER_WIDE_SAFE == 0
   return false;
 #else
-  return parseEnvFlag(std::getenv("AF3_SEER_WIDE_SAFE_TRACE"), false);
+  static const bool v = readEnvFlag("AF3_SEER_WIDE_SAFE_TRACE", false);
+  return v;
 #endif
 }
 
