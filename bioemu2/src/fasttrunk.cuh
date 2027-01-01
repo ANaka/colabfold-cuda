@@ -258,6 +258,7 @@ inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const 
   const int count = to - from;
   float* pair = reinterpret_cast<float*>(z16);
   be2_pair16::ScopedValue<bool> pair16Guard(PAIR16, true);
+  be2_pair16::ScopedValue<bool> int8Guard(INT8_HELD, true);
   tri90::invalidateZeroPlane();
 
   std::vector<std::string> tOut(count), tIn(count), tTr(count);

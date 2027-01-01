@@ -225,12 +225,24 @@ void testEligibilityAndDispatch() {
     assert(usePair16(a));
     assert(selectBlockPath(a) == PairBlockPath::Standard16);
     assert(needsTransition2F32(a.hopper));
+    // Ada / Blackwell default (--no-fp8, fp8Tensor=false) uses Standard16;
+    // explicit --fp8 (fp8Tensor=true) stays disabled (untouched stock BF16) to avoid uncalibrated E4M3/MXFP8 paths.
     TrunkConfig ada = ampereCfg(T);
     ada.ccMajor = 8;
     ada.ccMinor = 9;
-    ada.fp8Tensor = true;
+    ada.fp8Tensor = false;
+    assert(usePair16(ada));
     assert(selectBlockPath(ada) == PairBlockPath::Standard16);
     assert(needsTransition2F32(ada.hopper));
+    ada.fp8Tensor = true;
+    assert(!usePair16(ada));
+    assert(selectBlockPath(ada) == PairBlockPath::Disabled);
+    TrunkConfig blk = ampereCfg(T);
+    blk.ccMajor = 12;
+    blk.ccMinor = 0;
+    blk.fp8Tensor = true;
+    assert(!usePair16(blk));
+    assert(selectBlockPath(blk) == PairBlockPath::Disabled);
   }
 
   // OOM protection: !fitsWhole routes to BlockedFused16 on both Hopper and Ampere.
@@ -476,43 +488,47 @@ void testBridgeNumericalParity() {
 void testScopedValueRaiiAndUnwinding() {
   bool pair16 = false;
   bool z16Active = false;
+  bool int8Held = false;
 
-  // Normal scope exit restores both flags.
+  // Normal scope exit restores all three guards (including INT8_HELD for Ampere --fp8).
   {
     ScopedValue<bool> gZ(z16Active, true);
     assert(z16Active);
     {
       ScopedValue<bool> gP(pair16, true);
-      assert(pair16);
+      ScopedValue<bool> gI(int8Held, true);
+      assert(pair16 && int8Held);
     }
-    assert(!pair16);
+    assert(!pair16 && !int8Held);
     assert(z16Active);
   }
-  assert(!z16Active);
-  assert(!pair16);
+  assert(!z16Active && !pair16 && !int8Held);
 
-  // Exception unwinding (simulating JobFailure / OOM mid-trunk in --serve) restores both flags cleanly.
+  // Exception unwinding (simulating JobFailure / OOM mid-trunk in --serve) restores all three guards cleanly.
   bool caught = false;
   try {
     ScopedValue<bool> gZ(z16Active, true);
     ScopedValue<bool> gP(pair16, true);
-    assert(z16Active && pair16);
+    ScopedValue<bool> gI(int8Held, true);
+    assert(z16Active && pair16 && int8Held);
     throw std::runtime_error("simulated JobFailure mid-trunk");
   } catch (const std::runtime_error&) {
     caught = true;
   }
   assert(caught);
-  assert(!z16Active);
-  assert(!pair16);
+  assert(!z16Active && !pair16 && !int8Held);
 
   // Nested guard when outer already true restores outer value (not blindly false).
   pair16 = true;
+  int8Held = true;
   {
     ScopedValue<bool> gP(pair16, true);
-    assert(pair16);
+    ScopedValue<bool> gI(int8Held, true);
+    assert(pair16 && int8Held);
   }
-  assert(pair16);
+  assert(pair16 && int8Held);
   pair16 = false;
+  int8Held = false;
 }
 
 void testFailClosedEnvParsers() {

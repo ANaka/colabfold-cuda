@@ -63,9 +63,14 @@ inline constexpr bool usePair16(const TrunkConfig& cfg) {
         cfg.bf16Mma && cfg.fused256Fits && cfg.fused256Big && !cfg.m8Runnable)) {
     return false;
   }
-  // BioEmu-2 (Boltz-2 weights) is not calibrated for ESMFold2-Fast's hardcoded Hopper E4M3 scales
-  // (triOutIn8 / triOutTrans8 / triOutG90K<1/3> / transIn90SRK). Under --fp8 on Hopper, enter PAIR16
-  // only when the 100% 16-bit HopperBlocks16 fused path handles every pair block cleanly.
+  // BioEmu-2 (Boltz-2 weights) is not calibrated for ESMFold2-Fast's hardcoded E4M3/MXFP8 scales
+  // on Ada/Blackwell (fp8Tensor) or Hopper (triOutIn8 / triOutTrans8 / triOutG90K<1/3> / transIn90SRK).
+  // Under --fp8 on Ada/Blackwell (fp8Tensor=true), stay on untouched stock BF16; under --fp8 on Hopper,
+  // enter PAIR16 only when the 100% 16-bit HopperBlocks16 fused path handles every pair block cleanly.
+  // (On Ampere sm_80/sm_86, pairBlocksFast16 holds INT8_HELD=true so --fp8 stays on BF16 standard16.)
+  if (cfg.fp8Tensor) {
+    return false;
+  }
   if (cfg.hopper && cfg.fp8TriHopper) {
     return cfg.fitsWhole && canHopperBlocks16(cfg);
   }
