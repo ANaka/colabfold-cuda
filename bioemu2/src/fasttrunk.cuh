@@ -206,11 +206,11 @@ inline void pairTransitionFast(float* z, const std::string& p, int l) {
 #if LF_BE2_PAIR16
 inline std::string ef2Transition16(const std::string& p, int l) {
   const std::string Tn = ef2Transition(p, l);
-  if (be2_pair16::needsTransition2F32(hopperKernels())) {
+  const int I = dimP(p + "fc1/weight", 1);
+  if (be2_pair16::needsTransition2F32(hopperKernels(), I, tri90::TI)) {
     const std::string fk2 = "f/" + Tn + "transition2";
     if (!WF.count(fk2)) {
       const int C = 256;
-      const int I = dimP(p + "fc1/weight", 1);
       float* d = wpool<float>((size_t)I * C);
       be2_pair16::transposeColsFloat(PL(p + "fc3/weight", l), d, C, I, STREAM);
       viewWeight(fk2, d, (size_t)I * C);

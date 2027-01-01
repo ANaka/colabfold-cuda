@@ -97,8 +97,8 @@ inline constexpr bool canFuseTransition(int I, int targetTI = TARGET_TI) {
   return I == targetTI;
 }
 
-inline constexpr bool needsTransition2F32(bool hopper) {
-  return !hopper;
+inline constexpr bool needsTransition2F32(bool hopper, int I = TARGET_TI, int targetTI = TARGET_TI) {
+  return !hopper || I != targetTI;
 }
 
 inline constexpr int pad8(int T) {

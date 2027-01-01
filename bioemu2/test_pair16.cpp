@@ -253,6 +253,14 @@ void testEligibilityAndDispatch() {
     assert(selectBlockPath(blk) == PairBlockPath::Disabled);
   }
 
+  // Hopper float-view generalization: non-native widths (512, 2048) still materialize f/.../transition2
+  // on Hopper because tri90::useTrans declines them and the BF16 fallback calls Wbf() via W.
+  assert(!needsTransition2F32(true, 1024, 1024));
+  assert(needsTransition2F32(true, 512, 1024));
+  assert(needsTransition2F32(true, 2048, 1024));
+  assert(needsTransition2F32(false, 1024, 1024));
+  assert(needsTransition2F32(false, 512, 1024));
+
   // OOM protection: !fitsWhole routes to BlockedFused16 on both Hopper and Ampere.
   {
     TrunkConfig h = hopperCfg(1400);
