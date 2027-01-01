@@ -47,6 +47,15 @@
 #error "LF_FL_SEER_WIDE_SAFE must be 0 or 1"
 #endif
 
+// Unconditionally default-OFF: normal -DLF_FL_SEER_WIDE_SAFE=1 builds make 0 std::getenv() calls.
+// Opt in explicitly via -DLF_FL_SEER_WIDE_SAFE_ENV=1 for same-binary A/B or trace diagnostics.
+#ifndef LF_FL_SEER_WIDE_SAFE_ENV
+#define LF_FL_SEER_WIDE_SAFE_ENV 0
+#endif
+#if LF_FL_SEER_WIDE_SAFE_ENV != 0 && LF_FL_SEER_WIDE_SAFE_ENV != 1
+#error "LF_FL_SEER_WIDE_SAFE_ENV must be 0 or 1"
+#endif
+
 #ifndef LF_FL_SEER_WIDE_SAFE_SKIP_B
 #define LF_FL_SEER_WIDE_SAFE_SKIP_B 4
 #endif
@@ -220,22 +229,22 @@ inline bool readEnvFlag(const char* name, bool defaultVal, FILE* warnOut = stder
   return val;
 }
 
-// Runtime opt-out: AF3_SEER_WIDE_SAFE=0 restores exact dense baseline behavior.
-// Latched once per process (C++11 thread-safe static init) for resident-server consistency.
-// Zero std::getenv() calls when LF_FL_SEER_WIDE_SAFE == 0.
+// Runtime opt-out: active ONLY when both LF_FL_SEER_WIDE_SAFE=1 and LF_FL_SEER_WIDE_SAFE_ENV=1.
+// Normal -DLF_FL_SEER_WIDE_SAFE=1 builds make 0 std::getenv() calls (pure compile-time control).
 inline bool enabled() noexcept {
 #if LF_FL_SEER_WIDE_SAFE == 0
   return false;
+#elif LF_FL_SEER_WIDE_SAFE_ENV == 0
+  return true;
 #else
   static const bool v = readEnvFlag("AF3_SEER_WIDE_SAFE", true);
   return v;
 #endif
 }
 
-// Runtime diagnostic trace: AF3_SEER_WIDE_SAFE_TRACE=1 emits exact sparse/dense launch counts
-// and policy metadata at trunk completion. Latched once per process; 0 getenv when OFF.
+// Runtime diagnostic trace: active ONLY when both LF_FL_SEER_WIDE_SAFE=1 and LF_FL_SEER_WIDE_SAFE_ENV=1.
 inline bool traceEnabled() noexcept {
-#if LF_FL_SEER_WIDE_SAFE == 0
+#if LF_FL_SEER_WIDE_SAFE == 0 || LF_FL_SEER_WIDE_SAFE_ENV == 0
   return false;
 #else
   static const bool v = readEnvFlag("AF3_SEER_WIDE_SAFE_TRACE", false);

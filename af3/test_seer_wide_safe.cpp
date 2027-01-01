@@ -1,7 +1,8 @@
 // Standalone C++17 host unit tests for af3/src/seer_wide_safe.h (LF_FL_SEER_WIDE_SAFE).
-// Build & run (both switch states):
+// Build & run (all switch states):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_FL_SEER_WIDE_SAFE=0 af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe_off && /tmp/test_seer_wide_safe_off
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_FL_SEER_WIDE_SAFE=1 af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe_on && /tmp/test_seer_wide_safe_on
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_FL_SEER_WIDE_SAFE=1 -DLF_FL_SEER_WIDE_SAFE_ENV=1 af3/test_seer_wide_safe.cpp -o /tmp/test_seer_wide_safe_env && /tmp/test_seer_wide_safe_env
 
 #include "src/seer_wide_safe.h"
 
@@ -641,7 +642,8 @@ int main() {
   testChainFloorSpecInvarianceAndOverflow();
   testWidePeakAndChainRescueSelectorRef();
   testTraceAccountingAndExceptionSafeRAII();
-  std::printf("PASS: test_seer_wide_safe (LF_FL_SEER_WIDE_SAFE=%d, mode=%s)\n",
-              LF_FL_SEER_WIDE_SAFE, LF_FL_SEER_WIDE_SAFE ? "opt-in-ON" : "default-OFF");
+  std::printf("PASS: test_seer_wide_safe (LF_FL_SEER_WIDE_SAFE=%d, ENV=%d, mode=%s)\n",
+              LF_FL_SEER_WIDE_SAFE, LF_FL_SEER_WIDE_SAFE_ENV,
+              LF_FL_SEER_WIDE_SAFE ? "opt-in-ON" : "default-OFF");
   return 0;
 }
