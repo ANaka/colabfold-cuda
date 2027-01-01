@@ -662,7 +662,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
           p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf, { 512, 8 * RT, 4 }, { 2048, 16384 * RT },
                               { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
           p.kv8p = true;
+#if defined(LF_ORBIT_V2) && (LF_ORBIT_V2 != 0) && (LF_ORBIT_V2 != 1)
+#error "LF_ORBIT_V2 must be 0 or 1"
+#endif
+#if defined(LF_ORBIT_V2) && LF_ORBIT_V2
+          if (cq && (L == L4 || fl90::splist::orbit::anyLen()) && !useEdge) {
+#else
           if (cq && L == L4 && !useEdge) {
+#endif
             p.orbitLive = fl90::splist::orbit::bind(L, false);
             if (p.orbitLive) {
               p.orbitK = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf,
@@ -861,7 +868,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       pb.swapColBias = FUSE_GIN_COL.swapBias && !colBiasT16;
       if (pb.swapColBias) CK(cudaMemsetAsync(pb.bias_col, 0, (size_t)4 * L * p.stride * 2, STREAM));
       pb.pvOvf = p.pvOvf;
+#if defined(LF_ORBIT_V2) && LF_ORBIT_V2
+      if (!sh && sms == 132 && !p.lmKvDst && !useEdge && ((L & 7) == 0 || fl90::splist::orbit::anyLen()) && fl90::BLK32K_BUF) {
+#else
       if (!sh && sms == 132 && !p.lmKvDst && !useEdge && (L & 7) == 0 && fl90::BLK32K_BUF) {
+#endif
         const unsigned* rM = nullptr; const unsigned* cM = nullptr;
         fl90::splist::orbit::bindBoth16(L, rM, cM);
         if (cM) {

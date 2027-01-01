@@ -2307,6 +2307,216 @@ inline Kern choose(const Params& p, const Fns& f, int grid) {     // the list ke
 // Included inside fl90::splist, after choose(). All state belongs to the
 // current worker just like the balanced-list planner. Never mutate a reader.
 namespace orbit {
+#if defined(LF_ORBIT_V2) && (LF_ORBIT_V2 != 0) && (LF_ORBIT_V2 != 1)
+#error "LF_ORBIT_V2 must be 0 or 1"
+#endif
+#if defined(LF_ORBIT_V2) && LF_ORBIT_V2
+constexpr int maxRows = 1408;
+constexpr int pitch = 1408, workers = 132;
+static_assert(maxRows <= pitch && pitch <= SP_LIST_MAX_ROWS && (pitch & 3) == 0 && workers <= SP_LIST_MAX_G);
+inline bool enabled() {
+  static const bool v = !(getenv("AF3_ORBIT_SELECTIVE") && atoi(getenv("AF3_ORBIT_SELECTIVE")) == 0);
+  return v;
+}
+inline bool enabled16() {
+  static const bool v = !(getenv("AF3_ORBIT_SELECTIVE16") && atoi(getenv("AF3_ORBIT_SELECTIVE16")) == 0);
+  return v;
+}
+inline bool rowSkip16() {
+  static const bool v = !(getenv("AF3_ORBIT16_ROW") && atoi(getenv("AF3_ORBIT16_ROW")) == 0);
+  return v;
+}
+inline bool anyLen() {
+  static const bool v = !(getenv("AF3_ORBIT_ANY_LEN") && atoi(getenv("AF3_ORBIT_ANY_LEN")) == 0);
+  return v;
+}
+inline bool eligibleLen(int n) {
+  return anyLen() ? (n >= 600 && n <= maxRows) : (n >= 600 && n <= 1408 && (n & 7) == 0);
+}
+inline bool audit() {
+  static const bool v = getenv("AF3_ORBIT_AUDIT") && atoi(getenv("AF3_ORBIT_AUDIT")) == 1;
+  return v;
+}
+struct State {
+  bool recording = false, stale = true, mismatch = false, is16 = false;
+  int row = -1, pending = -1, pendingRow = -1, pendingCol = -1, n = 0;
+  int config[SP_SLOTS] = {};
+  bool matched[SP_SLOTS] = {};
+};
+inline LF_TLS State st;
+inline LF_TLS uint32_t* masks = nullptr;
+struct Selection { unsigned char use[SP_SLOTS]; };
+
+// One CTA per direction/slot. Every output bit in [0..L4) is rewritten, including
+// inactive slots, when a new generation of sparse lists is selected.
+static __global__ void unionK(const uint32_t* slots, uint32_t* live, Selection use, int n, bool is16) {
+  const int id = blockIdx.x, lane = threadIdx.x;
+  const int L4 = (n + 3) & ~3, L8 = (n + 7) & ~7;
+  if (n <= 0 || L4 > pitch) return;
+  const auto* slot = slots + (size_t)id * SP_SLOT_WORDS;
+  auto* out = live + (size_t)id * (size_t)pitch;
+  const int tiles = (n + 63) / 64;
+  const bool flagOk = (slot[1] & ~96u) == 2u || (!is16 && slot[1] == (2u | 96u | 128u));  // both widths use the tail bit from the consumed job mask
+  if (!use.use[id] || slot[0] != 2 || !flagOk || slot[2] != (unsigned)tiles ||
+      slot[3] != 4 || slot[6]) {
+    for (int i = lane; i < L4; i += blockDim.x) out[i] = ~0u;
+    return;
+  }
+  __shared__ unsigned bits[pitch], bad;
+  if (!lane) bad = 0;
+  for (int i = lane; i < L4; i += blockDim.x) bits[i] = 0;
+  __syncthreads();
+  for (int j = lane; j < workers * 64; j += blockDim.x) {
+    const auto* job = slot + SP_LIST_AT + (j >> 6) * 128 + (j & 63);
+    const unsigned d = job[0];
+    if (!d) continue;
+    const int w = d >> 16, off = (d & 65535u) - 16, task = off >> 5, qt0 = off & 31;
+    const unsigned b = job[64];
+    const bool qtBad = is16 ? (qt0 >= tiles || qt0 + w > tiles + (w == 2 ? 1 : 0)) : (qt0 + w > tiles);
+    if (off < 0 || task >= L8 || w < 2 || w > 4 || qtBad ||
+        (w == 2 && ((task & 4) || task >= L4)) || !b || (tiles < 32 && (b >> tiles))) {
+      atomicExch(&bad, 1u);
+      continue;
+    }
+    if (task < L4) {
+      atomicOr(bits + task, b);
+      if (w == 2 && task + 4 < L4) atomicOr(bits + task + 4, b);
+    }
+  }
+  __syncthreads();
+  for (int i = lane; i < L4; i += blockDim.x) if (!bits[i]) atomicExch(&bad, 1u);
+  __syncthreads();
+  for (int i = lane; i < L4; i += blockDim.x) out[i] = bad ? ~0u : bits[i];
+}
+inline bool ready(int slot, int n, bool is16 = false) {
+  if (!CFGS || SP_LIST_RESET || !SPARSE_PASS || SPARSE_SELECT_PASS || SP_PROBE_PASS ||
+      !spReuse() || !(spListEnv() & (is16 ? 2 : 1)) || PV_HACC_OFF || PV_HACC_HOLD || CONF_LAST_BLOCK ||
+      TRI_KEY_PASS || slot < 0 || slot >= SP_SLOTS || (slot >= SP_CONF_SLOT_BASE && slot < 112) ||
+      (slot >= 112 && (spWhereEnv() & 10) == 10) || !SP_CHOSEN[slot] ||
+      !PLANNED[slot] || !SLOT_CFG[slot]) return false;
+  const auto& k = (*CFGS)[SLOT_CFG[slot] - 1].key;
+  return k.n == n && k.rows == n && k.heads == 4 && k.grid == workers && !k.nk;
+}
+inline void begin(int n, bool is16 = false) {
+  st = State{};
+  if (!eligibleLen(n) || !spReuse() || !(spListEnv() & (is16 ? 2 : 1))) return;
+  if (!masks) {
+    const cudaError_t err = cudaMalloc(&masks, (size_t)SP_SLOTS * (size_t)pitch * sizeof(uint32_t));
+    if (err == cudaErrorMemoryAllocation) { cudaGetLastError(); masks = nullptr; return; }
+    CK(err);
+  }
+  st.recording = true;
+  st.is16 = is16;
+  st.n = n;
+}
+inline void armRow(const char* pre) {
+  if (!st.recording) return;
+  int blk = -1;
+  st.row = pairformerSparseEligible(pre, &blk) ? 2 * blk : -1;
+}
+inline const unsigned* bind(int n, bool col) {
+  if (!st.recording || st.is16 || n != st.n) return nullptr;
+  const int id = col ? GATE_OUT.spKey : st.row;
+  if (id < 0 || (id & 1) != int(col) || !ready(id, n, false) || !ready(id ^ 1, n, false)) return nullptr;
+  if (st.pending >= 0 || st.config[id]) { st.mismatch = true; return nullptr; }
+  st.config[id] = SLOT_CFG[id];
+  st.pending = id;
+  return masks + (size_t)pitch * (size_t)id;
+}
+inline void bindBoth16(int n, const unsigned*& rowMask, const unsigned*& colMask) {
+  rowMask = nullptr; colMask = nullptr;
+  if (!st.recording || !st.is16 || n != st.n) return;
+  const int id = st.row;
+  if (id < 0 || (id & 1) != 0 || !ready(id, n, true) || !ready(id ^ 1, n, true)) return;
+  if (st.pendingRow >= 0 || st.pendingCol >= 0 || st.config[id] || st.config[id ^ 1]) { st.mismatch = true; return; }
+  st.config[id] = SLOT_CFG[id];
+  st.config[id ^ 1] = SLOT_CFG[id ^ 1];
+  st.pendingRow = id;
+  st.pendingCol = id ^ 1;
+  rowMask = masks + (size_t)pitch * (size_t)id;
+  colMask = masks + (size_t)pitch * (size_t)(id ^ 1);
+}
+// Only called once the existing 8-bit list dispatch has passed its full key
+// comparison. No work in a graph runs before this handshake has completed.
+inline void confirm(int id) {
+  if (!st.recording || st.is16 || st.pending < 0) return;
+  if (id != st.pending || st.config[id] != SLOT_CFG[id]) st.mismatch = true;
+  else st.matched[id] = true;
+  st.pending = -1;
+}
+inline void confirm16(int id) {
+  if (!st.recording || !st.is16 || (st.pendingRow < 0 && st.pendingCol < 0)) return;
+  if (id == st.pendingRow) {
+    if (st.config[id] != SLOT_CFG[id]) st.mismatch = true;
+    else st.matched[id] = true;
+    st.pendingRow = -1;
+  } else if (id == st.pendingCol) {
+    if (st.config[id] != SLOT_CFG[id]) st.mismatch = true;
+    else st.matched[id] = true;
+    st.pendingCol = -1;
+  } else {
+    st.mismatch = true;
+  }
+}
+inline void finish() {
+  if (st.pending >= 0 || st.pendingRow >= 0 || st.pendingCol >= 0) st.mismatch = true;
+  st.recording = false;
+  st.row = -1;
+}
+inline void publish(int n, int pass) {
+  if (!st.n || !masks) return;
+  if (st.stale) {
+    Selection use{};
+    static const bool full = getenv("AF3_ORBIT_FORCE_FULL") && atoi(getenv("AF3_ORBIT_FORCE_FULL")) == 1;
+    int count = 0;
+    if (!full && !st.mismatch && n == st.n) {
+      for (int s = 0; s < SP_SLOTS; s += 2) {
+        if (st.matched[s] && st.matched[s + 1] && ready(s, n, st.is16) && ready(s + 1, n, st.is16) &&
+            st.config[s] == SLOT_CFG[s] && st.config[s + 1] == SLOT_CFG[s + 1]) {
+          use.use[s] = use.use[s + 1] = 1;
+          ++count;
+        }
+      }
+    }
+    unionK<<<SP_SLOTS, 256, 0, STREAM>>>(spSlotBase(), masks, use, st.n, st.is16);
+    CK(cudaGetLastError());
+    st.stale = false;
+    if (audit()) {
+      std::vector<uint32_t> check((size_t)SP_SLOTS * (size_t)pitch);
+      CK(cudaMemcpyAsync(check.data(), masks, check.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      unsigned kept = 0, total = 0, full4 = 0, pair2 = 0, evenZero = 0, evenGrp = 0, allZero = 0, allGrp = 0, oddKept = 0, oddTot = 0;
+      const int L4 = (st.n + 3) & ~3;
+      const unsigned nTiles = (unsigned)((st.n + 63) / 64);
+      const unsigned all = (nTiles >= 32u) ? ~0u : ((1u << nTiles) - 1u);
+      for (int s = 0; s < SP_SLOTS; ++s) {
+        const size_t base = (size_t)s * (size_t)pitch;
+        for (int i = 0; i < L4; ++i) {
+          if (!use.use[s] && check[base + (size_t)i] != ~0u) { fprintf(stderr, "invalid ORBIT fallback\n"); lfExit(1); }
+          if (use.use[s]) { kept += (unsigned)__builtin_popcount(check[base + (size_t)i] & all); total += nTiles; }
+        }
+        if (use.use[s]) {
+          for (int i = 0; i < L4; i += 4) {
+            const unsigned a = check[base + (size_t)i], b = check[base + (size_t)i + 1], c = check[base + (size_t)i + 2], d = check[base + (size_t)i + 3];
+            const unsigned f4 = a & b & c & d & all;
+            full4 += (unsigned)__builtin_popcount(f4);
+            pair2 += (unsigned)__builtin_popcount((((a & b) | (b & c) | (c & d)) & ~f4) & all);
+            const unsigned z4 = (~(a | b | c | d)) & all;
+            const unsigned zCnt = (unsigned)__builtin_popcount(z4);
+            allZero += zCnt; allGrp += nTiles;
+            if (!(s & 1)) { evenZero += zCnt; evenGrp += nTiles; }
+            else { oddKept += (unsigned)(__builtin_popcount(a & all) + __builtin_popcount(b & all) + __builtin_popcount(c & all) + __builtin_popcount(d & all)); oddTot += 4 * nTiles; }
+          }
+        }
+      }
+      fprintf(stderr, "[ORBIT_PLAN] n=%d pass=%d pairs=%d mismatch=%d kept=%u total=%u full=%d F=%u S=%u req2=%.4f evenZero=%u/%u allZero=%u/%u oddKept=%u/%u\n",
+              n, pass, count, (int)st.mismatch, kept, total, (int)full, full4, pair2,
+              (kept > 3 * full4) ? double(pair2) / double(kept - 3 * full4) : 0.0, evenZero, evenGrp, allZero, allGrp, oddKept, oddTot);
+    }
+  }
+  if (audit()) fprintf(stderr, "[ORBIT_REUSE] n=%d pass=%d\n", n, pass);
+}
+#else
 constexpr int pitch = 1408, workers = 132;
 static_assert(pitch <= SP_LIST_MAX_ROWS && workers <= SP_LIST_MAX_G);
 inline bool enabled() {
@@ -2495,6 +2705,7 @@ inline void publish(int n, int pass) {
   }
   if (audit()) fprintf(stderr, "[ORBIT_REUSE] n=%d pass=%d\n", n, pass);
 }
+#endif
 } // namespace orbit
 // The 16-bit sparse launch: true = the list kernel ran. A selecting pass is recorded, and runs the ordinary kernel.
 template <int LAST, bool RHV, int EXPF, bool SPLIT, bool BTV, bool HPV, bool QPV> inline bool run16(const Params& ps, int sms, size_t smem) {

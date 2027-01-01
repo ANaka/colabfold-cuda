@@ -3,6 +3,9 @@
 #include "kern_dev.cuh"
 #include "trans90_dev.cuh"
 #include "tout90_decl.cuh"
+#if defined(LF_ORBIT_V2) && (LF_ORBIT_V2 != 0) && (LF_ORBIT_V2 != 1)
+#error "LF_ORBIT_V2 must be 0 or 1"
+#endif
 // tout90.cuh - the triangle multiplication's output kernel on Hopper (sm_90a), triangleOutK's contract (fused256.cuh) at 128 channels
 // for a bf16 product, an f16 gate and a bf16 pair: pair[(i, j)] += (LN_c(prod[:, i Lp + j]) Wout) * sigmoid(t2[i Lp + j]).
 // Persistent blocks of R warpgroups, each streaming 64-position tiles of one pair row through stages of its own: the product tile
@@ -1608,7 +1611,11 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       if constexpr (SEL && !SH) {
         const int u = j0 + 4 * (wiw >> 1) + 8 * (lane >> 2) + (lane & 3);
         const int ktB = i >> 6;
+#if defined(LF_ORBIT_V2) && LF_ORBIT_V2
+        colBallot = __ballot_sync(0xffffffffu, u < ((p.L + 3) & ~3) && ((p.orbitColLive[u] >> ktB) & 1u));
+#else
         colBallot = __ballot_sync(0xffffffffu, u < p.L && ((p.orbitColLive[u] >> ktB) & 1u));
+#endif
       }
       wgFence(); chainRS128h_tgb(acc, ax, wrLo[0], dhi); wgCommit(); wgWait0(); tgb_fenceR32(acc);
       const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
