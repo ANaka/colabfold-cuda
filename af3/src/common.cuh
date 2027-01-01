@@ -229,7 +229,11 @@ inline bool allowToma() { return APPROX_MODE >= 2 && TOMA_OPT; }
 //  AF3_TOK_SP* can narrow or switch off what --spatt allows, never switch it on. Read per job (a server restores it), never cached.)
 inline void setSpatt(bool on) { SPATT_OPT = on; }
 inline bool spattRequested() { return SPATT_OPT; }
-inline bool allowSpatt() { return APPROX_MODE >= 2 && SPATT_OPT; }
+// (a fold whose alignment is thin runs dense although --spatt was asked for, set once a fold by af3.cu: natural chains cut to 64 rows lost
+//  .023 lDDT in the mean and .077 at worst under the key-tile selection, 9 of 9 lower. AF3_SPATT_MIN_ROWS=0: no such rule)
+inline LF_TLS bool SPATT_THIN = false;
+inline int spattMinRowsEnv() { static const int v = getenv("AF3_SPATT_MIN_ROWS") ? atoi(getenv("AF3_SPATT_MIN_ROWS")) : 256; return v; }
+inline bool allowSpatt() { return APPROX_MODE >= 2 && SPATT_OPT && !SPATT_THIN; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;

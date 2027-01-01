@@ -675,13 +675,23 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 // Does every chain have at least `want` rows of its own (a residue that is no gap, mask on) in the rows a pass can hold? Counted on the
 // supplied pool before any draw; stops as soon as all chains have them. Unknown layout = false.
-inline bool msaChainsReach(const Trunk& t, int want) {
-  if (!M.has("batch.asymId") || t.Sfull < want || t.P < want || !(M.has("batch.msaPacked") || (M.has("batch.msa") && M.has("batch.msaMask")))) return false;
+inline bool msaChainsReach(const Trunk& t, int want, bool proteinsOnly = false) {
+  if (!M.has("batch.asymId")) return false;
   std::vector<int> chain; const int nc = lf::msaChainIndex(M.i("batch.asymId"), (size_t)t.n, chain);
-  if (nc <= 0 || (nc > 1 && t.P > t.Sfull && !t.slot)) return false;     // (only the slot draw fills each chain from its own rows: --msa-draw=pass may show a chain far fewer)
+  if (nc <= 0) return false;
+  std::vector<int> have(nc, 0), seen(nc, -1); int short_ = nc;
+  if (proteinsOnly) {     // (chains below 128 tokens, ligands and nucleic acids have no deep alignment to ask for)
+    std::vector<int> len(nc, 0); std::vector<char> other(nc, 0);
+    for (int k = 0; k < t.n; ++k) ++len[chain[k]];
+    for (const char* name : { "batch.isLigand", "batch.isDna", "batch.isRna" })
+      if (M.has(name)) { const int* v = M.i(name); for (int k = 0; k < t.n; ++k) if (v[k] != 0) other[chain[k]] = 1; }
+    for (int c = 0; c < nc; ++c) if (other[c] || len[c] < 128) { have[c] = want; --short_; }
+    if (short_ == 0) return true;
+  }
+  if (t.Sfull < want || t.P < want || !(M.has("batch.msaPacked") || (M.has("batch.msa") && M.has("batch.msaMask")))) return false;
+  if (nc > 1 && t.P > t.Sfull && !t.slot) return false;     // (only the slot draw fills each chain from its own rows: --msa-draw=pass may show a chain far fewer)
   const int32_t* packed = M.has("batch.msaPacked") ? M.i("batch.msaPacked") : nullptr;
   const int32_t* codes = packed ? nullptr : M.i("batch.msa"); const float* mask = packed ? nullptr : M.f("batch.msaMask");
-  std::vector<int> have(nc, 0), seen(nc, -1); int short_ = nc;
   for (int r = 0; r < t.P && short_ > 0; ++r) {
     int open = short_;
     for (size_t k = 0, at = (size_t)r * t.n; k < (size_t)t.n && open > 0; ++k, ++at) {

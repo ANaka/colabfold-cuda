@@ -329,7 +329,7 @@ static std::string approxModeTag() {
   if (!lfmath::allowApprox()) return "";
   if (lfmath::approxLevel() < 2) return " (--approx)";
   std::string s = lfmath::approxLevel() >= 3 ? " (--approx=3" : " (--approx=2";
-  if (lfmath::allowSpatt()) s += " --spatt";
+  if (lfmath::spattRequested() && lfmath::allowApprox2()) s += " --spatt";
   if (lfmath::allowToma()) s += " --toma";
   return s + ")";
 }
@@ -790,6 +790,11 @@ static int foldMain(int argc, char** argv) {
   }
   if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
   t = makeTrunk(nullptr, msaCap, fast, tfDev);
+  lfmath::SPATT_THIN = lfmath::spattRequested() && lfmath::allowApprox2() && lfmath::spattMinRowsEnv() > 0 && t.n >= 192 && !msaChainsReach(t, lfmath::spattMinRowsEnv(), true);
+  if (lfmath::SPATT_THIN) {
+    static bool said = false;
+    if (!said) { said = true; fprintf(stderr, "--spatt: cannot verify %d alignment rows for every protein chain of 128+ tokens, using dense attention\n", lfmath::spattMinRowsEnv()); }
+  }
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -1686,7 +1691,7 @@ static int foldMain(int argc, char** argv) {
     fl90::SPARSE_TRUNK_PASSES = spPassIdx;
     fl90::SPARSE_TRUNK_TOTAL = lastPass + 1;
     if (spPassIdx > 0) fl90::SPARSE_TRUNK_REASON = "active";
-    else if (!spAllowedByMode) fl90::SPARSE_TRUNK_REASON = "no_spatt_flag";
+    else if (!spAllowedByMode) fl90::SPARSE_TRUNK_REASON = (lfmath::SPATT_THIN ? "msa_support" : "no_spatt_flag");
     else if (!(fl90::spModeEnvRaw() == 1 || fl90::spModeEnvRaw() == 2 || fl90::spModeEnvRaw() == 9)) fl90::SPARSE_TRUNK_REASON = "sp_mode_off";
     else if (!fl90::spLenOk(t.n, fp8TriHopper())) fl90::SPARSE_TRUNK_REASON = "len_out_of_range";
     else if (trunkRedo || pvRedo || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) fl90::SPARSE_TRUNK_REASON = "pv_hacc_off";
