@@ -20,14 +20,11 @@
 #include <cstring>
 #include <limits>
 #include <map>
-#if defined(LF_AF2_MSA8_SP) && LF_AF2_MSA8_SP
-#ifndef LF_AF2_MSA8_SP_ENV
-#define LF_AF2_MSA8_SP_ENV 1
-#endif
-#else
+// Unconditionally default-OFF (matches af2_sp_sel.h / af2_msa16_sp.h / af2_sp80.h):
+// normal -DLF_AF2_MSA8_SP=1 builds make 0 std::getenv() calls; opt in explicitly via
+// -DLF_AF2_MSA8_SP_ENV=1 for same-binary A/B or trace diagnostics.
 #ifndef LF_AF2_MSA8_SP_ENV
 #define LF_AF2_MSA8_SP_ENV 0
-#endif
 #endif
 #if LF_AF2_MSA8_SP_ENV
 #include <cstdio>
