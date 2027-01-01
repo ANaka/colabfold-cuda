@@ -258,7 +258,13 @@ inline int spShortLvlEnv() { static const int v = getenv("AF3_FL_SP_SHORT_LVL") 
 inline LF_TLS uint32_t SP_SHORT_TILES = 0u;
 inline int spLate8Env();
 inline int spLate8MinNEnv();
+inline LF_TLS int SP_TWO_CHAINS = 0;
+inline LF_TLS bool SP_THIN_MSA = false;     // some chain has too few alignment rows of its own (af3.cu, once a fold)
+inline int spCoverRowsEnv() { static const int v = getenv("AF3_FL_SP_COVER_ROWS") ? atoi(getenv("AF3_FL_SP_COVER_ROWS")) : 256; return v; }
 inline void spShortTiles(const int* asym, int n, bool is8 = false) {
+  SP_TWO_CHAINS = 0;
+  if (is8 && asym && n > 0 && n <= 2048)     // (0 = unknown or not counted: the covered rule stays off)
+    SP_TWO_CHAINS = (int)std::set<int>(asym, asym+n).size();
   SP_SHORT_TILES = 0u;
   uint32_t cross[32] = {};
   const int xc = (is8 && spLate8Env() == 3 && n >= spLate8MinNEnv() && spXcEnv() > 0 && asym && n > 0 && n <= 2048) ? spXcEnv() : 0;
@@ -2335,7 +2341,7 @@ static __global__ void unionK(const uint32_t* slots, uint32_t* live, Selection u
   const auto* slot = slots + (size_t)id * SP_SLOT_WORDS;
   auto* out = live + id * pitch;
   const int tiles = (n+63)/64;
-  const bool flagOk = is16 ? ((slot[1] & ~96u) == 2u) : (slot[1] == 2u);
+  const bool flagOk = (slot[1] & ~96u) == 2u || (!is16 && slot[1] == (2u | 96u | 128u));  // both widths use the tail bit from the consumed job mask
   if (!use.use[id] || slot[0] != 2 || !flagOk || slot[2] != (unsigned)tiles ||
       slot[3] != 4 || slot[6]) {
     for (int i = lane; i < n; i += blockDim.x) out[i] = ~0u;
@@ -3645,6 +3651,53 @@ inline bool sp16WillRun(const Params& p, int mode, bool allowNo195 = false) {
   ps.bHint = (uint8_t)(biasHintMode() & 1);
   return flFrozen16(ps, true) || (allowNo195 && flFrozen16No195(ps, true));
 }
+
+namespace sprint {
+inline LF_TLS int currentPass = -1;
+struct Rule {
+  int floor = -1, cap = 3, flex = -1, two = 0, trace = 0;
+  static int number(const char* s, int def, int high) {
+    if (!s) return def;
+    char* end = nullptr;
+    long x = strtol(s, &end, 10);
+    if (end == s || *end || x < 0 || x > high) {
+      fprintf(stderr,"Invalid AF3_FL_SP_COVER parameter '%s'\n", s); lfExit(1);
+    }
+    return int(x);
+  }
+  Rule() {
+    const char* s = getenv("AF3_FL_SP_COVER");
+    if (s && (!strcmp(s, "stock") || !strcmp(s, "0"))) return;
+    if (!s) { floor = 25; two = 30; flex = 0; cap = 32; trace = number(getenv("AF3_FL_SP_COVER_TRACE"), 0, 1); return; }     // (default: worst25, two 30)
+    flex = number(getenv("AF3_FL_SP_COVER_FLEX"), -1, 1000);
+    two = number(getenv("AF3_FL_SP_COVER_TWO"), 0, 99);
+    trace = number(getenv("AF3_FL_SP_COVER_TRACE"), 0, 1);
+    if (!strcmp(s, "cap") && flex < 0) floor = 0;
+    else if (!strncmp(s, "worst", 5)) {
+      floor = number(s + 5, 0, 96);
+      cap = flex >= 0 ? 32 : (floor >= 40 ? 5 : 4);
+    } else { fprintf(stderr,"Expected AF3_FL_SP_COVER=0|stock|worstNN or cap without FLEX\n"); lfExit(1); }
+  }
+};
+inline void select(int slot, int& diag, int& k, int& threshold, int& floor) {
+  static const Rule rule;
+  if (rule.floor < 0 || currentPass != 1 || slot < 4 || slot >= SP_CONF_SLOT_BASE) return;
+  // (a job with a short partner - any asym id below AF3_FL_SP_SHORT tokens: ligand, peptide, short chain - or a chain with
+  //  fewer than AF3_FL_SP_COVER_ROWS alignment rows keeps the stock masks. AF3_FL_SP_COVER=0|stock: off everywhere)
+  const bool active = SP_SHORT_TILES == 0u && !SP_THIN_MSA && SP_TWO_CHAINS > 0 && SP_TWO_CHAINS <= 2 &&
+                      spSelEnv() == 3u && spPoolEnv() == 50 && diag == 2;
+  if (rule.trace && slot == 4)
+    fprintf(stderr,"[AF3_FL_SP_COVER] chains=%d short=%u thin=%d active=%d keep=2 floor=%d ratio=%d two=%d\n",
+            SP_TWO_CHAINS, SP_SHORT_TILES, int(SP_THIN_MSA), int(active), rule.floor, rule.flex, rule.two);
+  if (!active) return;
+  diag |= 96 | (rule.two ? 128 : 0);
+  floor = rule.floor;
+  threshold = 6400;  // optional tail, peak threshold 32x uniform
+  // Private WGMMA selector only. Low bytes encode the cap and two-key floor.
+  // Bits 16..19 mark this rule, bits 20..29 encode the ratio in hundredths + 1.
+  k = ((rule.flex + 1) << 20) | 0x50000 | (rule.two << 8) | rule.cap;
+}
+} // namespace sprint
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   if (spReuse()) {
     SP_SLOT = GATE_OUT.spKey;
@@ -3779,11 +3832,14 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     if (spSoftEnv()) {
       const int spXcUse = (is8 && spLate8Env() == 3 && pIn.n >= spLate8MinNEnv() && !isConfSlot && spXcEnv() > 0) ? spXcEnv() : 0;
       if (spSoftSetXcActive) spSoftSetXcActive(spXcUse);
+      int wgDiag = psSel.tailHB, wgMin = psSel.tailHA, wgThr = spThrUse, wgFloor = spFloorUse;
+      if (is8 && spReuse() && SPARSE_SELECT_PASS && SP_SLOT == GATE_OUT.spKey)
+        sprint::select(SP_SLOT, wgDiag, wgMin, wgThr, wgFloor);
       if ((!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaSelect && spSoftWgmmaSelect(
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
-              psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
-              spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
+              wgDiag, wgMin, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
+              spPoolEnv(), wgThr, (float)wgFloor * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
         if (spSoftSetXcActive) spSoftSetXcActive(0);
         return;
       }

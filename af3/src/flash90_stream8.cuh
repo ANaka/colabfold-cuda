@@ -1044,7 +1044,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   auto itemMask = [&](int k, int q0, int row0, int h, bool isPair) __attribute__((always_inline)) -> uint32_t {
     if constexpr (LIST) return jobs[64 + k]; else return getItemMask(q0, row0, h, isPair);
   };
-  // A short tail is always present. Read count directly and keep the full-tail path intact.
+  // Narrow LIST items read count and tail presence directly from the same job mask.
   constexpr bool LIST_COUNT = LIST && LAST < 64;
   if (wg == 4) {
     const uint32_t spFullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
@@ -1470,6 +1470,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       if constexpr (!SPARSE) return tiles;
       if constexpr (LIST_COUNT) return __popc(listItem);
       return (int)(__shfl_sync(~0u, rdSpMeta(qs), 0) >> 1);
+    };
+    auto loadSpTail = [&]() __attribute__((always_inline)) -> bool {
+      if constexpr (!SPARSE) return true;
+      // Two full keys use the W64 -> W64 prefetch followed immediately by
+      // the full-width terminal step. All longer LAST=64 jobs are unchanged.
+      if constexpr (LAST == 64) return loadSpCnt() != 2;
+      if constexpr (LIST_COUNT) return ((listItem >> (tiles - 1)) & 1u) != 0u;
+      return (__shfl_sync(~0u, rdSpMeta(qs), 0) & 1u) != 0u;
     };
     auto loadSpLastT = [&]() __attribute__((always_inline)) -> int {
       if constexpr (!SPARSE || LAST < 64) return tiles - 1;
@@ -2038,7 +2046,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         } else {
           wgWait0(); fenceR(carry); a2.fence();
           // (ChatGPT #370: check sign bit of final packed e4m3 PV weight on a2; always 0, clears ptxas C7512 on LAST 32/64)
-          if constexpr (PV8 && V8T && (LAST == 32 || LAST == 64)) { ovfBad2 |= carry[LAST / 8 - 1] & 0x80000000u; }
+          if constexpr (PV8 && V8T && (decltype(curW)::value == 32 || decltype(curW)::value == 64)) { ovfBad2 |= carry[decltype(curW)::value / 8 - 1] & 0x80000000u; }
           if (lane == 0) barArrive(empty + curS);
         }
         }
@@ -2046,7 +2054,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       if constexpr (SPARSE) {
         runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
         if constexpr (!HOIST_U) { ++u; }
-        int spRem = loadSpCnt() - 3;
+        int spRem = loadSpCnt() - (loadSpTail() ? 3 : 2);
 #pragma unroll 1
         for (; spRem > 0; --spRem) {
           runStep3(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
@@ -2054,10 +2062,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         const int spLastT = loadSpLastT();
         if constexpr (HOIST_U) { u += (uint32_t)loadSpCnt(); }
-        runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-        if constexpr (!HOIST_U) { ++u; }
-        runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
-        if constexpr (!HOIST_U) { ++u; }
+        if (!loadSpTail()) {
+          runStep3(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          if constexpr (!HOIST_U) { ++u; }
+        } else {
+          runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          if constexpr (!HOIST_U) { ++u; }
+          runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if constexpr (!HOIST_U) { ++u; }
+        }
       } else {
         runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -2105,13 +2118,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           softmaxPV8<decltype(firstTag)::value, decltype(curW)::value, PV8_E5>(next, a3, thresh3, bFold3, ovf3, v8BS(curS, 3), v8DescHi, p.pv8Th);
           ovfAll |= ovf3 >> 3;
           wgWait0(); fenceR(next); a3.fence();
+          if constexpr (PV8 && V8T && (decltype(curW)::value == 32 || decltype(curW)::value == 64)) {
+            ovfAll |= (next[decltype(curW)::value / 8 - 1] & 0x80000000u) >> 3;
+          }
           if (lane == 0) barArrive(empty + curS);
         }
       };
       if constexpr (SPARSE) {
         runStep4BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
         if constexpr (!HOIST_U) { ++u; }
-        int spRem = loadSpCnt() - 3;
+        int spRem = loadSpCnt() - (loadSpTail() ? 3 : 2);
 #pragma unroll 1
         for (; spRem > 0; --spRem) {
           runStep4BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
@@ -2119,10 +2135,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         const int spLastT = loadSpLastT();
         if constexpr (HOIST_U) { u += (uint32_t)loadSpCnt(); }
-        runStep4BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-        if constexpr (!HOIST_U) { ++u; }
-        runStep4BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
-        if constexpr (!HOIST_U) { ++u; }
+        if (!loadSpTail()) {
+          runStep4BS(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          if constexpr (!HOIST_U) { ++u; }
+        } else {
+          runStep4BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          if constexpr (!HOIST_U) { ++u; }
+          runStep4BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if constexpr (!HOIST_U) { ++u; }
+        }
       } else {
         runStep4BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1

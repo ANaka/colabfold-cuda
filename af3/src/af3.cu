@@ -1054,6 +1054,8 @@ static int foldMain(int argc, char** argv) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
       fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n, fp8TriHopper());
+      // (the covered rule needs an alignment behind it: a chain with fewer than AF3_FL_SP_COVER_ROWS own rows keeps the stock masks)
+      fl90::SP_THIN_MSA = fp8TriHopper() && fl90::spCoverRowsEnv() > 0 && !msaChainsReach(t, fl90::spCoverRowsEnv());
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
         const int bD0 = (t.n + 7) & ~7;
@@ -1441,6 +1443,7 @@ static int foldMain(int argc, char** argv) {
             if ((q == pass) || (((spSelMask >> std::min(idx, 31)) & 1u) != 0u)) ++remSpSel;
         }
         fl90::SPARSE_SELECT_PASS = wantSpSel;
+        fl90::sprint::currentPass = pass;
         fl90::SP_REM_SEL = (wantSpReuse && wantSpSel) ? remSpSel : 0;     // (fable #1269)
         if (trunkTomaTraceOn()) {
           if (wantTT) appendPass(ttPassLog, pass);

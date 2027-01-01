@@ -254,11 +254,12 @@
         if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
       }
     }
-    // Single-loop LAST < 64 collapse: force short tail tile (tiles - 1) kept so consumer keeps one dense-shaped loop.
-    if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
+    // Match the 16-bit #1270 rule in direct reads and in itemPlan8K.
+    if constexpr (LAST < 64) { if (!(spDiag & 32u) || buf[6] != 0u) m |= (1u << (tiles - 1)); }
     const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
     m &= fullM;
-    const int minPop = (buf[6] != 0u) ? 2 : 3;
+    const bool twoFull = spDiag == (2u | 96u | 128u) && !(m & (1u << (tiles - 1))) && __popc(m) == 2;
+    const int minPop = (buf[6] != 0u || twoFull) ? 2 : 3;
     if (__popc(m) < minPop) m = (m | ((minPop == 2) ? 3u : 7u)) & fullM;
     return m;
   };

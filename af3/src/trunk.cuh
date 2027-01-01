@@ -673,6 +673,28 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 }
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
+// Does every chain have at least `want` rows of its own (a residue that is no gap, mask on) in the rows a pass can hold? Counted on the
+// supplied pool before any draw; stops as soon as all chains have them. Unknown layout = false.
+inline bool msaChainsReach(const Trunk& t, int want) {
+  if (!M.has("batch.asymId") || t.Sfull < want || t.P < want || !(M.has("batch.msaPacked") || (M.has("batch.msa") && M.has("batch.msaMask")))) return false;
+  std::vector<int> chain; const int nc = lf::msaChainIndex(M.i("batch.asymId"), (size_t)t.n, chain);
+  if (nc <= 0 || (nc > 1 && t.P > t.Sfull && !t.slot)) return false;     // (only the slot draw fills each chain from its own rows: --msa-draw=pass may show a chain far fewer)
+  const int32_t* packed = M.has("batch.msaPacked") ? M.i("batch.msaPacked") : nullptr;
+  const int32_t* codes = packed ? nullptr : M.i("batch.msa"); const float* mask = packed ? nullptr : M.f("batch.msaMask");
+  std::vector<int> have(nc, 0), seen(nc, -1); int short_ = nc;
+  for (int r = 0; r < t.P && short_ > 0; ++r) {
+    int open = short_;
+    for (size_t k = 0, at = (size_t)r * t.n; k < (size_t)t.n && open > 0; ++k, ++at) {
+      const int c = chain[k];
+      if (have[c] >= want || seen[c] == r) continue;
+      const int code = packed ? (int)(int8_t)(packed[at] & 0xff) : codes[at];
+      if ((packed ? !(packed[at] & 0x10000) : mask[at] == 0.f) || code == 21 || code == 31) continue;
+      seen[c] = r; --open;
+      if (++have[c] == want) --short_;
+    }
+  }
+  return short_ == 0;
+}
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
 inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
   Trunk t{};
