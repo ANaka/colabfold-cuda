@@ -251,6 +251,17 @@ inline bool shouldUsePair16(int T, int C) {
   return be2_pair16::usePair16(buildPair16Config(T, C));
 }
 
+// 16-bit pair transition for BioEmu-2 PAIR16: on Hopper, call tri90::transition with explicit
+// allowF8=false so --fp8 never enters uncalibrated ESMFold2-Fast E4M3 transition weights.
+inline void transitionPair16(float* pair, size_t P, int C, const std::string& Tn) {
+  const int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  if (C == tri90::CZ && tri90::useTrans(P, I)) {
+    tri90::transition(pair, P, Tn, /*allowF8=*/false, nullptr, tri90::TI);
+    return;
+  }
+  transition256(pair, P, C, Tn);
+}
+
 inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const std::string& inP,
                              const std::string& trP, int from, int to) {
   if (from >= to) return;
@@ -286,7 +297,7 @@ inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const 
     }
   }
 
-  const auto path = be2_pair16::selectBlockPath(buildPair16Config(T, C, fitsWhole));
+  const auto path = be2_pair16::resolveCommittedBlockPath(buildPair16Config(T, C, fitsWhole));
 #if LF_BE2_PAIR16_ENV
   if (be2_pair16::envTraceEnabled()) {
     fprintf(stderr, "bioemu2(pair16): T=%d blocks=[%d,%d) path=%s fitsWhole=%d canFuseTr=%d\n",
@@ -295,12 +306,14 @@ inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const 
 #endif
 
   switch (path) {
-    case be2_pair16::PairBlockPath::BlockedFused16: {
+    case be2_pair16::PairBlockPath::BlockedFused16:
+    case be2_pair16::PairBlockPath::Disabled:
+    default: {
       releaseScratch({ "ftri.", "ftr.", "be2.pwa.", "be2.opm.", "be2.tr.", "be2.ie.", "be2.cl.", "be2.pt.", "be2.zi." });
       for (int idx = 0; idx < count; ++idx) {
         triangleBlockedFusedEf2(pair, nullptr, T, C, tOut[idx], true);
         triangleBlockedFusedEf2(pair, nullptr, T, C, tIn[idx], false);
-        transition256(pair, (size_t)T * T, C, tTr[idx]);
+        transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
       }
       return;
     }
@@ -344,20 +357,22 @@ inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const 
         if (flat) triContractBf16(false, Lp, plane, C, 1.f, a, b16, prod, true);
         else contractT(a, b16);
         if (!canFuseTr || !tri90::triOutTrans16(prod, pair, T, Lp, tIn[idx], tTr[idx])) {
-          tri90::triOutGated(prod, pair, T, Lp, tIn[idx]);
-          transition256(pair, (size_t)T * T, C, tTr[idx]);
+          if (fp8TriHopper()) {
+            triangleBlockedFusedEf2(pair, nullptr, T, C, tIn[idx], false);
+          } else {
+            tri90::triOutGated(prod, pair, T, Lp, tIn[idx]);
+          }
+          transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
         }
         if (idx + 1 < count) tri90::triIn(pair, nullptr, tOut[idx + 1], a, nullptr, T, Lp, false, false, 0, 16.f, Le);
       }
       return;
     }
-    case be2_pair16::PairBlockPath::Standard16:
-    case be2_pair16::PairBlockPath::Disabled:
-    default: {
+    case be2_pair16::PairBlockPath::Standard16: {
       for (int idx = 0; idx < count; ++idx) {
         triangle256(pair, nullptr, T, C, tOut[idx], true);
         if (!triangle256(pair, nullptr, T, C, tIn[idx], false, canFuseTr ? tTr[idx] : ""))
-          transition256(pair, (size_t)T * T, C, tTr[idx]);
+          transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
       }
       return;
     }

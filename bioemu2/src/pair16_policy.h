@@ -66,13 +66,15 @@ inline constexpr bool usePair16(const TrunkConfig& cfg) {
   // BioEmu-2 (Boltz-2 weights) is not calibrated for ESMFold2-Fast's hardcoded E4M3/MXFP8 scales
   // on Ada/Blackwell (fp8Tensor) or Hopper (triOutIn8 / triOutTrans8 / triOutG90K<1/3> / transIn90SRK).
   // Under --fp8 on Ada/Blackwell (fp8Tensor=true), stay on untouched stock BF16; under --fp8 on Hopper,
-  // enter PAIR16 only when the 100% 16-bit HopperBlocks16 fused path handles every pair block cleanly.
+  // enter PAIR16 only when the 100% 16-bit HopperBlocks16 path is supported (if a late block-time
+  // roomFor check refuses whole planes, selectBlockPath routes to BlockedFused16 + allowF8=false,
+  // never falling through to Standard16 or triOutGated E4M3).
   // (On Ampere sm_80/sm_86, pairBlocksFast16 holds INT8_HELD=true so --fp8 stays on BF16 standard16.)
   if (cfg.fp8Tensor) {
     return false;
   }
   if (cfg.hopper && cfg.fp8TriHopper) {
-    return cfg.fitsWhole && canHopperBlocks16(cfg);
+    return canHopperBlocks16(cfg);
   }
   return true;
 }
@@ -82,6 +84,13 @@ inline constexpr PairBlockPath selectBlockPath(const TrunkConfig& cfg) {
   if (!cfg.fitsWhole) return PairBlockPath::BlockedFused16;
   if (canHopperBlocks16(cfg)) return PairBlockPath::HopperBlocks16;
   return PairBlockPath::Standard16;
+}
+
+// Execution-level dispatch rule inside pairBlocksFast16: once fold admission has already committed z
+// to BF16 (z16), any late refusal or Disabled result executes BlockedFused16 (never Standard16).
+inline constexpr PairBlockPath resolveCommittedBlockPath(const TrunkConfig& cfg) {
+  const PairBlockPath p = selectBlockPath(cfg);
+  return (p == PairBlockPath::Disabled) ? PairBlockPath::BlockedFused16 : p;
 }
 
 inline constexpr bool canFuseTransition(int I, int targetTI = TARGET_TI) {

@@ -193,8 +193,10 @@ void testEligibilityAndDispatch() {
   }
 
   // Hopper sm_90a --fp8 dispatch: NEVER uses uncalibrated ESMFold2-Fast E4M3 scales (blocks8/tri8).
-  // For T >= OUTIN16_MIN_T (350), routes cleanly to the 100% 16-bit HopperBlocks16 fused path;
-  // for T < 350 or !fitsWhole or sms < 114 or !hasOutIn16, stays disabled (untouched stock BF16).
+  // For T >= OUTIN16_MIN_T (350), fold admission commits z16; at block time, fitsWhole=true runs
+  // HopperBlocks16 and a late memory refusal (fitsWhole=false) routes to BlockedFused16 + allowF8=false
+  // (never Disabled -> Standard16 or triOutGated E4M3). For T < 350 or sms < 114 or !hasOutIn16,
+  // fold admission stays disabled (untouched stock BF16).
   for (int T : {80, 83, 156, 199, 255, 256, 349}) {
     TrunkConfig h = hopperCfg(T);
     h.fp8TriHopper = true;
@@ -206,17 +208,23 @@ void testEligibilityAndDispatch() {
     h.fp8TriHopper = true;
     assert(usePair16(h));
     assert(selectBlockPath(h) == PairBlockPath::HopperBlocks16);
+    assert(resolveCommittedBlockPath(h) == PairBlockPath::HopperBlocks16);
+    // Late block-time memory refusal after fold admission committed z16:
     h.fitsWhole = false;
-    assert(!usePair16(h));
-    assert(selectBlockPath(h) == PairBlockPath::Disabled);
+    assert(usePair16(h));
+    assert(selectBlockPath(h) == PairBlockPath::BlockedFused16);
+    assert(resolveCommittedBlockPath(h) == PairBlockPath::BlockedFused16);
     h.fitsWhole = true;
     h.sms = 113;
     assert(!usePair16(h));
     assert(selectBlockPath(h) == PairBlockPath::Disabled);
+    // Defensive check: if pairBlocksFast16 ever receives Disabled, resolveCommittedBlockPath routes to BlockedFused16.
+    assert(resolveCommittedBlockPath(h) == PairBlockPath::BlockedFused16);
     h.sms = 132;
     h.hasOutIn16 = false;
     assert(!usePair16(h));
     assert(selectBlockPath(h) == PairBlockPath::Disabled);
+    assert(resolveCommittedBlockPath(h) == PairBlockPath::BlockedFused16);
   }
 
   // Ampere sm_80, Ada sm_89, Blackwell sm_120: Standard16 and needsTransition2F32 == true.
